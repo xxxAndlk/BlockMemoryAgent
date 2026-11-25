@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blockmemory/agent/backend/internal/acceptctl" // 验收控制面（WP0）
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/board"
 	"github.com/blockmemory/agent/backend/internal/config"
@@ -102,6 +103,9 @@ type App struct {
 	Promotion           *agent.MemoryPromotionService // C-05 团队经验候选/晋升（默认 shadow）
 	// LogicalTask 逻辑任务管理器（Harness 根治 WP1，2026-11-18）：HTTP 查询/接受端点用。
 	LogicalTask *team.TaskManager
+	// AcceptanceControl 验收控制面（2026-11-24 WP0）：skip/off/停止围栏与代际隔离。
+	// 同一实例注入 ReactService、AcceptanceManager 与 APIHandler（单一权威）。
+	AcceptanceControl *acceptctl.Controller
 	// ActionPipeline Action 事务管线（WP2）：审计面板与测试用。
 	ActionPipeline *tool.ActionPipeline
 	Logger         *logger.Logger   // 结构化会话日志器
@@ -1237,7 +1241,34 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// 挂起（awaiting_child）会话时翻态续跑 drain 邮箱——poke 只够 waitForChildren
 	// 轮询，够不到挂起会话（否则每子白等 plan_confirm_timeout 才 fail-open）。
 	subAgentDispatcher.WithSessionWake(agentSvc.WakeSuspended)
-	agentSvc.SetAcceptanceRunner(subagent.NewAcceptanceManager(subAgentDispatcher, modelFactory.CallLightweightWithRetry))
+	// 模块主责/横向拆分门禁（2026-11-24 WP1）：默认 shadow（只记录本应拒绝的派发），
+	// enforce 下同模块多垂直主责/横向拆分缺集成主责/依赖无契约直接拒派。
+	subAgentDispatcher.WithModuleResponsibilityGate(cfg.Agent.ModuleResponsibilityGate)
+	// 版本化模块契约与阻塞问答（2026-11-24 WP2）：send_message 带 contract 元数据时
+	// 持久化问题状态；存在未解决阻塞问题时按 contract_verification_mode 阻止独立验收。
+	var contractStore team.ModuleContractStore = team.NewMemoryContractStore()
+	if pgStore != nil && pgStore.DB() != nil {
+		contractStore = store.NewPGModuleContractStore(pgStore.DB())
+	}
+	contractSvc := team.NewContractService(contractStore)
+	subAgentDispatcher.WithContractService(contractSvc)
+	subAgentDispatcher.WithContractQuestionGate(cfg.Agent.ContractVerificationMode)
+	// 验收控制面（2026-11-24 WP0）：skip/off/停止围栏与代际隔离的单一权威。
+	// 装配顺序：同一实例注入 ReactService（停止/新消息入口）、AcceptanceManager（每个
+	// 验收时点判定）、APIHandler（tester-config 保存 off 即时取消）。PG 存储失败时
+	// 回落内存（进程内仍有效，但重启会丢——日志明确告警）。
+	acceptCtlStore := acceptctl.Store(acceptctl.NewMemoryStore())
+	if pgStore != nil && pgStore.DB() != nil {
+		acceptCtlStore = acceptctl.NewPGStore(pgStore.DB())
+	}
+	acceptCtl := acceptctl.NewController(acceptCtlStore)
+	acceptCtl.SetObserver(func(sessionID, kind, detail string) {
+		// 控制面事件落会话系统事件流（用户可见「验收已跳过/已围栏」，不靠日志排查）。
+		agentSvc.NotifyUserSystemMessage(sessionID, "【验收控制】"+detail)
+		_ = kind
+	})
+	agentSvc.SetAcceptanceController(acceptCtl)
+	agentSvc.SetAcceptanceRunner(subagent.NewAcceptanceManager(subAgentDispatcher, modelFactory.CallLightweightWithRetry).WithAcceptanceControl(acceptCtl))
 	// DomainAgent 热驻留（Domain 热驻 + 复用权重）：开启后 domain 任务完成/用户停止转
 	// Idle 热驻（goroutine park 等复用，call_sub_agent(reuse_agent_id=X) 唤醒），
 	// 加权 TTL 在用户下一条消息后武装。关闭（默认）时所有热驻路径零变化。
@@ -1793,28 +1824,29 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 
 	// 第二十步：组装 App 实例。
 	app := &App{
-		Agent:            agentSvc,
-		Server:           sessionMgr,
-		DAGHandler:       dagHandler,
-		WorkflowEngine:   workflowEngine,
-		WorkflowHandler:  workflowHandler,
-		FlowEngine:       flowEngine,
-		FlowHandler:      flowHandler,
-		GoalManager:      goalManager,
-		DirectiveHandler: directiveHandler,
-		Runtime:          rt,
-		Postgres:         pgStore,
-		Redis:            redisStore,
-		ModelFactory:     modelFactory,
-		Embedder:         embedder,
-		Config:           cfg,
-		RoleConfig:       roleCfg,
-		DAGScheduler:     dagScheduler,
-		Logger:           sessionLogger,
-		Plugins:          pluginManager,
-		Widgets:          widgetMgr,
-		WorkDir:          workDir,
-		SkillsDir:        filepath.Join(filepath.Dir(paths.ConfigPath), "skills_learned"),
+		Agent:             agentSvc,
+		Server:            sessionMgr,
+		DAGHandler:        dagHandler,
+		WorkflowEngine:    workflowEngine,
+		WorkflowHandler:   workflowHandler,
+		FlowEngine:        flowEngine,
+		FlowHandler:       flowHandler,
+		GoalManager:       goalManager,
+		DirectiveHandler:  directiveHandler,
+		AcceptanceControl: acceptCtl,
+		Runtime:           rt,
+		Postgres:          pgStore,
+		Redis:             redisStore,
+		ModelFactory:      modelFactory,
+		Embedder:          embedder,
+		Config:            cfg,
+		RoleConfig:        roleCfg,
+		DAGScheduler:      dagScheduler,
+		Logger:            sessionLogger,
+		Plugins:           pluginManager,
+		Widgets:           widgetMgr,
+		WorkDir:           workDir,
+		SkillsDir:         filepath.Join(filepath.Dir(paths.ConfigPath), "skills_learned"),
 
 		SkillConsolidation: func(ctx context.Context) (string, error) {
 			return skillCons.Run(ctx, true)
@@ -2095,7 +2127,9 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"session_decisions":      store.EnsureSessionDecisionsSchema,
 		"role_evolution_prompts": store.EnsureRoleEvolutionSchema,
 		"workflow":               store.EnsureWorkflowSchema,
-		"logical_tasks":          store.EnsureLogicalTaskSchema, // Harness 根治 WP1/WP2（2026-11-18）三表
+		"logical_tasks":          store.EnsureLogicalTaskSchema,       // Harness 根治 WP1/WP2（2026-11-18）三表
+		"acceptance_controls":    store.EnsureAcceptanceControlSchema, // WP0（2026-11-24）控制记录 + 运行事件两表
+		"module_contracts":       store.EnsureModuleContractSchema,    // WP2（2026-11-24）契约 + 事件 + 问题三表
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
 			return fmt.Errorf("ensure %s schema: %w", name, err)

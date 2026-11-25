@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin" // Gin Web 框架
 
+	"github.com/blockmemory/agent/backend/internal/acceptctl"        // 验收控制面（WP0 tester-config off 即时取消）
 	"github.com/blockmemory/agent/backend/internal/agent"            // ModelManager（模型动态切换）
 	"github.com/blockmemory/agent/backend/internal/buildinfo"        // 构建标识（健康检查核对版本）
 	"github.com/blockmemory/agent/backend/internal/domain/role"      // Registry（角色注册表）
@@ -104,6 +105,9 @@ type APIHandler struct {
 	// defaultWorkDir 进程默认工作目录（bootstrap 注入）：work_dir 参数为空时
 	// tester-config 等工作目录级配置的回落目录（与 ReactService.workDir 同源）。
 	defaultWorkDir string
+	// acceptanceCtl 验收控制面（2026-11-24 WP0）：tester-config 保存 off 时立即
+	// 取消该工作目录内活跃验收并阻止新派发；未注入时只写文件（旧行为）。
+	acceptanceCtl *acceptctl.Controller
 
 	// 编辑器扫码缓存（TODO #26 阶段 F）：进程内 60s，editorsScanned 区分"没扫过"
 	// 与"扫过但零命中"（后者也缓存，避免空结果期间反复扫注册表/磁盘）。
@@ -174,6 +178,12 @@ func (h *APIHandler) SetModelFactory(mf *model.ModelFactory) {
 // SetDefaultWorkDir 注入进程默认工作目录（work_dir 参数为空时的回落目录）。
 func (h *APIHandler) SetDefaultWorkDir(dir string) {
 	h.defaultWorkDir = dir
+}
+
+// SetAcceptanceControl 注入验收控制面（2026-11-24 WP0）：tester-config 保存 mode=off
+// 时立即取消该工作目录内活跃验收并禁止新派发（避免“界面已关、旧测试还在跑”）。
+func (h *APIHandler) SetAcceptanceControl(ctl *acceptctl.Controller) {
+	h.acceptanceCtl = ctl
 }
 
 // RetrieveHandler 手动检索记忆。

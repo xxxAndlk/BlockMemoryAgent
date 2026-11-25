@@ -532,3 +532,204 @@ func (s *MemoryActionEventStore) ListBySession(_ context.Context, sessionID, tas
 	}
 	return out, nil
 }
+
+// ---------------------------------------------------------------------------
+// 模块契约与阻塞问答（2026-11-24 WP2）
+// ---------------------------------------------------------------------------
+
+// EnsureModuleContractSchema 幂等建契约与问答三表：
+//
+//	module_contracts        —— 当前契约投影（每会话每契约一行，revision 只递增）
+//	module_contract_events  —— append-only 事件底账（(session_id, idempotency_key) 唯一）
+//	contract_questions      —— 阻塞问答持久化状态（按消息 ID 配对，重启可恢复）
+func EnsureModuleContractSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS module_contracts (
+    session_id     VARCHAR(80) NOT NULL,
+    contract_id    VARCHAR(160) NOT NULL,
+    owner          VARCHAR(64) NOT NULL DEFAULT '',
+    module_id      VARCHAR(160) NOT NULL DEFAULT '',
+    revision       BIGINT NOT NULL DEFAULT 1,
+    status         VARCHAR(32) NOT NULL DEFAULT 'draft',
+    content_hash   VARCHAR(80) NOT NULL DEFAULT '',
+    contract       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by     VARCHAR(120) NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_id, contract_id)
+);
+CREATE INDEX IF NOT EXISTS idx_module_contracts_module
+    ON module_contracts (session_id, module_id);
+
+CREATE TABLE IF NOT EXISTS module_contract_events (
+    event_id        BIGSERIAL PRIMARY KEY,
+    session_id      VARCHAR(80) NOT NULL,
+    contract_id     VARCHAR(160) NOT NULL,
+    owner           VARCHAR(64) NOT NULL DEFAULT '',
+    revision        BIGINT NOT NULL DEFAULT 0,
+    kind            VARCHAR(48) NOT NULL,
+    payload         TEXT NOT NULL DEFAULT '',
+    idempotency_key VARCHAR(240) NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (session_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS contract_questions (
+    session_id        VARCHAR(80) NOT NULL,
+    message_id        VARCHAR(80) NOT NULL,
+    owner             VARCHAR(64) NOT NULL DEFAULT '',
+    contract_id       VARCHAR(160) NOT NULL,
+    module_id         VARCHAR(160) NOT NULL DEFAULT '',
+    revision          BIGINT NOT NULL DEFAULT 0,
+    topic             TEXT NOT NULL DEFAULT '',
+    blocking          BOOLEAN NOT NULL DEFAULT FALSE,
+    required_at       VARCHAR(40) NOT NULL DEFAULT '',
+    state             VARCHAR(32) NOT NULL DEFAULT 'open',
+    asked_by          VARCHAR(120) NOT NULL DEFAULT '',
+    asked_to          VARCHAR(120) NOT NULL DEFAULT '',
+    thread_id         VARCHAR(120) NOT NULL DEFAULT '',
+    asked_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_revision BIGINT NOT NULL DEFAULT 0,
+    answer            TEXT NOT NULL DEFAULT '',
+    escalated_to      VARCHAR(120) NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_contract_questions_state
+    ON contract_questions (session_id, state, asked_at);
+`)
+	return err
+}
+
+// PGModuleContractStore 契约与问答 PG 实现（实现 team.ModuleContractStore）。
+type PGModuleContractStore struct {
+	db *sql.DB
+}
+
+// NewPGModuleContractStore 构造 PG 存储。
+func NewPGModuleContractStore(db *sql.DB) *PGModuleContractStore {
+	return &PGModuleContractStore{db: db}
+}
+
+// LoadContract 读取契约投影。
+func (s *PGModuleContractStore) LoadContract(ctx context.Context, sessionID, contractID string) (*team.ModuleContract, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT contract FROM module_contracts WHERE session_id = $1 AND contract_id = $2`, sessionID, contractID)
+	var raw []byte
+	if err := row.Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var c team.ModuleContract
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// SaveContract 覆盖写契约投影（revision 由上层 CAS 保证递增）。
+func (s *PGModuleContractStore) SaveContract(ctx context.Context, c *team.ModuleContract) error {
+	if s == nil || s.db == nil || c == nil {
+		return nil
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO module_contracts
+  (session_id, contract_id, owner, module_id, revision, status, content_hash, contract, created_by, created_at, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+ON CONFLICT (session_id, contract_id) DO UPDATE SET
+   owner = EXCLUDED.owner, module_id = EXCLUDED.module_id, revision = EXCLUDED.revision,
+   status = EXCLUDED.status, content_hash = EXCLUDED.content_hash, contract = EXCLUDED.contract,
+   updated_at = EXCLUDED.updated_at`,
+		c.SessionID, c.ContractID, c.Owner, c.ModuleID, c.Revision, c.Status, c.ContentHash,
+		string(raw), c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+	return err
+}
+
+// AppendContractEvent 追加契约事件（幂等键冲突忽略）。
+func (s *PGModuleContractStore) AppendContractEvent(ctx context.Context, ev team.ContractEvent) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO module_contract_events
+  (session_id, contract_id, owner, revision, kind, payload, idempotency_key)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
+ON CONFLICT (session_id, idempotency_key) DO NOTHING`,
+		ev.SessionID, ev.ContractID, ev.Owner, ev.Revision, ev.Kind, ev.Payload, ev.Idempotency)
+	return err
+}
+
+// SaveQuestion 保存问答状态。
+func (s *PGModuleContractStore) SaveQuestion(ctx context.Context, q *team.ContractQuestion) error {
+	if s == nil || s.db == nil || q == nil || q.MessageID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO contract_questions
+  (session_id, message_id, owner, contract_id, module_id, revision, topic, blocking, required_at,
+   state, asked_by, asked_to, thread_id, asked_at, updated_at, resolved_revision, answer, escalated_to)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+ON CONFLICT (session_id, message_id) DO UPDATE SET
+   revision = EXCLUDED.revision, topic = EXCLUDED.topic, blocking = EXCLUDED.blocking,
+   required_at = EXCLUDED.required_at, state = EXCLUDED.state, thread_id = EXCLUDED.thread_id,
+   updated_at = EXCLUDED.updated_at, resolved_revision = EXCLUDED.resolved_revision,
+   answer = EXCLUDED.answer, escalated_to = EXCLUDED.escalated_to`,
+		q.SessionID, q.MessageID, q.Owner, q.ContractID, q.ModuleID, q.Revision, q.Topic, q.Blocking,
+		q.RequiredAt, q.State, q.AskedBy, q.AskedTo, q.ThreadID, q.AskedAt, q.UpdatedAt,
+		q.ResolvedRevision, q.Answer, q.EscalatedTo)
+	return err
+}
+
+func (s *PGModuleContractStore) loadQuestions(ctx context.Context, where string, args ...any) ([]*team.ContractQuestion, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT session_id, message_id, owner, contract_id, module_id, revision, topic, blocking, required_at,
+       state, asked_by, asked_to, thread_id, asked_at, updated_at, resolved_revision, answer, escalated_to
+  FROM contract_questions `+where+` ORDER BY asked_at ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*team.ContractQuestion
+	for rows.Next() {
+		var q team.ContractQuestion
+		if err := rows.Scan(&q.SessionID, &q.MessageID, &q.Owner, &q.ContractID, &q.ModuleID, &q.Revision,
+			&q.Topic, &q.Blocking, &q.RequiredAt, &q.State, &q.AskedBy, &q.AskedTo, &q.ThreadID,
+			&q.AskedAt, &q.UpdatedAt, &q.ResolvedRevision, &q.Answer, &q.EscalatedTo); err != nil {
+			return nil, err
+		}
+		out = append(out, &q)
+	}
+	return out, rows.Err()
+}
+
+// LoadQuestion 按 (session, message_id) 读取问题。
+func (s *PGModuleContractStore) LoadQuestion(ctx context.Context, sessionID, messageID string) (*team.ContractQuestion, error) {
+	if s == nil || s.db == nil || messageID == "" {
+		return nil, nil
+	}
+	qs, err := s.loadQuestions(ctx, `WHERE session_id = $1 AND message_id = $2`, sessionID, messageID)
+	if err != nil || len(qs) == 0 {
+		return nil, err
+	}
+	return qs[0], nil
+}
+
+// ListQuestions 列出会话内问题。
+func (s *PGModuleContractStore) ListQuestions(ctx context.Context, sessionID string) ([]*team.ContractQuestion, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	return s.loadQuestions(ctx, `WHERE session_id = $1`, sessionID)
+}

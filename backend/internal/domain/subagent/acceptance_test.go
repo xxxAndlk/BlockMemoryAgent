@@ -7,6 +7,8 @@ package subagent
 import (
 	"context" // context 构造派发/判定上下文
 	"errors"  // errors 构造 mock 轻量调用失败
+	"github.com/blockmemory/agent/backend/internal/acceptctl"
+	"github.com/blockmemory/agent/backend/internal/team"
 	"strings" // strings 断言交付文本包含关系
 	"testing" // 测试框架
 	"time"    // time 测试等待节拍
@@ -237,5 +239,124 @@ func TestRun_Pass(t *testing.T) {
 		if msg.Subject == "验收返工已派回（你无需动作）" {
 			t.Fatalf("PASS 不应有返工抄送邮件, got %+v", msg)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2026-11-24 WP0：控制面拦截（skip / off 不得派发 tester）
+// ---------------------------------------------------------------------------
+
+// TestRunWrapScoped_SkipBlocksDispatch 任务链 skip 后即使 mode=on 也不派发 tester：
+// 终答带「已跳过验收」说明，树里不出现测试助手节点（C09/C10 的核心断言）。
+func TestRunWrapScoped_SkipBlocksDispatch(t *testing.T) {
+	mgr, tree, _ := newAcceptanceTestManager(t, "【验收结论】PASS")
+	ctl := acceptctl.NewController(acceptctl.NewMemoryStore())
+	mgr.WithAcceptanceControl(ctl)
+	dir := t.TempDir()
+	if err := SaveTesterConfig(dir, TesterConfig{Mode: TesterModeOn, MaxRounds: 1}); err != nil {
+		t.Fatalf("save tester: %v", err)
+	}
+	scope := acceptctl.Scope{SessionID: "sess-acc", LogicalTaskID: "lt-1", WorkDir: dir}.Normalize()
+	if _, _, err := ctl.Skip(context.Background(), scope, "用户要求不要测试", "user"); err != nil {
+		t.Fatalf("Skip: %v", err)
+	}
+	out := mgr.RunWrapScoped(context.Background(), agent.AcceptanceScope{
+		SessionID: "sess-acc", WorkDir: dir, Goal: "做个页面", LogicalTaskID: "lt-1",
+	}, "最终答复原文")
+	if !strings.Contains(out, "最终答复原文") || !strings.Contains(out, "跳过交付验收") {
+		t.Fatalf("skip 终答应保留原文并说明已跳过, got %q", out)
+	}
+	if n := len(tree.Snapshot()); n != 0 {
+		t.Fatalf("skip 后不得派发 tester, tree nodes=%d", n)
+	}
+}
+
+// TestRunWrapScoped_OffBlocksDispatch mode=off 同样不派发（零行为变化：原文直出）。
+func TestRunWrapScoped_OffBlocksDispatch(t *testing.T) {
+	mgr, tree, _ := newAcceptanceTestManager(t, "【验收结论】PASS")
+	ctl := acceptctl.NewController(acceptctl.NewMemoryStore())
+	mgr.WithAcceptanceControl(ctl)
+	dir := t.TempDir()
+	if err := SaveTesterConfig(dir, TesterConfig{Mode: TesterModeOff, MaxRounds: 1}); err != nil {
+		t.Fatalf("save tester: %v", err)
+	}
+	out := mgr.RunWrapScoped(context.Background(), agent.AcceptanceScope{
+		SessionID: "sess-acc", WorkDir: dir, Goal: "做个页面", LogicalTaskID: "lt-1",
+	}, "最终答复原文")
+	if out != "最终答复原文" {
+		t.Fatalf("off 档应原样交付, got %q", out)
+	}
+	if n := len(tree.Snapshot()); n != 0 {
+		t.Fatalf("off 后不得派发 tester, tree nodes=%d", n)
+	}
+}
+
+// TestRunWrapScoped_BlockingContractGate 未解决的阻塞契约问答：enforce 下不执行独立验收
+// （blocked_contract），shadow 只记录不阻断（WP2 §7 / Q01）。
+func TestRunWrapScoped_BlockingContractGate(t *testing.T) {
+	// 必须带会话 ID：dispatchOne 据此把 tester 节点登记进权威树（否则等节点永不返回）。
+	ctx := tool.WithSessionID(context.Background(), "sess-acc")
+	mgr, tree, _ := newAcceptanceTestManager(t, "【验收结论】PASS")
+	ctl := acceptctl.NewController(acceptctl.NewMemoryStore())
+	mgr.WithAcceptanceControl(ctl)
+	svc := team.NewContractService(team.NewMemoryContractStore())
+	mgr.d.WithContractService(svc)
+	dir := t.TempDir()
+	if err := SaveTesterConfig(dir, TesterConfig{Mode: TesterModeOn, MaxRounds: 1}); err != nil {
+		t.Fatalf("save tester: %v", err)
+	}
+	if _, err := svc.AskQuestion(ctx, &team.ContractQuestion{
+		SessionID: "sess-acc", ContractID: "ct-1", Revision: 1, Topic: "Cookie 属性",
+		Blocking: true, AskedBy: "sess-acc/front", AskedTo: "sess-acc/back", MessageID: "msg-q",
+	}); err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+
+	// enforce：不派发 tester，终答说明 blocked_contract。
+	mgr.d.WithContractQuestionGate("enforce")
+	out := mgr.RunWrapScoped(ctx, agent.AcceptanceScope{
+		SessionID: "sess-acc", WorkDir: dir, Goal: "做个页面", LogicalTaskID: "lt-1",
+	}, "最终答复原文")
+	if !strings.Contains(out, "阻塞契约问答") {
+		t.Fatalf("enforce 下终答应说明阻塞契约问答, got %q", out)
+	}
+	if n := len(tree.Snapshot()); n != 0 {
+		t.Fatalf("阻塞契约问答未解决时不得派发 tester, nodes=%d", n)
+	}
+
+	// shadow：只记录，仍执行验收（用独立任务链避免 skip/off 状态干扰）。
+	mgr.d.WithContractQuestionGate("shadow")
+	ctl2 := acceptctl.NewController(acceptctl.NewMemoryStore())
+	mgr.WithAcceptanceControl(ctl2)
+	out = mgr.RunWrapScoped(ctx, agent.AcceptanceScope{
+		SessionID: "sess-acc", WorkDir: dir, Goal: "做个页面", LogicalTaskID: "lt-2",
+	}, "最终答复原文")
+	if !strings.Contains(out, "测试助手验收通过") {
+		t.Fatalf("shadow 不应阻断验收, got %q", out)
+	}
+}
+
+// TestRunWrapScoped_OffShowsUnverifiedForModuleDelivery off 档只对模块交付追加
+// "未经验收"（有确定状态），普通问答不打扰（WP0「off 也必须显示未验证」）。
+func TestRunWrapScoped_OffShowsUnverifiedForModuleDelivery(t *testing.T) {
+	mgr, _, _ := newAcceptanceTestManager(t, "【验收结论】PASS")
+	mgr.d.WithModuleResponsibilityGate("shadow")
+	mgr.d.confirmModuleAssignment(moduleGateDecision{
+		SessionID: "sess-acc",
+		Args: moduleArgs{
+			ModuleID: "m1", ModuleName: "订单列表",
+			Kind: tool.ResponsibilityVerticalModule, OwnerAgentID: "sess-acc/domain-1",
+		},
+	}, "domain", "sess-acc/domain-1")
+	ctx := tool.WithSessionID(context.Background(), "sess-acc")
+	workDir := t.TempDir() // 缺 tester.yaml → off
+	out := mgr.RunWrapScoped(ctx, agent.AcceptanceScope{SessionID: "sess-acc", WorkDir: workDir, Goal: "改造订单列表"}, "最终答复原文")
+	if !strings.Contains(out, "未经验收") || !strings.Contains(out, "最终答复原文") {
+		t.Fatalf("模块交付 off 应标记未经验收, got %q", out)
+	}
+	// 无模块登记的普通会话：off 不追加任何东西。
+	plain := mgr.RunWrapScoped(ctx, agent.AcceptanceScope{SessionID: "sess-plain", WorkDir: t.TempDir()}, "普通回答")
+	if plain != "普通回答" {
+		t.Fatalf("普通会话 off 不应改动终答, got %q", plain)
 	}
 }

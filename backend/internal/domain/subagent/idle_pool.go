@@ -670,7 +670,7 @@ func (s *domainSlot) resumeWallClock() time.Duration {
 
 // destroySlot 清理槽资源：树终态由调用路径决定（TTL 到期=冷驻，节点保 Idle 作可复活
 // 注册表条目；硬取消=已 Cancelled；失败=已 Failed）。队列中已挂账任务补偿递减
-//（PendingChildren 对称性）。
+// （PendingChildren 对称性）。
 func (d *Dispatcher) destroySlot(s *domainSlot, reason string) {
 	d.destroySlotGuarded(s, reason, nil)
 }
@@ -1247,7 +1247,7 @@ func (d *Dispatcher) armWallClock(s *domainSlot, taskCtx context.Context, cancel
 
 // stopWallClock 停掉当前任务的墙钟 timer（任务终结时调用）。不停表则残留 timer 会在
 // 任务完结（含 DONE 转 Idle 热驻）后空放触发，误打 WALL CLOCK 日志并 cancel 已死 ctx
-//（2026-08-28 实证：01:20 DONE 的 domain-2 在 02:38 被残留 timer 触发）。
+// （2026-08-28 实证：01:20 DONE 的 domain-2 在 02:38 被残留 timer 触发）。
 func stopWallClock(s *domainSlot) {
 	s.mu.Lock()
 	if s.wallTimer != nil {
@@ -1447,20 +1447,35 @@ func (d *Dispatcher) restoreColdSlot(sessionID string, n orchestrator.Node) *dom
 // ResumeSessionAgents 唤醒 session 全部挂起 Agent：
 // close wake 广播 + Paused 树节点 Resume（绑槽任务 cancel）+ 恢复冻结的 idle TTL。
 func (d *Dispatcher) ResumeSessionAgents(sessionID string) {
+	// 改造前的全量广播语义：保留给“用户明确要求继续之前所有工作”与旧装配。
+	d.ResumeSessionAgentsTargeted(sessionID, nil, true)
+}
+
+// ResumeSessionAgentsTargeted 定向唤醒（2026-11-24 WP0 §9.6）：
+//   - 非终态的 test_assistant 节点一律取消：旧验收代际不得复活（事故场景：新消息把
+//     上一轮 tester 唤醒）；
+//   - 会话挂起解除（否则新派发的子 Agent 会卡在 SuspendGate 上），但只有
+//     resumeSuspended=true 或 targets 命中时才给挂起槽发 opResume；
+//   - idle 槽只重新武装 TTL（治理），不等于“唤醒干活”。
+//
+// 返回值：被取消的遗留 tester 节点数（回执/日志用）。
+func (d *Dispatcher) ResumeSessionAgentsTargeted(sessionID string, targets []string, resumeSuspended bool) int {
 	if sessionID == "" {
-		return
+		return 0
 	}
+	cancelled := d.cancelStaleTesterNodes(sessionID)
 	// 会话恢复中间层（TODO #21④）：进程重启后先重建未终态/终态不久 domain 槽，
 	// 再走既有唤醒广播——重建槽同样被下方 armTTL/opResume 扫到，零特判。
 	d.RestoreSessionDomains(sessionID)
 	st := d.suspendState(sessionID)
 	if st == nil {
-		return
+		return cancelled
 	}
+	// 解开会话级挂起：新工作必须能跑（旧槽是否续跑由 resumeSuspended/targets 决定）。
 	st.resume()
 
 	if !d.hotEnabled() {
-		return
+		return cancelled
 	}
 	for _, s := range d.pool.slots(sessionID) {
 		s.mu.Lock()
@@ -1471,20 +1486,56 @@ func (d *Dispatcher) ResumeSessionAgents(sessionID string) {
 			d.armTTL(s)
 		}
 	}
+	want := map[string]bool{}
+	for _, id := range targets {
+		want[strings.TrimSpace(id)] = true
+	}
 	// 挂起中的 running 槽经 ops 发 opResume（"继续"续跑当前任务）。
 	for _, s := range d.pool.slots(sessionID) {
 		s.mu.Lock()
 		suspended := s.suspended
-		s.suspended = false
+		selected := suspended && (resumeSuspended || want[s.id])
+		if selected {
+			s.suspended = false
+		}
 		s.mu.Unlock()
-		if suspended {
+		if selected {
 			select {
 			case s.ops <- domainOp{kind: opResume, resumeMsg: "继续"}:
 			default:
 			}
 		}
 	}
-	log.Printf("[subagent] SESSION RESUMED: session=%s (all agents waking)", sessionID)
+	log.Printf("[subagent] SESSION RESUME TARGETED: session=%s targets=%d resumeAll=%t stale_testers_cancelled=%d",
+		sessionID, len(targets), resumeSuspended, cancelled)
+	return cancelled
+}
+
+// cancelStaleTesterNodes 取消树中仍非终态的 test_assistant 节点（旧验收代际隔离）。
+// 返回被取消的节点数。验收管理器自己新派发的 tester 不在此路径（指派后才登记）。
+func (d *Dispatcher) cancelStaleTesterNodes(sessionID string) int {
+	if d.treeFn == nil {
+		return 0
+	}
+	t := d.treeFn(sessionID)
+	if t == nil {
+		return 0
+	}
+	n := 0
+	for _, node := range t.Snapshot() {
+		if node.Role != "test_assistant" {
+			continue
+		}
+		if node.Status == orchestrator.StatusDone || node.Status == orchestrator.StatusFailed ||
+			node.Status == orchestrator.StatusCancelled || node.Status == orchestrator.StatusUnverified {
+			continue
+		}
+		if t.Cancel(node.ID) {
+			n++
+			log.Printf("[subagent] CANCEL STALE TESTER: session=%s node=%s status=%s", sessionID, node.ID, node.Status)
+		}
+	}
+	return n
 }
 
 // DestroyAllIdle 销毁全部热驻槽（进程 Shutdown 优雅退出）。
@@ -1514,6 +1565,7 @@ func (d *Dispatcher) DestroyAllIdle() {
 //   - 槽不存在但树节点为冷驻（Role==domain && Status==Idle）：restoreColdSlot 从
 //     agent_messages 重建 dormant 槽，落入同一 idle 唤醒序列（惰性启动 supervisor）。
 //   - 槽不存在且不可冷恢复/已销毁：返回错误提示新建。
+//
 // 返回 subAgentID 与错误结果。
 func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgentID, task string, wallClock time.Duration, mode, verifyKind string) (string, *tool.Result) {
 	sessionID := sessionIDFromAgentID(parentID)
@@ -1686,6 +1738,7 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 //   - 任务文本 = "【用户直连消息】"+用户原文（对齐 ReviveWithMessage 种子口径）——
 //     这是用户对该 Agent 的对话而非主 Agent 派发的新任务，不拼 buildReuseTask 前缀；
 //   - 邮箱通知父 Agent（MsgInfo，对齐 ReviveWithMessage 的父感知口径）并 pokeParent。
+//
 // 槽不存在/已销毁 → ErrAgentNotDirectable；槽 running → ErrAgentBusy。
 func (d *Dispatcher) WakeIdleWithMessage(agentID, content string) error {
 	taskText := "【用户直连消息】\n" + content

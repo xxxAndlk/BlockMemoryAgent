@@ -187,6 +187,10 @@ type reactInternalSession struct {
 	stopTimer *time.Timer
 	// destroyAt 是软停止销毁截止时间（倒计时期间非 nil，供 TUI 显示剩余时间）。
 	destroyAt *time.Time
+	// softStopped 标记本会话已进入软停止窗口（2026-11-24 WP0 §9.1 幂等）：
+	// Stop 首次置位；重复停止直接返回「正在停止」，不再重复发事件/武装计时器/唤醒。
+	// 续跑（cancelSoftStopState）清零。访问走 store.mu。
+	softStopped bool
 	// runSeq 是会话的运行代际：每次 restartSessionContext（续跑/唤醒重建 ctx）自增。
 	// 供 metaStopSeq 比对——停止请求只对发起时的那个 run 有效，防止陈旧标记误停
 	// 后续新 run（访问走 store.mu）。

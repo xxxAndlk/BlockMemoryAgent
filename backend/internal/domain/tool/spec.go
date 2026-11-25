@@ -109,6 +109,10 @@ type Spec struct {
 	// 文件路径列表（参考截图/数值表等，落 workspace 可核）。命中还原关键词且为空时
 	// WriteSpec 拒收。dispatcher 只校验引用文件存在性，不做内容理解。
 	Baseline []string `json:"baseline,omitempty"`
+	// Modules 模块职责图（2026-11-24 WP1）：声明模块身份、职责类型（垂直/横向/集成）、
+	// 唯一主责人、用户旅程、依赖与契约。Dispatcher 按它做机器门禁（横向拆分缺集成
+	// 主责/同模块多垂直主责/依赖无契约时拒派），不靠提示词自觉。
+	Modules []ModuleAssignment `json:"modules,omitempty"`
 }
 
 // writeSpecTool 是 WriteSpec 工具的封装。
@@ -260,6 +264,14 @@ func (t *writeSpecTool) Execute(ctx context.Context, args map[string]any) *Resul
 		return &Result{Tool: "WriteSpec", Error: "key must not contain ':', whitespace", Category: ResultCategoryValidationRejected}
 	}
 
+	// 模块职责图（2026-11-24 WP1）：结构化解析 + 机器校验（写时就拒不合规的拆分声明）。
+	modules, modErr := parseModulesArg(args["modules"])
+	if modErr != "" {
+		return &Result{Tool: "WriteSpec", Error: modErr, Category: ResultCategoryValidationRejected}
+	}
+	if err := ValidateModuleAssignments(modules); err != nil {
+		return &Result{Tool: "WriteSpec", Error: "modules 校验失败：" + err.Error(), Category: ResultCategoryValidationRejected}
+	}
 	spec := Spec{
 		Goal:         goal,
 		Acceptance:   acceptance,
@@ -270,6 +282,7 @@ func (t *writeSpecTool) Execute(ctx context.Context, args map[string]any) *Resul
 		Probes:       probes,
 		Scenes:       scenes,
 		Baseline:     baseline,
+		Modules:      modules,
 	}
 
 	// 构建文件 mtime 索引：stat 各 path，规范化为绝对路径。
@@ -303,6 +316,9 @@ func (t *writeSpecTool) Execute(ctx context.Context, args map[string]any) *Resul
 	}
 	if len(baseline) > 0 {
 		out += fmt.Sprintf("。对标基线 %d 项（品质层验收对照依据）", len(baseline))
+	}
+	if len(modules) > 0 {
+		out += fmt.Sprintf("。模块职责图 %d 个模块（Dispatcher 按 module_id 做主责/横向拆分门禁）", len(modules))
 	}
 	if appendedHappyPath {
 		out += "。检测到降级/兜底关键词，已自动追加 happy-path 主路径可用性验收项（见 acceptance 末条）——主路径必须真实生效，兜底不得成为唯一实现路径"
@@ -350,6 +366,11 @@ type writeSpecInput struct {
 	// VerifyLevels 验收层级（TODO #59）：existence/static/integration/runtime/visual 子集。
 	// UI/游戏类任务填 visual；多文件集成填 integration；默认存在性+静态由 dispatcher 自动覆盖。
 	VerifyLevels []string `json:"verify_levels" description:"验收层级（只接受 existence/static/integration/runtime/visual 五个值，可空）。注意：probes 和 scenes 是本工具的独立参数，不是验收层级，严禁填入 verify_levels。UI/游戏/绘制类任务必须含 visual（dispatcher 强制截图回显证据，缺则判未验证）与 runtime（dispatcher 机器强制 ui_preview__browser_navigate+browser_evaluate+console 无 error 探针证据，缺则判未验证）；多文件集成类任务含 integration（dispatcher 跑入口引用图探针）。"`
+	// Modules 模块职责图（2026-11-24 WP1）：每个功能模块一条，声明 module_id、kind
+	// （vertical_module 默认 /horizontal_layer 横向层 /integration_only 只集成）、
+	// integration_owner_agent_id（横向必填）、split_reason（横向必填）、depends_on_module_ids、
+	// contract_id/contract_revision 或 contract_exempt。Dispatcher 据此做派发门禁。
+	Modules []any `json:"modules" description:"模块职责图（2026-11-24 WP1）：按用户可感知功能模块垂直拆分。每条 {module_id, module_name?, kind?, integration_owner_agent_id?, split_reason?, user_journeys?, depends_on_module_ids?, contract_id?, contract_revision?, contract_exempt?, contract_exempt_reason?}。横向技术层拆分（kind=horizontal_layer）必须带 split_reason + integration_owner_agent_id；依赖模块必须带 contract_id 或 contract_exempt，否则派发被拒。单模块小任务可省略。"`
 	// Key 命名槽位（TODO #65 多 key 化）：可空（默认 spec，全兄弟共享一份）。
 	// 多领域任务建议按领域名各写一份（key=领域名），兄弟各持各的、staleness 互不误伤。
 	Key string `json:"key" description:"命名槽位（默认 spec）。多领域任务按领域名各写一份（key=领域名）可隔离 staleness；同 key 写入覆盖前值。key 必须与 call_sub_agent 的 domain 参数一致（dispatcher 按 domain 查键）。可空。"`
@@ -720,3 +741,196 @@ func HasFallbackKeyword(texts ...string) bool {
 // 追加到 acceptance 尾部，并在工具输出中显式提示（模型可见、可据此细化具体断言）。
 const HappyPathAcceptance = "【自动追加·happy-path】主路径必须真实可用并被验证：降级/兜底仅作异常保护，" +
 	"不得成为唯一实现路径。终答前提供主路径运行的客观证据（如资源加载断言 getImage('x')!==null、主入口可被实例化）。"
+
+// ---------------------------------------------------------------------------
+// 模块职责（2026-11-24 改造方案 §4.1 / WP1）
+// ---------------------------------------------------------------------------
+//
+// 背景：事故里任务按"前端 Agent / 后端 Agent"横向拆分，没有任何 Agent 对"按钮点下去
+// 到底能不能用"的完整结果负责，接口不一致要到最终测试才暴露。这里把"模块身份 +
+// 职责类型 + 集成主责"做成结构化字段随 Spec 下发，由 Dispatcher 机器门禁校验，
+// 不靠提示词自觉（方案 §6.2：名称可以伪装，职责字段与实际拆分关系才是门禁依据）。
+
+// ResponsibilityKind 模块职责类型。
+type ResponsibilityKind string
+
+const (
+	// ResponsibilityVerticalModule 垂直模块：一个 Agent 端到端负责（默认）。
+	ResponsibilityVerticalModule ResponsibilityKind = "vertical_module"
+	// ResponsibilityHorizontalLayer 横向技术层：必须有拆分理由 + 集成主责。
+	ResponsibilityHorizontalLayer ResponsibilityKind = "horizontal_layer"
+	// ResponsibilityIntegrationOnly 只做集成：不承接实现，只负责联调与完成验证。
+	ResponsibilityIntegrationOnly ResponsibilityKind = "integration_only"
+	// ResponsibilityLegacy 旧任务/未声明模块身份（不伪装满足新门禁）。
+	ResponsibilityLegacy ResponsibilityKind = "legacy"
+)
+
+// ValidResponsibilityKind 判定职责类型是否合法（空串按 vertical_module）。
+func ValidResponsibilityKind(k ResponsibilityKind) bool {
+	switch k {
+	case "", ResponsibilityVerticalModule, ResponsibilityHorizontalLayer,
+		ResponsibilityIntegrationOnly, ResponsibilityLegacy:
+		return true
+	}
+	return false
+}
+
+// ModuleAssignment 一个模块的职责分配（随 Spec 下发，与 Goal/Acceptance 等同级）。
+type ModuleAssignment struct {
+	// ModuleID 稳定模块标识（同一功能模块的所有协作者共用；门禁按它判定重复主责）。
+	ModuleID string `json:"module_id" yaml:"module_id"`
+	// ModuleName 用户可感知的模块名（如"订单列表"），不是技术层名。
+	ModuleName string `json:"module_name,omitempty" yaml:"module_name,omitempty"`
+	// ParentModuleID 父模块（大模块按子用户旅程垂直拆分时填写）。
+	ParentModuleID string `json:"parent_module_id,omitempty" yaml:"parent_module_id,omitempty"`
+	// Kind 职责类型：vertical_module（默认）/horizontal_layer/integration_only/legacy。
+	Kind ResponsibilityKind `json:"kind,omitempty" yaml:"kind,omitempty"`
+	// OwnerAgentID 模块主责 Agent（"最终完成"判定权唯一持有人）。可空：派发时由
+	// Dispatcher 把首个垂直派发的子 Agent 记为 owner。
+	OwnerAgentID string `json:"owner_agent_id,omitempty" yaml:"owner_agent_id,omitempty"`
+	// IntegrationOwnerAgentID 集成主责（横向例外必填；可以是 agentID / role / "meta"）。
+	IntegrationOwnerAgentID string `json:"integration_owner_agent_id,omitempty" yaml:"integration_owner_agent_id,omitempty"`
+	// UserJourneys 本模块覆盖的用户旅程（按钮点击→请求→落库→回显等可验证链路）。
+	UserJourneys []string `json:"user_journeys,omitempty" yaml:"user_journeys,omitempty"`
+	// DependsOnModuleIDs 依赖的其他模块（其契约必须已对齐或显式豁免）。
+	DependsOnModuleIDs []string `json:"depends_on_module_ids,omitempty" yaml:"depends_on_module_ids,omitempty"`
+	// SplitReason 拆分理由（横向例外必填；垂直拆分可选）。
+	SplitReason string `json:"split_reason,omitempty" yaml:"split_reason,omitempty"`
+	// ContractID / ContractRevision 本模块跨模块契约标识与版本（无契约时为空）。
+	ContractID       string `json:"contract_id,omitempty" yaml:"contract_id,omitempty"`
+	ContractRevision uint64 `json:"contract_revision,omitempty" yaml:"contract_revision,omitempty"`
+	// ContractExempt 显式声明"无跨模块契约依赖"（与 ContractID 二选一）。
+	ContractExempt       bool   `json:"contract_exempt,omitempty" yaml:"contract_exempt,omitempty"`
+	ContractExemptReason string `json:"contract_exempt_reason,omitempty" yaml:"contract_exempt_reason,omitempty"`
+}
+
+// Normalize 归一化单条模块分配（幂等）。
+func (m ModuleAssignment) Normalize() ModuleAssignment {
+	m.ModuleID = strings.TrimSpace(m.ModuleID)
+	m.ModuleName = strings.TrimSpace(m.ModuleName)
+	m.ParentModuleID = strings.TrimSpace(m.ParentModuleID)
+	m.OwnerAgentID = strings.TrimSpace(m.OwnerAgentID)
+	m.IntegrationOwnerAgentID = strings.TrimSpace(m.IntegrationOwnerAgentID)
+	m.SplitReason = strings.TrimSpace(m.SplitReason)
+	m.ContractID = strings.TrimSpace(m.ContractID)
+	m.ContractExemptReason = strings.TrimSpace(m.ContractExemptReason)
+	if m.Kind == "" {
+		m.Kind = ResponsibilityVerticalModule
+	}
+	m.UserJourneys = parseStringListArg(m.UserJourneys)
+	m.DependsOnModuleIDs = parseStringListArg(m.DependsOnModuleIDs)
+	return m
+}
+
+// ValidateModuleAssignments 校验模块职责图（写规范/派发前的机器校验）。
+//
+// 规则（方案 §6.2）：
+//   - ModuleID 必填且不重复；
+//   - Kind 合法；
+//   - horizontal_layer 必须有 SplitReason + IntegrationOwnerAgentID；
+//   - 依赖模块要么带 ContractID、要么显式 ContractExempt（"无契约依赖"要留理由）；
+//   - 依赖不能自引用/成环（按声明图做一次 DFS）。
+func ValidateModuleAssignments(mods []ModuleAssignment) error {
+	if len(mods) == 0 {
+		return nil
+	}
+	byID := make(map[string]ModuleAssignment, len(mods))
+	for i, raw := range mods {
+		m := raw.Normalize()
+		if m.ModuleID == "" {
+			return fmt.Errorf("modules[%d] 缺 module_id（模块身份是门禁依据，不允许省略）", i)
+		}
+		if _, ok := byID[m.ModuleID]; ok {
+			return fmt.Errorf("modules[%d] module_id %q 重复（同一模块只能声明一次）", i, m.ModuleID)
+		}
+		if !ValidResponsibilityKind(m.Kind) {
+			return fmt.Errorf("modules[%d] kind %q 非法（可选 vertical_module/horizontal_layer/integration_only/legacy）", i, m.Kind)
+		}
+		if m.Kind == ResponsibilityHorizontalLayer {
+			if m.SplitReason == "" {
+				return fmt.Errorf("modules[%d] %q 是横向技术层拆分但缺 split_reason（必须登记拆分理由）", i, m.ModuleID)
+			}
+			if m.IntegrationOwnerAgentID == "" {
+				return fmt.Errorf("modules[%d] %q 是横向技术层拆分但缺 integration_owner_agent_id（必须指定集成主责，否则没人对完整功能负责）", i, m.ModuleID)
+			}
+		}
+		byID[m.ModuleID] = m
+	}
+	for _, m := range byID {
+		for _, dep := range m.DependsOnModuleIDs {
+			if dep == m.ModuleID {
+				return fmt.Errorf("module %q 依赖自身", m.ModuleID)
+			}
+			d, ok := byID[dep]
+			if !ok {
+				// 依赖的模块不在本次职责图里：无法确认契约状态 → 拒绝（宁可要求补图）。
+				return fmt.Errorf("module %q 依赖未声明的模块 %q（本次职责图缺该模块，无法确认契约是否对齐）", m.ModuleID, dep)
+			}
+			if d.ContractID == "" && !d.ContractExempt {
+				return fmt.Errorf("module %q 依赖 %q，但被依赖模块既无 contract_id 也未声明 contract_exempt（无契约依赖必须显式说明）", m.ModuleID, dep)
+			}
+		}
+	}
+	// 环检测（依赖图必须是 DAG）。
+	color := map[string]int{}
+	var visit func(id string) error
+	visit = func(id string) error {
+		color[id] = 1
+		for _, dep := range byID[id].DependsOnModuleIDs {
+			switch color[dep] {
+			case 1:
+				return fmt.Errorf("module 依赖成环：%s -> %s", id, dep)
+			case 0:
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+		}
+		color[id] = 2
+		return nil
+	}
+	for id := range byID {
+		if color[id] == 0 {
+			if err := visit(id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// parseModulesArg 从 args["modules"] 解析模块职责图：兼容 []ModuleAssignment /
+// []any(map) / JSON 字符串（LLM 经 schema 传入通常是 map 数组）。
+func parseModulesArg(v any) ([]ModuleAssignment, string) {
+	switch vv := v.(type) {
+	case nil:
+		return nil, ""
+	case []ModuleAssignment:
+		return vv, ""
+	case []any:
+		if len(vv) == 0 {
+			return nil, ""
+		}
+		data, err := json.Marshal(vv)
+		if err != nil {
+			return nil, "modules 序列化失败：" + err.Error()
+		}
+		var out []ModuleAssignment
+		if err := json.Unmarshal(data, &out); err != nil {
+			return nil, "modules 解析失败（每条必须是对象）：" + err.Error()
+		}
+		return out, ""
+	case string:
+		t := strings.TrimSpace(vv)
+		if t == "" {
+			return nil, ""
+		}
+		var out []ModuleAssignment
+		if err := json.Unmarshal([]byte(t), &out); err != nil {
+			return nil, "modules 字符串不是合法 JSON 数组：" + err.Error()
+		}
+		return out, ""
+	default:
+		return nil, "modules 必须是对象数组"
+	}
+}

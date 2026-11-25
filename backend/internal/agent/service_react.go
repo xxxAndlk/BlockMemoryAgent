@@ -15,7 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/blockmemory/agent/backend/internal/board" // board 提供任务看板快照（TODO #22）
+	"github.com/blockmemory/agent/backend/internal/acceptctl" // 验收控制面（WP0 skip/off/停止围栏）
+	"github.com/blockmemory/agent/backend/internal/board"     // board 提供任务看板快照（TODO #22）
 	"github.com/blockmemory/agent/backend/internal/domain/decision"
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
@@ -35,13 +36,24 @@ import (
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
+// AcceptanceScope 是验收运行的作用域：会话 + 任务链 + 任务 revision + 工作目录。
+// 控制面（acceptctl）按这条身份做 skip/off/停止围栏与代际隔离——验收的派发、等待、
+// 回调、返工、复验都只认当前有效 key（2026-11-24 WP0 §4.4/§9.5）。
+type AcceptanceScope struct {
+	SessionID     string
+	WorkDir       string
+	Goal          string
+	LogicalTaskID string
+	TaskRevision  uint64
+}
+
 // AcceptanceRunner 交付验收闭环接口（测试助手大改，2026-09-12）：
 // 由 subagent.AcceptanceManager 实现，bootstrap 装配注入。
-// RunWrap 在终答提交前执行验收循环（内含三态开关判定），返回最终交付文本
-// （原文 / 原文+验收通过附报告路径 / 原文+【未验证项】段+报告路径 / 原文+未验收警告）。
+// RunWrapScoped 在终答提交前执行验收循环（内含控制面判定与三态开关判定），返回最终
+// 交付文本（原文 / 原文+验收通过附报告路径 / 原文+【未验证项】段+报告路径 / 原文+未验收说明）。
 // agent 包不能 import subagent（subagent 已 import agent），故接口定义在本侧。
 type AcceptanceRunner interface {
-	RunWrap(ctx context.Context, sessionID, workDir, goal, finalAnswer string) string
+	RunWrapScoped(ctx context.Context, scope AcceptanceScope, finalAnswer string) string
 }
 
 // ReactService 是基于 ReAct（Reasoning + Acting）引擎的 Agent 接口实现。
@@ -262,9 +274,12 @@ type ReactService struct {
 	messenger AgentMessenger
 
 	// acceptance 交付验收闭环（测试助手大改）：runSession/resumeSession 终答提交前
-	// 经 RunWrap 触发 test_assistant 验收循环，返回最终交付文本。
+	// 经 RunWrapScoped 触发 test_assistant 验收循环，返回最终交付文本。
 	// 由 bootstrap 注入 subagent.AcceptanceManager；nil 时原样交付（零行为变化）。
 	acceptance AcceptanceRunner
+	// acceptanceCtl 验收控制面（2026-11-24 WP0）：skip/off/停止围栏与代际隔离的
+	// 会话侧入口。nil 时仅保持历史三态开关语义（旧行为，灰度回退）。
+	acceptanceCtl *acceptctl.Controller
 }
 
 // SetSkillCatalog 注入全局技能池：MetaAgent 会话系统提示追加【可用技能】目录块
@@ -4415,6 +4430,10 @@ func (s *ReactService) runSession(session *reactInternalSession) { // 获取会�
 	if task := s.ensureLogicalTask(runCtx, session, session.Goal, "goal", wd); task != nil {
 		runCtx = withLogicalTaskContext(runCtx, task)
 	}
+	// 验收控制意图（2026-11-24 WP0 §9.4）：用户首条任务书里若明确“不要测试/跳过验收”，
+	// 在当前任务链上落 skip 并取消活跃验收（确定性代码，不靠提示词）。必须在逻辑任务
+	// 绑定之后调用，skip 才能绑到正确的任务链 ID。
+	s.applyAcceptanceIntent(runCtx, session, session.Goal)
 	// 长期记忆撤回（2026-10-24）：任务书同样是真实用户原文——"这个项目以后不要单图
 	// warp"这类纠正必须在首轮就落到长期记忆，否则后续每轮仍在注入旧经验。
 	s.applyMemoryRetraction(runCtx, session, session.Goal, "goal")
@@ -4478,7 +4497,8 @@ func (s *ReactService) runSession(session *reactInternalSession) { // 获取会�
 		if awd == "" {
 			awd = s.workDir()
 		}
-		finalText = s.acceptance.RunWrap(runCtx, session.ID, awd, session.Goal, result.Text)
+		// 带任务链身份调用（控制面按 logical task/revision 做 skip 与代际围栏）。
+		finalText = s.acceptance.RunWrapScoped(runCtx, s.acceptanceScopeOf(session, awd, session.Goal), result.Text)
 	}
 
 	// 运行成功：先落完成事件再翻状态——SSE 流见终态即推 done 帧关流（stream_http.go），
@@ -4668,6 +4688,11 @@ func (s *ReactService) resumeSession(session *reactInternalSession) {
 	if task := s.ensureLogicalTask(runCtx, session, input, "user_message", wd); task != nil {
 		runCtx = withLogicalTaskContext(runCtx, task)
 	}
+	// 验收控制意图（同 runSession）：本轮用户输入（唤醒轮除外）里的明确跳过/恢复短语
+	// 落成结构化控制事件，绑到刚解析的任务链。唤醒轮的系统输入不是用户指令，跳过。
+	if !wakeTurn {
+		s.applyAcceptanceIntent(runCtx, session, input)
+	}
 
 	// 召回旧话题摘要拼到本轮输入前(切换话题后续接上下文);同一话题只注入一次。
 	// 用注入会话 workDir 后的 runCtx(同 runSession):话题摘要 KV 按会话目录解析。
@@ -4731,7 +4756,7 @@ func (s *ReactService) resumeSession(session *reactInternalSession) {
 		if strings.TrimSpace(acceptGoal) == "" {
 			acceptGoal = session.Goal
 		}
-		finalText = s.acceptance.RunWrap(runCtx, session.ID, awd, acceptGoal, result.Text)
+		finalText = s.acceptance.RunWrapScoped(runCtx, s.acceptanceScopeOf(session, awd, acceptGoal), result.Text)
 	}
 
 	// 先落完成事件再翻状态（同 runSession：done 帧关流前事件必须已在列，
@@ -5546,6 +5571,9 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 	s.hydrateDecisions(ctx, session)
 	s.recordDecision(ctx, session, store.DecisionKindDirective, content, "user_message")
 	s.applyMemoryRetraction(ctx, session, content, "user_message")
+	// 验收控制意图（2026-11-24 WP0 §9.4）：运行中的“不要测试了，直接修复”必须立刻
+	// 落成 skip + 取消活跃验收（等到终答钩子才发现就晚了——旧 tester 已在跑）。
+	s.applyAcceptanceIntent(ctx, session, content)
 
 	// 运行中的会话：把新指令**投进 MetaAgent 邮箱**，本轮内的下一个检查点即读到它
 	// （等子 Agent 时 waitForChildren 每周期 drain，立即生效；其他阶段主循环顶部 drain，
@@ -5565,12 +5593,25 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 		// 重启恢复逻辑依据库中 running 状态把会话标记为"因服务重启中断"。
 		s.store.persistHistory(session)
 		s.store.persistEvents(session)
-		// 热驻模式（Domain 热驻）：唤醒全部挂起 Agent--wake 广播（叶子+domain 的
-		// SuspendGate 解除阻塞）+ Paused 域置回 Running（supervisor 收 opResume 续跑
-		// 当前任务）+ 恢复冻结的 idle TTL。旧路径（resumePausedDomain 逐个恢复）仅作
-		// 跨重启兜底（内存槽丢失时）。
+		// 热驻模式（Domain 热驻）：定向唤醒（2026-11-24 WP0 §9.6）。
+		// 旧实现是一次广播唤醒全部挂起 Agent（含旧 tester / 旧代际节点），新消息会
+		// 把上一轮的测试助手与挂起子 Agent 一起复活。现在：
+		//   - 只有用户明确“继续之前所有工作/接着做”才恢复挂起槽（resumeAll=true）；
+		//   - 普通新指令只解开会话挂起（新工作能跑）+ 取消遗留 tester，不默认唤醒；
+		//   - 旧路径（resumePausedDomain 逐个恢复）仅作跨重启兜底（内存槽丢失时）。
 		if s.sessionAgentWaker != nil {
-			s.sessionAgentWaker.ResumeSessionAgents(sessionID)
+			resumeAll := explicitContinueIntent(content)
+			if tw, ok := s.sessionAgentWaker.(interface {
+				ResumeSessionAgentsTargeted(sessionID string, targets []string, resumeSuspended bool) int
+			}); ok {
+				if n := tw.ResumeSessionAgentsTargeted(sessionID, nil, resumeAll); n > 0 {
+					s.store.addEvent(session, eventkind.System, "System",
+						fmt.Sprintf("恢复会话时取消遗留验收测试助手 %d 个（旧验收代际不得复活）。", n),
+						"", "", "", "", "", true)
+				}
+			} else {
+				s.sessionAgentWaker.ResumeSessionAgents(sessionID)
+			}
 		}
 		// PausedOnChild: 优先恢复 earliest paused domain（任意消息，含"继续"与新任务，D1）。
 		// 各 Agent 独立上下文：domain 从 agent_messages 加载 history 续跑，fresh budget。
@@ -6243,9 +6284,9 @@ func (s *ReactService) SetHotResident(enabled bool) {
 // domain supervisor 的 taskStopped 分支收尾（SaveMessages + tree.Idle + trackChildDone
 // + enterIdle）；session 级倒计时停用（idle 域由加权 TTL 治理，用户下次消息才武装）。
 //
-// 边界：Running 会话可停止；awaiting_clarify（2026-10-16 放宽）仅在确有 hook 等待时
-// 受理（"放弃当前提问并停止"，无 hook 的停放态幂等空转）；停止中发消息照常入 Messages，
-// 待会话落入 PausedOnChild 后按既有恢复路由处理（不注入正在收尾的 MetaAgent）。
+// 边界：全停以实际子 Agent/验收为准，覆盖 Running、AwaitingClarify、PausedOnChild、
+// AwaitingChild 与仍有遗留工作的其他状态。停止后的重试只收尾 Running/活跃验收，
+// 不重复武装倒计时或发首轮停止事件；停止中发消息照常入 Messages。
 func (s *ReactService) Stop(ctx context.Context, sessionID string) error {
 	s.store.mu.Lock()
 	session, ok := s.store.sessions[sessionID]
@@ -6253,32 +6294,36 @@ func (s *ReactService) Stop(ctx context.Context, sessionID string) error {
 		s.store.mu.Unlock()
 		return ErrSessionNotFound
 	}
+	// parked 表示没有需要武装销毁倒计时的活 Meta run。即使主 Agent 已停放/暂停，
+	// 子 Agent 和验收仍由本函数统一停止，不能因会话状态提前返回。
+	parked := false
 	switch session.Status {
 	case enums.SessionStatusRunning:
 		// 常规软停止路径。
 	case enums.SessionStatusAwaitingClarify:
-		// 待澄清（2026-10-16 放宽：含子 Agent 提问把会话置入该态）：全停是"放弃当前提问
-		// 并停止"的逃生口——hook 阻塞在 ctx.Done 上，cancelFn/stopCancel 取消即释放提问。
-		// 但无任何 hook 在等时（停放态/重启遗留 waiting 通道为空）没有活 run 会落定，
-		// 武装倒计时后 300s 到期会把停放会话硬销毁落 error——幂等空转（会话本就已停止）。
 		if session.askUser == nil && session.approval == nil && session.askUserBatch == nil {
-			s.store.mu.Unlock()
-			return nil
+			parked = true
 		}
+	case enums.SessionStatusPausedOnChild, enums.SessionStatusAwaitingChild:
+		parked = true
 	default:
-		s.store.mu.Unlock()
-		return fmt.Errorf("%w: session is not running", ErrInvalidSessionState)
+		if !s.hasStopAllWork(sessionID, true) {
+			s.store.mu.Unlock()
+			return fmt.Errorf("%w: session is not running", ErrInvalidSessionState)
+		}
+		parked = true
 	}
-	// T18 选档误判信号②（只落事件不改行为）：集群档 + 本次 run 开始 ≤30s 即被软停
-	// ——疑似"集群档太重（等不及）"。数据锁内取，事件锁外落（下方软停止事件旁）。
 	gearStopDetail := gearSignalOnStop(session.currentGear(), session.runStartedAt)
-	// 1. 置软停止标记（dispatcher 收尾分流依据；domain supervisor 的软停分支与叶子部分回灌共用）。
-	if s.stopMarker != nil {
+	alreadySoftStopped := session.softStopped
+	if alreadySoftStopped && !s.hasStopAllWork(sessionID, false) {
+		s.store.mu.Unlock()
+		return fmt.Errorf("%w: session is stopping", ErrInvalidSessionState)
+	}
+	// 首次与重试都重新取消 Running 节点并围栏验收；只有首次设置标记、倒计时和首轮事件。
+	session.softStopped = true
+	if !alreadySoftStopped && s.stopMarker != nil {
 		s.stopMarker.SetSoftStop(sessionID)
 	}
-	// 2. 触发全部 Running 节点 cancel 回调（不改节点状态，Pause/Idle 由 dispatcher 收尾做）。
-	//    热驻模式与旧模式一致：叶子 ctx 取消走软停分支（部分回灌+取消提示邮件），
-	//    domain 任务 ctx 取消走 supervisor 软停分支（SaveMessages + tree.Idle + enterIdle）。
 	if t := s.TreeFor(sessionID); t != nil {
 		for _, n := range t.Snapshot() {
 			if n.Status == orchestrator.StatusRunning {
@@ -6286,15 +6331,19 @@ func (s *ReactService) Stop(ctx context.Context, sessionID string) error {
 			}
 		}
 	}
-	// 3. 取消 MetaAgent 当前 API 调用：session ctx 取消打断流式 LLM（provider 直透），
-	//    runSession 的 context.Canceled 分支落暂停态（软停止标记区分于硬取消）。
 	cancelFn := session.cancelFn
-	// 中断传播（TODO 第10④）：stopCtx 同步取消——stop 窗口期新派发的子 Agent 与深层
-	// 孙代即刻随会话终止，不再依赖树快照逐节点 StopRunning。
 	stopCancel := session.stopCancel
-	// 4. 销毁倒计时：旧模式启用（到期未续跑硬销毁含 Paused 节点）；
-	//    热驻模式停用——Idle 域由自身加权 TTL 治理（用户下次消息武装）。
-	if s.stopCountdown > 0 && !s.hotResident {
+	s.store.mu.Unlock()
+	if n := s.fenceAcceptanceOnStop(sessionID, "stop_all"); n > 0 {
+		s.store.addEvent(session, eventkind.System, "System",
+			fmt.Sprintf("停止已围栏验收：取消运行中的验收 %d 个，旧验收回调只归档、不返工不复验。", n),
+			"", "", "", "", "", true)
+	}
+	s.store.mu.Lock()
+	if parked {
+		session.Result = "已停止全部任务（含子 Agent 与验收），发送消息可继续"
+	}
+	if !alreadySoftStopped && !parked && s.stopCountdown > 0 && !s.hotResident {
 		deadline := time.Now().Add(s.stopCountdown)
 		session.destroyAt = &deadline
 		session.stopTimer = time.AfterFunc(s.stopCountdown, func() {
@@ -6303,33 +6352,31 @@ func (s *ReactService) Stop(ctx context.Context, sessionID string) error {
 	}
 	s.store.mu.Unlock()
 
-	// 取消 MetaAgent 当前 API 调用：session ctx 取消打断流式 LLM（provider 直透），
-	// runSession/resumeSession 的 context.Canceled 分支落暂停态（软停止标记区分于
-	// 硬取消）。两种模式都执行--旧模式否则 MetaAgent 卡在跑中的 LLM 调用上，
-	// 会话长期 Running，倒计时到期即整体销毁。
 	if cancelFn != nil {
 		cancelFn()
 	}
-	// 中断传播（TODO 第10④）：全树在飞子 Agent（含 stop 窗口期新派发/孙代）≤瞬时取消；
-	// domain 走既有软停收尾转 Idle 热驻，续跑前 restartSessionContext 重建 stopCtx。
 	if stopCancel != nil {
 		stopCancel()
 	}
 
-	if s.hotResident {
-		s.store.addEvent(session, eventkind.System, "System",
-			"软停止: 叶子任务已停止，领域 Agent 转入热驻（下次消息后进入存活倒计时），发送消息可续跑", "", "", "", "", "", true)
-	} else {
-		s.store.addEvent(session, eventkind.System, "System",
-			fmt.Sprintf("软停止: 已停止全部子任务（%s 后未续跑将销毁）", s.stopCountdown), "", "", "", "", "", true)
+	if !alreadySoftStopped {
+		if parked {
+			s.store.addEvent(session, eventkind.System, "System",
+				"已停止全部任务：主 Agent 停放、全部子 Agent 与运行中的验收已取消（旧验收回调只归档，不会返工或复验）。", "", "", "", "", "", true)
+		} else if s.hotResident {
+			s.store.addEvent(session, eventkind.System, "System",
+				"软停止: 叶子任务已停止，领域 Agent 转入热驻（下次消息后进入存活倒计时），发送消息可续跑", "", "", "", "", "", true)
+		} else {
+			s.store.addEvent(session, eventkind.System, "System",
+				fmt.Sprintf("软停止: 已停止全部子任务（%s 后未续跑将销毁）", s.stopCountdown), "", "", "", "", "", true)
+		}
+		if gearStopDetail != "" {
+			s.store.addEventDetail(session, eventkind.System, "System",
+				"档位信号: 集群档会话刚开始（≤30s）即被停止，疑似档位过重",
+				"", "", "", "", "", true, gearStopDetail)
+		}
 	}
-	// T18 信号②落事件（type=system，「档位信号:」前缀 + detail_json 结构化字段）。
-	if gearStopDetail != "" {
-		s.store.addEventDetail(session, eventkind.System, "System",
-			"档位信号: 集群档会话刚开始（≤30s）即被停止，疑似档位过重",
-			"", "", "", "", "", true, gearStopDetail)
-	}
-	log.Printf("[service] SOFT-STOP: session=%s countdown=%s hotResident=%t", sessionID, s.stopCountdown, s.hotResident)
+	log.Printf("[service] SOFT-STOP: session=%s countdown=%s hotResident=%t retry=%t", sessionID, s.stopCountdown, s.hotResident, alreadySoftStopped)
 	return nil
 }
 
@@ -6453,6 +6500,10 @@ func (s *ReactService) cancelSoftStopState(sessionID string) {
 		session.stopTimer.Stop()
 		session.stopTimer = nil
 		session.destroyAt = nil
+	}
+	// 续跑已脱离软停止窗口（幂等标记清空：下一次 Stop 才重新生效）。
+	if ok {
+		session.softStopped = false
 	}
 	s.store.mu.Unlock()
 	if s.stopMarker != nil {

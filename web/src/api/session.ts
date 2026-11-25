@@ -276,13 +276,86 @@ export function cancelSession(id: string): Promise<{ session_id: string; status:
   return fetchJson(`/sessions/${id}/cancel`, { method: 'POST' })
 }
 
-/** 停止（TODO #37 软停止；2026-10-16 统一停止按钮）：
- *  opts.stop_children 缺省 true=全停（软停止语义，可续跑）；
- *  false=只停主 Agent——运行中的子 Agent 继续执行、结果保留，发消息续跑时整合。 */
-export function stopSession(id: string, opts?: { stop_children?: boolean }): Promise<{ session_id: string; status: string }> {
+/** 停止（TODO #37 软停止；2026-10-16 统一停止按钮；2026-11-24 WP0 停止回执）：
+ *  opts.mode = 'stop_all'（默认，前端弹窗默认全停）| 'meta_only'（高级选项：只停主 Agent）。
+ *  向后兼容 opts.stop_children（false 等价 meta_only）。
+ *  返回值带 receipt：applied_mode/root_cancelled/agent_count/stopped_count/acceptance_count/
+ *  failed_node_ids/status（applied|partial|noop|failed）——前端必须展示**实际结果**，
+ *  不能把弹窗关闭当成停止成功。
+ */
+export function stopSession(id: string, opts?: { stop_children?: boolean; mode?: StopMode; request_id?: string }): Promise<StopResponse> {
+  const mode: StopMode = opts?.mode ?? (opts?.stop_children === false ? 'meta_only' : 'stop_all')
+  const requestId = opts?.request_id ?? `web-stop-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   return fetchJson(`/sessions/${id}/stop`, {
     method: 'POST',
-    body: JSON.stringify({ stop_children: opts?.stop_children ?? true }),
+    body: JSON.stringify({ mode, request_id: requestId, stop_children: mode === 'stop_all' }),
+  })
+}
+
+/** 停止模式：stop_all=主 Agent+全部子 Agent（含活跃验收）；meta_only=只停主 Agent。 */
+export type StopMode = 'stop_all' | 'meta_only'
+
+/** 停止回执（后端 StopReceipt，2026-11-24 WP0 §4.5）。 */
+export interface StopReceipt {
+  request_id: string
+  session_id: string
+  requested_mode: StopMode
+  applied_mode: StopMode | 'none'
+  requested_at: string
+  root_cancelled: boolean
+  agent_count: number
+  stopped_count: number
+  acceptance_count: number
+  failed_node_ids?: string[]
+  status: 'applied' | 'partial' | 'failed' | 'noop'
+  note?: string
+}
+
+export interface StopResponse {
+  session_id: string
+  status: string
+  receipt?: StopReceipt
+}
+
+/** 验收控制面状态（GET /sessions/{id}/accept，WP0）。 */
+export interface AcceptanceControlState {
+  session_id: string
+  enabled: boolean
+  active?: number
+  control?: {
+    session_id: string
+    logical_task_id: string
+    task_revision?: number
+    acceptance_generation: number
+    skip_acceptance: boolean
+    skip_reason?: string
+    skip_requested_by?: string
+    tester_mode_snapshot?: string
+    state: string
+    updated_at?: string
+    note?: string
+  }
+  events?: Array<{ kind: string; detail?: string; created_at?: string }>
+}
+
+/** 查询验收控制状态（前端展示「验收已跳过/已关闭」与代际）。 */
+export function getAcceptanceControl(id: string): Promise<AcceptanceControlState> {
+  return fetchJson(`/sessions/${id}/accept`)
+}
+
+/** 显式跳过当前任务链验收（POST /sessions/{id}/accept/skip）。 */
+export function skipAcceptance(id: string, reason?: string): Promise<{ session_id: string; skip_acceptance: boolean; cancelled_runs: number; acceptance_generation: number }> {
+  return fetchJson(`/sessions/${id}/accept/skip`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: reason ?? '' }),
+  })
+}
+
+/** 解除验收跳过（恢复验收；POST /sessions/{id}/accept/resume）。 */
+export function resumeAcceptance(id: string): Promise<{ session_id: string; skip_acceptance: boolean; cancelled_runs: number; acceptance_generation: number }> {
+  return fetchJson(`/sessions/${id}/accept/resume`, {
+    method: 'POST',
+    body: JSON.stringify({}),
   })
 }
 

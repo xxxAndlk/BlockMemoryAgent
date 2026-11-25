@@ -8,6 +8,7 @@ package config
 //	agent.action_transaction_mode      off|shadow|enforce   默认 off
 //	agent.semantic_edit_mode           off|shadow|enforce   默认 off
 //	agent.contract_verification_mode   off|shadow|enforce   默认 shadow
+//	agent.module_responsibility_gate   off|shadow|enforce   默认 shadow（2026-11-24 WP1）
 //
 // 纪律：
 //   - 默认只观察：logical_task/contract_verification 先跑 shadow 对拍，
@@ -67,6 +68,7 @@ func (c *Config) applyHarnessModeDefaults() {
 	c.Agent.ActionTransactionMode = normalizeHarnessMode("action_transaction_mode", c.Agent.ActionTransactionMode, HarnessModeOff)
 	c.Agent.SemanticEditMode = normalizeHarnessMode("semantic_edit_mode", c.Agent.SemanticEditMode, HarnessModeOff)
 	c.Agent.ContractVerificationMode = normalizeHarnessMode("contract_verification_mode", c.Agent.ContractVerificationMode, HarnessModeShadow)
+	c.Agent.ModuleResponsibilityGate = normalizeHarnessMode("module_responsibility_gate", c.Agent.ModuleResponsibilityGate, HarnessModeShadow)
 	if c.Agent.CheckpointMaxFiles <= 0 {
 		c.Agent.CheckpointMaxFiles = 20000
 	}

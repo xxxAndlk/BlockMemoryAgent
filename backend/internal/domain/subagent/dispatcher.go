@@ -539,6 +539,21 @@ type Dispatcher struct {
 	// 热驻模式下触限暂停波及全树：叶子与 domain 的 SuspendGate.Park 阻塞在 wake 上。
 	suspendStates sync.Map
 
+	// moduleGateMode 模块主责门禁模式（2026-11-24 WP1）：off|shadow|enforce，
+	// 默认 shadow（只记录本应拒绝的派发）。bootstrap 按 config 注入。
+	moduleGateMode string
+	// moduleMu / moduleRegs 会话级模块职责登记（module_gate.go）：按 module_id 判
+	// 重复垂直主责、横向拆分集成主责与依赖契约。
+	moduleMu   sync.Mutex
+	moduleRegs map[string]*sessionModuleRegistry
+
+	// contracts 版本化模块契约服务（2026-11-24 WP2）：send_message 的契约问答持久化
+	// 与阻塞判定。nil 时零行为（send_message 保持既有语义）。
+	contracts *team.ContractService
+	// contractQuestionGate 阻塞契约问答的完成门模式：off|shadow|enforce。
+	// enforce 下存在未解决的阻塞问题时终答不执行独立验收（blocked_contract）。
+	contractQuestionGate string
+
 	// pushedViolations 已推送契约违例指纹集合（TODO #70 去重）：键 "parentID\x00指纹"，
 	// 同指纹不重推——每波兄弟完成即重跑契约检查时，未修复的旧违例只推一次，
 	// 复验仍未过时升级文案"已知违例仍未修复"而非原样重发（实证 2026-08-25：
@@ -2613,7 +2628,14 @@ func (t *sendMessageTool) Description() string {
 		"注意：把问句标成 reply/info 时对方不会按询问处置（不触发\"当轮必须回复\"纪律），你会等到沉默。" +
 		"目标 Agent 已销毁时返回\"消息未送达\"。" +
 		"reply_to：回答提问时填来信的 id（来信注入头 [mailbox from X id=…] 里有），" +
-		"未填时系统自动配对最近一条该方向的未答提问；问答超时会升级给你的上级。"
+		"未填时系统自动配对最近一条该方向的未答提问；问答超时会升级给你的上级。\n" +
+		"契约问答（2026-11-24，跨模块协作必用）：涉及跨模块接口/响应/Cookie/鉴权/按钮链路时，" +
+		"带 contract_id（已 WriteSpec 的模块契约）+ module_id + revision（契约版本）+ topic；" +
+		"blocking=true 表示该问题未答就不能继续（依赖方会保持 blocked_contract、验收不执行）；" +
+		"required_at=before_implementation/on_contract_change/before_integration 标注何时必须答。" +
+		"回答契约提问时必须带 resolves_revision=你回答的契约版本（旧版本答复只会归档、不解决当前问题）；" +
+		"答复落 answered 后由提问方确认 resolved。参数两种写法：contract={contract_id,module_id,revision,topic,blocking,required_at}，" +
+		"或平铺 contract_id/module_id/contract_topic/resolves_revision/blocking。"
 }
 
 // Execute 执行 send_message 工具调用。
@@ -2694,6 +2716,10 @@ func (t *sendMessageTool) Execute(ctx context.Context, args map[string]any) *too
 		return &tool.Result{Tool: "send_message", Error: fmt.Sprintf("消息未送达: %v", err)}
 	}
 
+	// 契约问答元数据（2026-11-24 WP2 §4.3）：request/escalate 带 contract 时持久化
+	// 阻塞问题；reply 带 resolves_revision 时按 revision 解决（旧版本答复只归档）。
+	contractNote := d.persistContractQuestion(ctx, fromID, toID, replyTo, id, msg.ThreadID, msgType, subject, body, args)
+
 	// 问答配对登记：request/escalate 入册等答，patrol sweep 超时升级；Send 已把
 	// 缺省 ThreadID 回填为消息 ID，这里直接读。
 	if (msgType == mailbox.MsgRequest || msgType == mailbox.MsgEscalate) && d.pendingReqs != nil {
@@ -2735,7 +2761,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, args map[string]any) *too
 	return &tool.Result{
 		Tool:    "send_message",
 		Success: true,
-		Output:  id + mislabeledInquiryHint(msgType, subject, body),
+		Output:  id + contractNote + mislabeledInquiryHint(msgType, subject, body),
 	}
 }
 
@@ -3163,6 +3189,11 @@ func (t *callSubAgentTool) Description() string {
 		"takeover=异名续建时填旧 domain 名，看板未完成条目迁移留痕（同名续建自动覆盖无需填）；" +
 		"task_id/attempt_id/plan_version=精确绑定已批准计划的单个任务（看板只更新该任务，旧 attempt 迟到结果被拒绝；普通派发省略保持按领域整组语义）；" +
 		"worktree=true 隔离派发到 git worktree 副本（子 Agent 全部文件写入落在副本，主目录零写入；成功收尾产出全量 patch，用 merge_worktree review 看完整 diff 后 merge/reject——仅文件级独立且需并行的任务使用；与 reuse_agent_id 互斥，热驻 domain 不支持）。\n" +
+		"模块主责（2026-11-24）：module_id=用户可感知功能模块身份（如「订单列表」「订单详情」，同一个按钮/接口/鉴权/回显链路的全部工作归一个模块）；module_name=中文展示名；" +
+		"responsibility_kind=vertical_module(默认，端到端主责)/horizontal_layer(前端/后端等技术层拆分)/integration_only(只做联调)；" +
+		"横向层拆分必须带 split_reason + integration_owner_agent_id（谁的活由谁收口），否则 enforce 下拒派；" +
+		"depends_on_modules=[跨模块依赖的 module_id]，依赖项必须带 contract_id（版本化契约）或 contract_exempt+contract_exempt_reason；" +
+		"同一模块出现第二个 vertical 主责会被拒（主责唯一）；跨模块接口/鉴权/Cookie/按钮链路必须先对齐契约，未解决的阻塞契约问答会让验收保持 blocked_contract。\n" +
 		"可调用的 role_id：" + strings.Join(entries, "；") + "。"
 }
 
@@ -3472,6 +3503,13 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 	if reuseAgentID != "" && strings.TrimSpace(task) == "" {
 		return &tool.Result{Tool: "call_sub_agent", Error: "task is required", Category: tool.ResultCategoryValidationRejected}
 	}
+	// 模块主责门禁（2026-11-24 WP1 §6.2）：在派发前判定"同一模块是否被多个技术层
+	// Agent 各自宣称完成 / 横向拆分是否缺集成主责 / 依赖模块是否无契约"。
+	// shadow 只记录并回警告；enforce 直接拒派，让主 Agent 修正任务图再派。
+	gateDec := d.checkModuleResponsibility(ctx, parentID, args)
+	if gateDec.Reject != "" {
+		return &tool.Result{Tool: "call_sub_agent", Error: gateDec.Reject, Category: tool.ResultCategoryValidationRejected}
+	}
 	// spec 豁免（TODO 第七项②）：spec_exempt 角色跳过 WriteSpec 强制门——
 	// scout 类侦察角色本身就是"先定位"的工具，spec 先于侦察存在则门永远挡住合法路径。
 	var specWarn string
@@ -3499,6 +3537,8 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 		errRes.Tool = "call_sub_agent"
 		return errRes
 	}
+	// 派发成功才登记模块归属：vertical 的首个派发者成为该模块唯一主责。
+	d.confirmModuleAssignment(gateDec, roleID, subAgentID)
 	out := subAgentID
 	if takeover != "" && takeover != strings.TrimSpace(domain) {
 		out += fmt.Sprintf("（已接管旧领域 %q 的未完成看板条目并留痕）", takeover)
@@ -3510,6 +3550,9 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 	}
 	if specWarn != "" {
 		warns = append(warns, specWarn)
+	}
+	if gw := moduleGateWarnText(gateDec); gw != "" {
+		warns = append(warns, gw)
 	}
 	if len(warns) > 0 {
 		out += "。警告: " + strings.Join(warns, "；")
@@ -6495,6 +6538,8 @@ type specMirror struct {
 	Files        []string       `json:"files,omitempty"`
 	VerifyLevels []string       `json:"verify_levels,omitempty"`
 	Contract     *tool.Contract `json:"contract,omitempty"`
+	// Modules 模块职责图（2026-11-24 WP1）：派发门禁与子 Agent 注入的机器依据。
+	Modules []tool.ModuleAssignment `json:"modules,omitempty"`
 }
 
 // parentSpecRecord 是父 Agent spec 的结构化缓存（æ ¡éªåå±/å¥çº¦/éªæ¶å±çº§）：
@@ -6924,6 +6969,26 @@ func renderSpecPrefix(s specMirror) string {
 		b.WriteString("验收层级: ")
 		b.WriteString(strings.Join(s.VerifyLevels, "/"))
 		b.WriteByte('\n')
+	}
+	if len(s.Modules) > 0 {
+		b.WriteString("模块职责:\n")
+		for _, m := range s.Modules {
+			kind := string(m.Kind)
+			if kind == "" {
+				kind = string(tool.ResponsibilityVerticalModule)
+			}
+			fmt.Fprintf(&b, "  - %s (%s)", m.ModuleID, kind)
+			if m.ModuleName != "" {
+				fmt.Fprintf(&b, " %s", m.ModuleName)
+			}
+			if m.IntegrationOwnerAgentID != "" {
+				fmt.Fprintf(&b, " 集成主责=%s", m.IntegrationOwnerAgentID)
+			}
+			if m.ContractID != "" {
+				fmt.Fprintf(&b, " 契约=%s@r%d", m.ContractID, m.ContractRevision)
+			}
+			b.WriteByte('\n')
+		}
 	}
 	// 范围锚定：规范是父 Agent 的全局目标（常含多领域拆分与其他 Agent 职责），
 	// 你的执行范围以 task 正文为准。其他 Agent 的进度与你无关——不要等待、不要汇报、
@@ -7537,4 +7602,550 @@ func sessionIDFromAgentID(agentID string) string {
 		return agentID[:idx]
 	}
 	return agentID
+}
+
+// ---------------------------------------------------------------------------
+// 模块主责与横向拆分门禁（2026-11-24 WP1，原 module_gate.go 合并至此）
+// ---------------------------------------------------------------------------
+
+// module_gate.go 模块主责与横向拆分门禁（2026-11-24 改造方案 §6.2 / WP1）。
+//
+// 背景：事故会话把任务按"前端 Agent / 后端 Agent"横向拆分，没有任何 Agent 对
+// "按钮点下去到底能不能用"的完整结果负责；接口不一致要到最终测试才暴露。
+// 本文件在 Dispatcher 创建子 Agent 之前做机器门禁（不靠提示词自觉）：
+//
+//   - 同一 ModuleID 同时出现多个互相独立宣称完成的技术层 Agent → 拒绝/记录；
+//   - kind=horizontal_layer 缺 split_reason 或 integration_owner_agent_id → 拒绝/记录；
+//   - 模块依赖的模块既无 contract_id 也无显式 contract_exempt → 拒绝/记录；
+//   - 未声明 module_id 的派发按 legacy 记录（不假装满足新门禁），但放行——
+//     单模块小任务本来就不需要团队编排（§6.1）。
+//
+// 灰度：agent.module_responsibility_gate = off|shadow|enforce（默认 shadow）。
+// shadow 只记录本应拒绝的派发并打日志/回警告，不改变现有行为；enforce 真正拒派。
+
+// ModuleGateMode 门禁模式取值（与 internal/config.HarnessMode* 同值）。
+const (
+	ModuleGateOff     = "off"
+	ModuleGateShadow  = "shadow"
+	ModuleGateEnforce = "enforce"
+)
+
+// ModuleGateRejectedEvent 门禁拒绝/记录的统一日志前缀（审计与指标采集依据）。
+const ModuleGateRejectedEvent = "module.assignment.split_rejected"
+
+// moduleRecord 一个模块在本会话内的职责归属（进程内观测，重启按需由事件底账重建）。
+type moduleRecord struct {
+	ModuleID                string
+	ModuleName              string
+	Kind                    tool.ResponsibilityKind
+	OwnerAgentID            string
+	IntegrationOwnerAgentID string
+	ContractID              string
+	ContractRevision        uint64
+	ContractExempt          bool
+	SplitReason             string
+	// DispatchedAgentIDs 本模块历史上参与派发的 Agent（观测/诊断用）。
+	DispatchedAgentIDs []string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// sessionModuleRegistry 会话级模块职责登记表。
+type sessionModuleRegistry struct {
+	mu      sync.Mutex
+	modules map[string]*moduleRecord
+	// rejections 被门禁拒绝/本应拒绝的派发记录（shadow 期对拍误报用）。
+	rejections []moduleRejection
+}
+
+// moduleRejection 一次门禁判定结果（拒绝或本应拒绝）。
+type moduleRejection struct {
+	ModuleID string
+	AgentID  string
+	RoleID   string
+	Reason   string
+	At       time.Time
+	Enforced bool
+}
+
+// moduleArgs 是 call_sub_agent 的模块职责参数（全部可选：省略=legacy）。
+type moduleArgs struct {
+	ModuleID                string
+	ModuleName              string
+	Kind                    tool.ResponsibilityKind
+	OwnerAgentID            string
+	IntegrationOwnerAgentID string
+	SplitReason             string
+	ContractID              string
+	ContractRevision        uint64
+	ContractExempt          bool
+	ContractExemptReason    string
+	DependsOn               []string
+}
+
+// empty 判定是否未声明模块身份（legacy 派发）。
+func (a moduleArgs) empty() bool { return strings.TrimSpace(a.ModuleID) == "" }
+
+// parseModuleArgs 从 call_sub_agent args 解析模块职责参数。
+func parseModuleArgs(args map[string]any) moduleArgs {
+	getStr := func(k string) string {
+		s, _ := args[k].(string)
+		return strings.TrimSpace(s)
+	}
+	getBool := func(k string) bool {
+		v, ok := args[k].(bool)
+		return ok && v
+	}
+	a := moduleArgs{
+		ModuleID:                getStr("module_id"),
+		ModuleName:              getStr("module_name"),
+		Kind:                    tool.ResponsibilityKind(getStr("responsibility_kind")),
+		OwnerAgentID:            getStr("module_owner_agent_id"),
+		IntegrationOwnerAgentID: getStr("integration_owner_agent_id"),
+		SplitReason:             getStr("split_reason"),
+		ContractID:              getStr("contract_id"),
+		ContractRevision:        uint64(int64Arg(args, "contract_revision")),
+		ContractExempt:          getBool("contract_exempt"),
+		ContractExemptReason:    getStr("contract_exempt_reason"),
+		DependsOn:               parseStringList(args["depends_on_modules"]),
+	}
+	if a.Kind == "" {
+		a.Kind = tool.ResponsibilityVerticalModule
+	}
+	return a
+}
+
+// parseStringList 从 args 值提取字符串列表（兼容 []any / []string / 单字符串）。
+func parseStringList(v any) []string {
+	var out []string
+	add := func(s string) {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	switch vv := v.(type) {
+	case []string:
+		for _, s := range vv {
+			add(s)
+		}
+	case []any:
+		for _, x := range vv {
+			if s, ok := x.(string); ok {
+				add(s)
+			}
+		}
+	case string:
+		for _, part := range strings.Split(vv, ",") {
+			add(part)
+		}
+	}
+	return out
+}
+
+// moduleRegistryFor 取/建会话级模块登记表。
+func (d *Dispatcher) moduleRegistryFor(sessionID string) *sessionModuleRegistry {
+	if d == nil || sessionID == "" {
+		return nil
+	}
+	d.moduleMu.Lock()
+	defer d.moduleMu.Unlock()
+	if d.moduleRegs == nil {
+		d.moduleRegs = map[string]*sessionModuleRegistry{}
+	}
+	reg, ok := d.moduleRegs[sessionID]
+	if !ok {
+		reg = &sessionModuleRegistry{modules: map[string]*moduleRecord{}}
+		d.moduleRegs[sessionID] = reg
+	}
+	return reg
+}
+
+// WithModuleResponsibilityGate 注入门禁模式（bootstrap 按 config 注入；空=shadow）。
+func (d *Dispatcher) WithModuleResponsibilityGate(mode string) *Dispatcher {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ModuleGateOff:
+		d.moduleGateMode = ModuleGateOff
+	case ModuleGateEnforce:
+		d.moduleGateMode = ModuleGateEnforce
+	default:
+		d.moduleGateMode = ModuleGateShadow
+	}
+	return d
+}
+
+// WithContractService 注入版本化契约服务（WP2；nil=关闭契约问答持久化）。
+func (d *Dispatcher) WithContractService(svc *team.ContractService) *Dispatcher {
+	d.contracts = svc
+	return d
+}
+
+// WithContractQuestionGate 注入阻塞契约问答完成门模式：off|shadow|enforce。
+func (d *Dispatcher) WithContractQuestionGate(mode string) *Dispatcher {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off":
+		d.contractQuestionGate = "off"
+	case "enforce":
+		d.contractQuestionGate = "enforce"
+	default:
+		d.contractQuestionGate = "shadow"
+	}
+	return d
+}
+
+// ContractQuestionGateMode 返回当前完成门模式（诊断/测试用）。
+func (d *Dispatcher) ContractQuestionGateMode() string {
+	if d == nil || d.contractQuestionGate == "" {
+		return "shadow"
+	}
+	return d.contractQuestionGate
+}
+
+// ModuleGateMode 返回当前门禁模式（诊断/测试用）。
+func (d *Dispatcher) ModuleGateMode() string {
+	if d == nil || d.moduleGateMode == "" {
+		return ModuleGateShadow
+	}
+	return d.moduleGateMode
+}
+
+// HasModuleAssignments 会话是否已登记模块主责（模块交付完成门用：off 档
+// 只对模块交付追加"未经验收"，普通问答不打扰）。
+func (d *Dispatcher) HasModuleAssignments(sessionID string) bool {
+	if d == nil || sessionID == "" {
+		return false
+	}
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return false
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return len(reg.modules) > 0
+}
+
+// ModuleAssignments 返回会话内模块职责登记快照（HTTP 查询/测试用）。
+func (d *Dispatcher) ModuleAssignments(sessionID string) []moduleRecord {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	out := make([]moduleRecord, 0, len(reg.modules))
+	for _, r := range reg.modules {
+		cp := *r
+		cp.DispatchedAgentIDs = append([]string(nil), r.DispatchedAgentIDs...)
+		out = append(out, cp)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ModuleID < out[j].ModuleID })
+	return out
+}
+
+// ModuleRejections 返回会话内门禁拒绝/本应拒绝记录（shadow 期对拍误报用）。
+func (d *Dispatcher) ModuleRejections(sessionID string) []moduleRejection {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	out := make([]moduleRejection, len(reg.rejections))
+	copy(out, reg.rejections)
+	return out
+}
+
+// moduleGateDecision 一次派发前的门禁判定结果。
+type moduleGateDecision struct {
+	// Reject 非空 = 拒绝派发（仅 enforce 下生效；shadow 转为警告）。
+	Reject string
+	// Warn 放行时的结构化警告（回给父 Agent，让它修正任务图）。
+	Warn []string
+	// Args 解析后的模块参数（派发成功后登记用）。
+	Args moduleArgs
+	// SessionID 会话 ID（登记用）。
+	SessionID string
+}
+
+// checkModuleResponsibility 派发前的机器门禁（§6.2）。
+//
+// 只在明确声明了模块身份时才做严格判定；未声明（legacy）按观测记录放行——
+// 门禁要阻止的是"同模块多人各自宣称完成"，不是禁止单 Agent 小任务。
+func (d *Dispatcher) checkModuleResponsibility(ctx context.Context, parentID string, args map[string]any) moduleGateDecision {
+	dec := moduleGateDecision{Args: parseModuleArgs(args)}
+	if d == nil {
+		return dec
+	}
+	sid := tool.SessionIDFromContext(ctx)
+	if sid == "" {
+		if i := strings.Index(parentID, "/"); i > 0 {
+			sid = parentID[:i]
+		}
+	}
+	dec.SessionID = sid
+	mode := d.ModuleGateMode()
+	if mode == ModuleGateOff {
+		return dec
+	}
+	if dec.Args.empty() {
+		// legacy：记录观测（不伪造模块身份），放行。
+		d.recordModuleRejection(sid, "", parentID, "legacy: 未声明 module_id（单模块小任务允许；多模块协作必须声明）", mode == ModuleGateEnforce)
+		return dec
+	}
+	reg := d.moduleRegistryFor(sid)
+	if reg == nil {
+		return dec
+	}
+
+	var problems []string
+	if !tool.ValidResponsibilityKind(dec.Args.Kind) {
+		problems = append(problems, fmt.Sprintf("kind %q 非法", dec.Args.Kind))
+	}
+	if dec.Args.Kind == tool.ResponsibilityHorizontalLayer {
+		if dec.Args.SplitReason == "" {
+			problems = append(problems, "横向技术层拆分缺 split_reason（必须登记拆分理由）")
+		}
+		if dec.Args.IntegrationOwnerAgentID == "" {
+			problems = append(problems, "横向技术层拆分缺 integration_owner_agent_id（必须指定集成主责，否则没人对完整功能负责）")
+		} else if dec.Args.IntegrationOwnerAgentID == dec.Args.OwnerAgentID && dec.Args.OwnerAgentID != "" {
+			problems = append(problems, "integration_owner_agent_id 与 module_owner_agent_id 相同：集成主责不能由技术层实现者兼任")
+		}
+	}
+	reg.mu.Lock()
+	rec := reg.modules[dec.Args.ModuleID]
+	// 同模块已由别的 Agent 垂直承接，再来一个垂直主责 = 责任分裂。
+	if rec != nil && rec.OwnerAgentID != "" && dec.Args.Kind == tool.ResponsibilityVerticalModule {
+		if dec.Args.OwnerAgentID != "" && dec.Args.OwnerAgentID != rec.OwnerAgentID {
+			problems = append(problems, fmt.Sprintf("模块 %s 已有垂直主责 %s：同一模块不能有第二个独立垂直主责（横向例外必须声明 integration_owner_agent_id）",
+				dec.Args.ModuleID, rec.OwnerAgentID))
+		} else if dec.Args.OwnerAgentID == "" {
+			problems = append(problems, fmt.Sprintf("模块 %s 已有垂直主责 %s：新派发必须复用该主责（reuse），或改派 integration_only 承接集成",
+				dec.Args.ModuleID, rec.OwnerAgentID))
+		}
+	}
+	// 依赖模块必须有契约或显式豁免。
+	for _, dep := range dec.Args.DependsOn {
+		if dep == dec.Args.ModuleID {
+			problems = append(problems, fmt.Sprintf("模块 %s 依赖自身", dep))
+			continue
+		}
+		depRec, ok := reg.modules[dep]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("依赖模块 %s 尚未登记/未声明（无法确认契约是否对齐）", dep))
+			continue
+		}
+		if depRec.ContractID == "" && !depRec.ContractExempt {
+			problems = append(problems, fmt.Sprintf("依赖模块 %s 既无 contract_id 也未声明 contract_exempt（无契约依赖必须显式说明）", dep))
+		}
+	}
+	reg.mu.Unlock()
+
+	if len(problems) == 0 {
+		return dec
+	}
+	reason := ModuleGateRejectedEvent + ": " + strings.Join(problems, "；")
+	if mode == ModuleGateEnforce {
+		dec.Reject = "模块主责门禁拒绝派发：" + strings.Join(problems, "；") +
+			"。【修正】为同一功能模块指定唯一垂直主责；若确需横向拆分，声明 split_reason + integration_owner_agent_id 并让集成主责提交端到端完成证据；依赖模块补 contract_id 或 contract_exempt。"
+	}
+	dec.Warn = append(dec.Warn, "模块主责门禁（"+mode+"）："+strings.Join(problems, "；"))
+	d.recordModuleRejection(sid, dec.Args.ModuleID, parentID, reason, mode == ModuleGateEnforce)
+	return dec
+}
+
+// recordModuleRejection 记录一次门禁判定（shadow 与 enforce 都留底，便于对拍误报）。
+func (d *Dispatcher) recordModuleRejection(sessionID, moduleID, agentID, reason string, enforced bool) {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return
+	}
+	reg.mu.Lock()
+	reg.rejections = append(reg.rejections, moduleRejection{
+		ModuleID: moduleID, AgentID: agentID, Reason: reason,
+		At: time.Now(), Enforced: enforced,
+	})
+	// 单会话保留最近 100 条，防长会话无界增长。
+	if len(reg.rejections) > 100 {
+		reg.rejections = reg.rejections[len(reg.rejections)-100:]
+	}
+	reg.mu.Unlock()
+	log.Printf("[module-gate] %s session=%s agent=%s module=%s enforced=%t reason=%s",
+		ModuleGateRejectedEvent, sessionID, agentID, moduleID, enforced, reason)
+}
+
+// confirmModuleAssignment 派发成功后登记模块归属：
+// vertical_module 的首个派发者成为该模块主责；horizontal_layer/integration_only 只登记参与关系。
+func (d *Dispatcher) confirmModuleAssignment(dec moduleGateDecision, roleID, subAgentID string) {
+	if d == nil || dec.Args.empty() || dec.SessionID == "" {
+		return
+	}
+	reg := d.moduleRegistryFor(dec.SessionID)
+	if reg == nil {
+		return
+	}
+	a := dec.Args
+	now := time.Now()
+	reg.mu.Lock()
+	rec := reg.modules[a.ModuleID]
+	if rec == nil {
+		rec = &moduleRecord{ModuleID: a.ModuleID, CreatedAt: now}
+		reg.modules[a.ModuleID] = rec
+	}
+	rec.ModuleName = a.ModuleName
+	rec.Kind = a.Kind
+	rec.IntegrationOwnerAgentID = a.IntegrationOwnerAgentID
+	rec.ContractID = a.ContractID
+	rec.ContractRevision = a.ContractRevision
+	rec.ContractExempt = a.ContractExempt
+	rec.SplitReason = a.SplitReason
+	rec.UpdatedAt = now
+	// 唯一垂直主责：声明了 owner 用声明值；否则首个垂直派发者成为主责。
+	if a.OwnerAgentID != "" && rec.OwnerAgentID == "" {
+		rec.OwnerAgentID = a.OwnerAgentID
+	}
+	if a.Kind == tool.ResponsibilityVerticalModule && rec.OwnerAgentID == "" {
+		rec.OwnerAgentID = subAgentID
+	}
+	rec.DispatchedAgentIDs = append(rec.DispatchedAgentIDs, subAgentID)
+	reg.mu.Unlock()
+	log.Printf("[module-gate] assignment session=%s module=%s kind=%s owner=%s integrator=%s agent=%s role=%s",
+		dec.SessionID, a.ModuleID, a.Kind, rec.OwnerAgentID, rec.IntegrationOwnerAgentID, subAgentID, roleID)
+}
+
+// moduleGateWarnText 把门禁警告合并进 call_sub_agent 的警告串。
+func moduleGateWarnText(dec moduleGateDecision) string {
+	if len(dec.Warn) == 0 {
+		return ""
+	}
+	return strings.Join(dec.Warn, "；")
+}
+
+// ---------------------------------------------------------------------------
+// 契约问答持久化（2026-11-24 WP2 §4.3）
+// ---------------------------------------------------------------------------
+
+// contractMsgMeta send_message 的契约元数据（嵌套 contract 对象或平铺参数）。
+type contractMsgMeta struct {
+	ContractID string
+	ModuleID   string
+	Topic      string
+	Revision   uint64
+	Blocking   bool
+	RequiredAt string
+}
+
+// parseContractMsgMeta 解析 send_message 的契约问答元数据。
+// 支持两种形态：args["contract"] = {contract_id, module_id, revision, topic, blocking,
+// required_at}，或平铺的 contract_id/resolves_revision 等键（兼容手写调用）。
+func parseContractMsgMeta(args map[string]any) contractMsgMeta {
+	getStr := func(v any) string {
+		s, _ := v.(string)
+		return strings.TrimSpace(s)
+	}
+	var meta contractMsgMeta
+	if m, ok := args["contract"].(map[string]any); ok {
+		meta.ContractID = getStr(m["contract_id"])
+		meta.ModuleID = getStr(m["module_id"])
+		meta.Topic = getStr(m["topic"])
+		meta.Revision = uint64(int64Arg(m, "revision"))
+		if b, ok := m["blocking"].(bool); ok {
+			meta.Blocking = b
+		}
+		meta.RequiredAt = getStr(m["required_at"])
+	} else if raw, ok := args["contract"].(string); ok && strings.TrimSpace(raw) != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			meta.ContractID = getStr(m["contract_id"])
+			meta.ModuleID = getStr(m["module_id"])
+			meta.Topic = getStr(m["topic"])
+			meta.Revision = uint64(int64Arg(m, "revision"))
+			if b, ok := m["blocking"].(bool); ok {
+				meta.Blocking = b
+			}
+			meta.RequiredAt = getStr(m["required_at"])
+		}
+	}
+	if meta.ContractID == "" {
+		meta.ContractID = getStr(args["contract_id"])
+	}
+	if meta.ModuleID == "" {
+		meta.ModuleID = getStr(args["module_id"])
+	}
+	if meta.Topic == "" {
+		meta.Topic = getStr(args["contract_topic"])
+	}
+	if meta.Revision == 0 {
+		meta.Revision = uint64(int64Arg(args, "resolves_revision"))
+	}
+	if meta.RequiredAt == "" {
+		meta.RequiredAt = getStr(args["required_at"])
+	}
+	if b, ok := args["blocking"].(bool); ok {
+		meta.Blocking = b
+	}
+	return meta
+}
+
+// persistContractQuestion 持久化契约问答状态并返回给发送方的说明（空串=零行为）。
+//
+//   - request/escalate + contract_id → 登记 open 问题（blocking 由参数声明）；
+//   - reply + contract_id + resolves_revision → 按 revision 解决；revision 不匹配/缺失
+//     → stale_archived / missing_revision（旧答复不得解决当前问题）；
+//   - 无 contract_id → 完全不介入（普通消息零行为变化）。
+func (d *Dispatcher) persistContractQuestion(ctx context.Context, fromID, toID, replyTo, msgID, threadID string,
+	msgType mailbox.MessageType, subject, body string, args map[string]any) string {
+	if d == nil || d.contracts == nil {
+		return ""
+	}
+	meta := parseContractMsgMeta(args)
+	if meta.ContractID == "" {
+		return ""
+	}
+	sid := sessionIDFromAgentID(fromID)
+	if sid == "" {
+		return ""
+	}
+	switch msgType {
+	case mailbox.MsgRequest, mailbox.MsgEscalate:
+		topic := meta.Topic
+		if topic == "" {
+			topic = subject
+		}
+		q := &team.ContractQuestion{
+			SessionID: sid, ContractID: meta.ContractID, ModuleID: meta.ModuleID,
+			Revision: meta.Revision, Topic: topic, Blocking: meta.Blocking,
+			RequiredAt: meta.RequiredAt, State: team.QuestionOpen,
+			AskedBy: fromID, AskedTo: toID, MessageID: msgID, ThreadID: threadID,
+		}
+		if _, err := d.contracts.AskQuestion(ctx, q); err != nil {
+			log.Printf("[contract] persist question failed: session=%s contract=%s err=%v", sid, meta.ContractID, err)
+			return ""
+		}
+		blockingWord := "非阻塞"
+		if meta.Blocking {
+			blockingWord = "阻塞"
+		}
+		return fmt.Sprintf("\n【契约问答】已登记%s问题（contract=%s r%d topic=%s）：未解决前依赖任务保持 blocked_contract，超时升级、不会自动通过。",
+			blockingWord, meta.ContractID, meta.Revision, textutil.TruncateRunes(topic, 60, "…"))
+	case mailbox.MsgReply:
+		if replyTo == "" {
+			return ""
+		}
+		q, state, err := d.contracts.AnswerQuestion(ctx, sid, replyTo, meta.Revision, body)
+		if err != nil {
+			log.Printf("[contract] answer question failed: session=%s msg=%s err=%v", sid, replyTo, err)
+			return ""
+		}
+		switch state {
+		case "missing_revision":
+			return "\n【契约问答】答复缺 resolves_revision（contract.revision）：旧版本/无版本回复不能解决当前问题，本条只作普通回复，问题仍为 open。"
+		case team.QuestionStaleReply:
+			return fmt.Sprintf("\n【契约问答】答复基于旧 revision（答复=%d，问题=%d）：只归档、不解决当前问题（契约已变更需按新版本重新对齐）。",
+				meta.Revision, q.Revision)
+		case team.QuestionAnswered:
+			return "\n【契约问答】已记录答复（问题进入 answered）：模块主责确认答复可用后再标记 resolved。"
+		case team.QuestionResolved:
+			return "\n【契约问答】非阻塞问题已解决。"
+		}
+	}
+	return ""
 }

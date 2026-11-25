@@ -21,12 +21,15 @@ package team
 //   - verified（机器证据）与 accepted（用户决定）永远分离（§3.4）。
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1024,4 +1027,679 @@ func renderRules(rules []ResourceRule) string {
 		parts = append(parts, r.Kind+":"+r.Value)
 	}
 	return strings.Join(parts, "；")
+}
+
+// ---------------------------------------------------------------------------
+// 版本化模块契约与阻塞问答（2026-11-24 WP2，原 module_contract.go 合并至此）
+// ---------------------------------------------------------------------------
+
+// module_contract.go 版本化模块契约与阻塞问答（2026-11-24 改造方案 §4.2/§4.3/§7，WP2）。
+//
+// 背景：现有 Contract 偏符号/DOM/脚本/签名静态检查，无法证明"请求响应、Cookie、鉴权、
+// 按钮链路"一致；问答也只存在进程内，重启后已读未答状态丢失。本文件定义：
+//
+//   - ModuleContract：不可变 revision 的跨模块契约（端点/动作绑定/参与方确认）；
+//   - ContractQuestion：阻塞问答的持久化状态（提问 revision、答复 revision、解决/超时/升级）；
+//   - ContractService：expected-revision CAS 变更、旧 revision 回复隔离、阻塞问题查询。
+//
+// 纪律（§7）：
+//   - 单方不得改约：变更必须带 expected_revision，不匹配即拒绝并返回当前版本；
+//   - 旧回复只归档：答复的 revision 与当前 revision 不一致时不解决当前问题；
+//   - 未解决的阻塞问题不能让依赖任务静默进入完成（调用方按 OpenBlocking 判定）；
+//   - 记录带 owner（硬约定）；事件只追加。
+
+// 契约状态（§5.1）。
+const (
+	ContractStatusDraft               = "draft"
+	ContractStatusAligning            = "aligning"
+	ContractStatusAligned             = "aligned"
+	ContractStatusFrozen              = "frozen"
+	ContractStatusIntegrating         = "integrating"
+	ContractStatusVerified            = "verified"
+	ContractStatusDeliveredUnverified = "delivered_unverified"
+	ContractStatusRevised             = "revised"
+)
+
+// 契约事件类型（append-only）。
+const (
+	ContractEventProposed    = "module.contract.proposed"
+	ContractEventAlign       = "module.contract.alignment_requested"
+	ContractEventAligned     = "module.contract.aligned"
+	ContractEventFrozen      = "module.contract.frozen"
+	ContractEventRevised     = "module.contract.revised"
+	ContractEventVerified    = "module.contract.verified"
+	ContractEventQuestionAsk = "contract.question.asked"
+	ContractEventQuestionRep = "contract.question.replied"
+	ContractEventQuestionTO  = "contract.question.timed_out"
+	ContractEventQuestionEsc = "contract.question.escalated"
+	ContractEventQuestionRes = "contract.question.resolved"
+	ContractEventQuestionStl = "contract.question.stale"
+)
+
+// 对齐时点（§4.3）。
+const (
+	AlignBeforeImplementation = "before_implementation"
+	AlignOnContractChange     = "on_contract_change"
+	AlignBeforeIntegration    = "before_integration"
+)
+
+// 阻塞问题状态。
+const (
+	QuestionOpen       = "open"
+	QuestionAnswered   = "answered"
+	QuestionTimedOut   = "timed_out"
+	QuestionEscalated  = "escalated"
+	QuestionResolved   = "resolved"
+	QuestionStaleReply = "stale_archived"
+)
+
+// 契约错误（调用方按类型分支）。
+var (
+	ErrContractRevisionStale = errors.New("contract revision stale")
+	ErrContractNotAligned    = errors.New("contract not aligned")
+	ErrContractQuestionOpen  = errors.New("blocking contract question unresolved")
+)
+
+// ContractEndpoint 端点契约：方法/路径/schema/鉴权/Cookie/代理/传输。
+type ContractEndpoint struct {
+	Name string `json:"name"`
+	// Method + Path 是真实路由（前端代理与后端路由的对应关系写在 Proxy）。
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	// RequestSchema / ResponseSchema 必须是机器可比较的结构（内联 JSON Schema 或
+	// 可定位的 schema 文件路径），散文描述一律拒收（§4.2）。
+	RequestSchema  string `json:"request_schema"`
+	ResponseSchema string `json:"response_schema"`
+	// SuccessExample / ErrorExamples 真实响应样例（可为 JSON 文本）。
+	SuccessExample string   `json:"success_example,omitempty"`
+	ErrorExamples  []string `json:"error_examples,omitempty"`
+	ErrorCodes     []string `json:"error_codes,omitempty"`
+	// Auth 鉴权来源、刷新/过期行为、未登录响应。
+	Auth string `json:"auth,omitempty"`
+	// Cookie 名称、作用域、SameSite、Secure、HttpOnly、跨域要求（不记录真实 Cookie 值）。
+	Cookie string `json:"cookie,omitempty"`
+	// Proxy 前端开发代理与后端真实路由的对应关系。
+	Proxy string `json:"proxy,omitempty"`
+	// UploadField 上传字段名；DownloadURLField 下载 URL 字段名；DownloadTTLSeconds 过期时间。
+	UploadField        string `json:"upload_field,omitempty"`
+	DownloadURLField   string `json:"download_url_field,omitempty"`
+	DownloadTTLSeconds int    `json:"download_ttl_seconds,omitempty"`
+}
+
+// ContractActionBinding UI 动作到端点的绑定（按钮链路的完成门依据）。
+type ContractActionBinding struct {
+	UIActionID       string   `json:"ui_action_id"`
+	ComponentOwner   string   `json:"component_owner,omitempty"`
+	EndpointNames    []string `json:"endpoint_names,omitempty"`
+	LoadingBehavior  string   `json:"loading_behavior,omitempty"`
+	SuccessBehavior  string   `json:"success_behavior,omitempty"`
+	FailureBehavior  string   `json:"failure_behavior,omitempty"`
+	ExpectedEvidence []string `json:"expected_evidence,omitempty"`
+}
+
+// ContractParticipant 契约参与方与确认状态。
+type ContractParticipant struct {
+	AgentID  string `json:"agent_id"`
+	Role     string `json:"role,omitempty"`
+	ModuleID string `json:"module_id,omitempty"`
+	// Required 必须确认（未确认不得进入 aligned）。
+	Required bool `json:"required"`
+	// AlignedRevision 已确认的 revision（0=未确认）。
+	AlignedRevision uint64    `json:"aligned_revision,omitempty"`
+	AlignedAt       time.Time `json:"aligned_at,omitempty"`
+}
+
+// ModuleContract 一个模块的跨模块契约（某 revision 的不可变快照）。
+type ModuleContract struct {
+	Owner        string                  `json:"owner"`
+	SessionID    string                  `json:"session_id"`
+	ContractID   string                  `json:"contract_id"`
+	ModuleID     string                  `json:"module_id"`
+	Revision     uint64                  `json:"revision"`
+	Status       string                  `json:"status"`
+	Participants []ContractParticipant   `json:"participants,omitempty"`
+	Endpoints    []ContractEndpoint      `json:"endpoints,omitempty"`
+	Actions      []ContractActionBinding `json:"actions,omitempty"`
+	CreatedBy    string                  `json:"created_by,omitempty"`
+	CreatedAt    time.Time               `json:"created_at,omitempty"`
+	UpdatedAt    time.Time               `json:"updated_at,omitempty"`
+	ContentHash  string                  `json:"content_hash,omitempty"`
+}
+
+// ContractEvent append-only 契约事件。
+type ContractEvent struct {
+	EventID     int64     `json:"event_id,omitempty"`
+	Owner       string    `json:"owner"`
+	SessionID   string    `json:"session_id"`
+	ContractID  string    `json:"contract_id"`
+	Revision    uint64    `json:"revision"`
+	Kind        string    `json:"kind"`
+	Payload     string    `json:"payload,omitempty"`
+	Idempotency string    `json:"idempotency_key,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+}
+
+// ContractQuestion 阻塞问答（持久化状态，重启可恢复）。
+type ContractQuestion struct {
+	Owner      string `json:"owner"`
+	SessionID  string `json:"session_id"`
+	ContractID string `json:"contract_id"`
+	ModuleID   string `json:"module_id,omitempty"`
+	// Revision 是提问时的契约 revision（答复必须解决同一 revision）。
+	Revision         uint64    `json:"revision"`
+	Topic            string    `json:"topic"`
+	Blocking         bool      `json:"blocking"`
+	RequiredAt       string    `json:"required_at,omitempty"`
+	State            string    `json:"state"`
+	AskedBy          string    `json:"asked_by"`
+	AskedTo          string    `json:"asked_to"`
+	MessageID        string    `json:"message_id,omitempty"`
+	ThreadID         string    `json:"thread_id,omitempty"`
+	AskedAt          time.Time `json:"asked_at,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+	ResolvedRevision uint64    `json:"resolved_revision,omitempty"`
+	Answer           string    `json:"answer,omitempty"`
+	// EscalatedTo / EscalatedAt 超时升级去向（不无限等待，也不静默放行）。
+	EscalatedTo string `json:"escalated_to,omitempty"`
+}
+
+// ModuleContractStore 契约与问答的持久化接口（内存实现供测试，PG 实现在 store 包）。
+type ModuleContractStore interface {
+	LoadContract(ctx context.Context, sessionID, contractID string) (*ModuleContract, error)
+	SaveContract(ctx context.Context, c *ModuleContract) error
+	AppendContractEvent(ctx context.Context, ev ContractEvent) error
+	SaveQuestion(ctx context.Context, q *ContractQuestion) error
+	LoadQuestion(ctx context.Context, sessionID, messageID string) (*ContractQuestion, error)
+	ListQuestions(ctx context.Context, sessionID string) ([]*ContractQuestion, error)
+}
+
+// ContractService 契约变更与问答的唯一权威。
+type ContractService struct {
+	store ModuleContractStore
+	now   func() time.Time
+	mu    sync.Mutex // 串行化同一进程内的 revision CAS
+}
+
+// NewContractService 构造服务；store 为 nil 时退化为内存（测试/未接 DB）。
+func NewContractService(store ModuleContractStore) *ContractService {
+	if store == nil {
+		store = NewMemoryContractStore()
+	}
+	return &ContractService{store: store, now: time.Now}
+}
+
+// Store 返回底层存储（诊断/查询端点用）。
+func (s *ContractService) Store() ModuleContractStore { return s.store }
+
+// NormalizeContract 规范化契约（幂等；同输入同 hash）。
+func NormalizeModuleContract(c *ModuleContract) error {
+	if c == nil {
+		return fmt.Errorf("module contract required")
+	}
+	c.ContractID = strings.TrimSpace(c.ContractID)
+	c.SessionID = strings.TrimSpace(c.SessionID)
+	c.ModuleID = strings.TrimSpace(c.ModuleID)
+	c.Status = strings.TrimSpace(c.Status)
+	if c.ContractID == "" || c.SessionID == "" || c.ModuleID == "" {
+		return fmt.Errorf("module contract: contract_id/session_id/module_id required")
+	}
+	if c.Revision == 0 {
+		c.Revision = 1
+	}
+	if c.Status == "" {
+		c.Status = ContractStatusDraft
+	}
+	for i := range c.Endpoints {
+		e := &c.Endpoints[i]
+		e.Name = strings.TrimSpace(e.Name)
+		e.Method = strings.ToUpper(strings.TrimSpace(e.Method))
+		e.Path = strings.TrimSpace(e.Path)
+		e.ErrorCodes = dedupeStrings(parseCommaList(e.ErrorCodes))
+	}
+	for i := range c.Actions {
+		a := &c.Actions[i]
+		a.UIActionID = strings.TrimSpace(a.UIActionID)
+		a.EndpointNames = dedupeStrings(a.EndpointNames)
+	}
+	for i := range c.Participants {
+		p := &c.Participants[i]
+		p.AgentID = strings.TrimSpace(p.AgentID)
+	}
+	raw, err := json.Marshal(struct {
+		ModuleID  string                  `json:"m"`
+		Endpoints []ContractEndpoint      `json:"e"`
+		Actions   []ContractActionBinding `json:"a"`
+	}{c.ModuleID, c.Endpoints, c.Actions})
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	c.ContentHash = hex.EncodeToString(sum[:])
+	return nil
+}
+
+// ValidateContract 校验契约可执行性：端点必须有方法/路径与机器可比较 schema。
+func ValidateModuleContract(c *ModuleContract) error {
+	if c == nil {
+		return fmt.Errorf("module contract required")
+	}
+	if len(c.Endpoints) == 0 && len(c.Actions) == 0 {
+		return fmt.Errorf("module contract: endpoints 或 actions 至少一项（没有可校验的接口/动作不能叫契约）")
+	}
+	for i, e := range c.Endpoints {
+		if e.Method == "" || e.Path == "" {
+			return fmt.Errorf("endpoints[%d] %q: method/path required", i, e.Name)
+		}
+		if !isStructuredSchema(e.RequestSchema) {
+			return fmt.Errorf("endpoints[%d] %q: request_schema 不是机器可比较的结构（内联 JSON Schema 或 schema 文件路径），散文描述不算契约", i, e.Name)
+		}
+		if !isStructuredSchema(e.ResponseSchema) {
+			return fmt.Errorf("endpoints[%d] %q: response_schema 不是机器可比较的结构（内联 JSON Schema 或 schema 文件路径）", i, e.Name)
+		}
+	}
+	for i, a := range c.Actions {
+		if a.UIActionID == "" {
+			return fmt.Errorf("actions[%d]: ui_action_id required", i)
+		}
+	}
+	return nil
+}
+
+// isStructuredSchema 判定 schema 是否机器可比较：以内联 JSON（{ 或 [）或
+// .json/.yaml/.yml 文件路径开头；纯散文（"返回正常数据"）拒收。
+func isStructuredSchema(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+		return true
+	}
+	lt := strings.ToLower(t)
+	for _, ext := range []string{".json", ".yaml", ".yml", ".schema"} {
+		if strings.HasSuffix(lt, ext) || strings.Contains(lt, ext+"#") {
+			return true
+		}
+	}
+	return false
+}
+
+// Propose 以 compare-and-swap 语义提交契约变更（§7.3）：
+// expectedRevision 不匹配 → 拒绝并返回当前版本（不覆盖别人的修改）。
+func (s *ContractService) Propose(ctx context.Context, c *ModuleContract, expectedRevision uint64, actor string) (*ModuleContract, error) {
+	if s == nil {
+		return nil, fmt.Errorf("contract service disabled")
+	}
+	if err := NormalizeModuleContract(c); err != nil {
+		return nil, err
+	}
+	if err := ValidateModuleContract(c); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.store.LoadContract(ctx, c.SessionID, c.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		if expectedRevision != 0 {
+			return nil, fmt.Errorf("%w: 契约不存在，expected_revision=%d", ErrContractRevisionStale, expectedRevision)
+		}
+		c.Revision = 1
+		c.Status = ContractStatusDraft
+		c.CreatedBy = actor
+		c.CreatedAt = s.now()
+		c.UpdatedAt = c.CreatedAt
+		if err := s.store.SaveContract(ctx, c); err != nil {
+			return nil, err
+		}
+		_ = s.store.AppendContractEvent(ctx, ContractEvent{
+			SessionID: c.SessionID, ContractID: c.ContractID, Revision: c.Revision,
+			Kind: ContractEventProposed, Payload: c.ContentHash, Idempotency: c.ContractID + "@r1",
+		})
+		return c, nil
+	}
+	if expectedRevision != cur.Revision {
+		return nil, fmt.Errorf("%w: expected_revision=%d，当前=%d（请先对齐当前版本再提交）", ErrContractRevisionStale, expectedRevision, cur.Revision)
+	}
+	// revision 不可原地覆盖：递增 + 旧确认失效（参与方必须重新确认新版本）。
+	c.Revision = cur.Revision + 1
+	c.CreatedAt = cur.CreatedAt
+	c.CreatedBy = cur.CreatedBy
+	c.UpdatedAt = s.now()
+	c.Status = ContractStatusRevised
+	for i := range c.Participants {
+		c.Participants[i].AlignedRevision = 0
+		c.Participants[i].AlignedAt = time.Time{}
+	}
+	if err := s.store.SaveContract(ctx, c); err != nil {
+		return nil, err
+	}
+	_ = s.store.AppendContractEvent(ctx, ContractEvent{
+		SessionID: c.SessionID, ContractID: c.ContractID, Revision: c.Revision,
+		Kind: ContractEventRevised, Payload: c.ContentHash, Idempotency: fmt.Sprintf("%s@r%d", c.ContractID, c.Revision),
+	})
+	return c, nil
+}
+
+// Align 记录一个参与方对当前 revision 的确认；全部必需参与方确认后进入 aligned。
+func (s *ContractService) Align(ctx context.Context, sessionID, contractID, agentID string) (*ModuleContract, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.store.LoadContract(ctx, sessionID, contractID)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return nil, fmt.Errorf("contract %s not found", contractID)
+	}
+	now := s.now()
+	found := false
+	allRequired := true
+	for i := range cur.Participants {
+		p := &cur.Participants[i]
+		if p.AgentID == agentID {
+			p.AlignedRevision = cur.Revision
+			p.AlignedAt = now
+			found = true
+		}
+		if p.Required && p.AlignedRevision != cur.Revision {
+			allRequired = false
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("agent %s 不是契约 %s 的参与方", agentID, contractID)
+	}
+	if allRequired {
+		cur.Status = ContractStatusAligned
+	} else if cur.Status != ContractStatusAligned {
+		cur.Status = ContractStatusAligning
+	}
+	cur.UpdatedAt = now
+	if err := s.store.SaveContract(ctx, cur); err != nil {
+		return nil, err
+	}
+	_ = s.store.AppendContractEvent(ctx, ContractEvent{
+		SessionID: sessionID, ContractID: contractID, Revision: cur.Revision,
+		Kind: ContractEventAligned, Payload: agentID,
+		Idempotency: fmt.Sprintf("%s@r%d:%s", contractID, cur.Revision, agentID),
+	})
+	return cur, nil
+}
+
+// AskQuestion 持久化一个契约阻塞问题（request/escalate 发送时调用）。
+//
+// 同一个待答问题（同 contract/revision/topic）重复发送只刷新更新时间，不重复开单。
+func (s *ContractService) AskQuestion(ctx context.Context, q *ContractQuestion) (*ContractQuestion, error) {
+	if q == nil || strings.TrimSpace(q.ContractID) == "" {
+		return nil, fmt.Errorf("contract question: contract_id required")
+	}
+	q.ContractID = strings.TrimSpace(q.ContractID)
+	q.SessionID = strings.TrimSpace(q.SessionID)
+	q.Topic = strings.TrimSpace(q.Topic)
+	q.State = QuestionOpen
+	if q.RequiredAt == "" {
+		q.RequiredAt = AlignBeforeImplementation
+	}
+	q.AskedAt = s.now()
+	q.UpdatedAt = q.AskedAt
+	if err := s.store.SaveQuestion(ctx, q); err != nil {
+		return nil, err
+	}
+	_ = s.store.AppendContractEvent(ctx, ContractEvent{
+		SessionID: q.SessionID, ContractID: q.ContractID, Revision: q.Revision,
+		Kind: ContractEventQuestionAsk, Payload: q.Topic, Idempotency: questionKey(q),
+	})
+	return q, nil
+}
+
+// AnswerQuestion 处理一次答复（reply 到达时调用）：
+//   - 答复 revision 与提问 revision 不一致 → stale_archived（不解决当前问题，只归档）；
+//   - 一致 → answered；blocking=false 的问题可直接 resolved。
+func (s *ContractService) AnswerQuestion(ctx context.Context, sessionID, messageID string, answeredRevision uint64, answer string) (*ContractQuestion, string, error) {
+	q, err := s.store.LoadQuestion(ctx, sessionID, messageID)
+	if err != nil || q == nil {
+		return nil, "", fmt.Errorf("contract question not found: message=%s", messageID)
+	}
+	if answeredRevision == 0 {
+		// 回复必须带它解决的 ContractRevision（§4.3）：缺版本号的答复只提示，
+		// 不解决当前问题——否则"不知道基于哪版"的答复会把新问题误销账。
+		return q, "missing_revision", nil
+	}
+	if q.Revision != 0 && answeredRevision != q.Revision {
+		// 旧 revision 回复只归档：问题状态保持不变（仍 open），否则 OpenBlocking
+		// 会以为问题已被处理而放行依赖任务——这违反"旧回复不得解决新版本问题"。
+		// 归档事实只进 append-only 事件底账（可查、可审计），不改投影状态。
+		_ = s.store.AppendContractEvent(ctx, ContractEvent{
+			SessionID: sessionID, ContractID: q.ContractID, Revision: q.Revision,
+			Kind: ContractEventQuestionStl, Payload: fmt.Sprintf("answered_revision=%d current=%d answer=%s", answeredRevision, q.Revision, truncateText(answer, 200)),
+			Idempotency: questionKey(q) + fmt.Sprintf(":stale:r%d:%d", answeredRevision, s.now().UnixNano()),
+		})
+		return q, QuestionStaleReply, nil
+	}
+	q.ResolvedRevision = answeredRevision
+	q.Answer = truncateText(answer, 2000)
+	q.UpdatedAt = s.now()
+	if q.Blocking {
+		q.State = QuestionAnswered
+	} else {
+		q.State = QuestionResolved
+	}
+	if err := s.store.SaveQuestion(ctx, q); err != nil {
+		return nil, "", err
+	}
+	_ = s.store.AppendContractEvent(ctx, ContractEvent{
+		SessionID: sessionID, ContractID: q.ContractID, Revision: q.Revision,
+		Kind: ContractEventQuestionRes, Payload: q.State, Idempotency: questionKey(q) + ":reply",
+	})
+	return q, q.State, nil
+}
+
+// ResolveAnswered 把已答复的阻塞问题标记为 resolved（主责确认答复可用后）。
+func (s *ContractService) ResolveAnswered(ctx context.Context, sessionID, messageID string) (*ContractQuestion, error) {
+	q, err := s.store.LoadQuestion(ctx, sessionID, messageID)
+	if err != nil || q == nil {
+		return nil, fmt.Errorf("contract question not found: message=%s", messageID)
+	}
+	if q.State != QuestionAnswered && q.State != QuestionOpen {
+		return q, nil
+	}
+	q.State = QuestionResolved
+	q.UpdatedAt = s.now()
+	if err := s.store.SaveQuestion(ctx, q); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// TimeoutQuestion 超时升级（不自动通过、也不无限等待）：状态落 timed_out/escalated。
+func (s *ContractService) TimeoutQuestion(ctx context.Context, sessionID, messageID, escalatedTo string) (*ContractQuestion, error) {
+	q, err := s.store.LoadQuestion(ctx, sessionID, messageID)
+	if err != nil || q == nil {
+		return nil, fmt.Errorf("contract question not found: message=%s", messageID)
+	}
+	if q.State != QuestionOpen {
+		return q, nil
+	}
+	q.State = QuestionTimedOut
+	if strings.TrimSpace(escalatedTo) != "" {
+		q.State = QuestionEscalated
+		q.EscalatedTo = escalatedTo
+	}
+	q.UpdatedAt = s.now()
+	if err := s.store.SaveQuestion(ctx, q); err != nil {
+		return nil, err
+	}
+	kind := ContractEventQuestionTO
+	if q.State == QuestionEscalated {
+		kind = ContractEventQuestionEsc
+	}
+	_ = s.store.AppendContractEvent(ctx, ContractEvent{
+		SessionID: sessionID, ContractID: q.ContractID, Revision: q.Revision,
+		Kind: kind, Payload: q.State, Idempotency: questionKey(q) + ":timeout",
+	})
+	return q, nil
+}
+
+// OpenBlocking 返回会话内仍未解决的阻塞问题（验收/完成门据此判 blocked_contract）。
+func (s *ContractService) OpenBlocking(ctx context.Context, sessionID string) ([]*ContractQuestion, error) {
+	qs, err := s.store.ListQuestions(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ContractQuestion, 0, len(qs))
+	for _, q := range qs {
+		if !q.Blocking {
+			continue
+		}
+		// answered 仍需主责确认（ResolveAnswered）后才解除阻塞：回复本身不等于
+		// 对齐完成，不能让依赖任务靠"有人回了话"静默进入完成（§4.3）。
+		switch q.State {
+		case QuestionOpen, QuestionAnswered, QuestionTimedOut, QuestionEscalated:
+			out = append(out, q)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].AskedAt.Before(out[j].AskedAt) })
+	return out, nil
+}
+
+// Current 读取当前契约（不存在返回 nil）。
+func (s *ContractService) Current(ctx context.Context, sessionID, contractID string) (*ModuleContract, error) {
+	return s.store.LoadContract(ctx, sessionID, contractID)
+}
+
+func questionKey(q *ContractQuestion) string {
+	return fmt.Sprintf("%s|%s|r%d|%s", q.SessionID, q.ContractID, q.Revision, q.MessageID)
+}
+
+func parseCommaList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		for _, part := range strings.Split(s, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func truncateText(s string, max int) string {
+	if max <= 0 || len([]rune(s)) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max]) + "…"
+}
+
+// ---------------------------------------------------------------------------
+// MemoryContractStore：默认内存实现（单元测试 / 未接 DB）
+// ---------------------------------------------------------------------------
+
+// MemoryContractStore 内存契约/问题/事件存储。
+type MemoryContractStore struct {
+	mu        sync.Mutex
+	contracts map[string]*ModuleContract
+	questions map[string]*ContractQuestion
+	events    []ContractEvent
+}
+
+// NewMemoryContractStore 构造内存存储。
+func NewMemoryContractStore() *MemoryContractStore {
+	return &MemoryContractStore{contracts: map[string]*ModuleContract{}, questions: map[string]*ContractQuestion{}}
+}
+
+func contractKey(sessionID, contractID string) string { return sessionID + "|" + contractID }
+
+// LoadContract 读取契约副本。
+func (m *MemoryContractStore) LoadContract(_ context.Context, sessionID, contractID string) (*ModuleContract, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.contracts[contractKey(sessionID, contractID)]
+	if !ok {
+		return nil, nil
+	}
+	cp := *c
+	cp.Participants = append([]ContractParticipant(nil), c.Participants...)
+	cp.Endpoints = append([]ContractEndpoint(nil), c.Endpoints...)
+	cp.Actions = append([]ContractActionBinding(nil), c.Actions...)
+	return &cp, nil
+}
+
+// SaveContract 覆盖写契约投影。
+func (m *MemoryContractStore) SaveContract(_ context.Context, c *ModuleContract) error {
+	if c == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *c
+	m.contracts[contractKey(c.SessionID, c.ContractID)] = &cp
+	return nil
+}
+
+// AppendContractEvent 追加契约事件。
+func (m *MemoryContractStore) AppendContractEvent(_ context.Context, ev ContractEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ev.EventID = int64(len(m.events) + 1)
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now()
+	}
+	m.events = append(m.events, ev)
+	return nil
+}
+
+// SaveQuestion 保存问题状态（按 question key = session|message_id）。
+func (m *MemoryContractStore) SaveQuestion(_ context.Context, q *ContractQuestion) error {
+	if q == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := q.SessionID + "|" + q.MessageID
+	if q.MessageID == "" {
+		// 未带消息 ID（提问先落库、消息落库后回填）：用契约+主题+revision 做键。
+		key = fmt.Sprintf("%s|%s|%d|%s", q.SessionID, q.ContractID, q.Revision, q.Topic)
+	}
+	cp := *q
+	m.questions[key] = &cp
+	return nil
+}
+
+// LoadQuestion 按 (session, message_id) 读取问题。
+func (m *MemoryContractStore) LoadQuestion(_ context.Context, sessionID, messageID string) (*ContractQuestion, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q, ok := m.questions[sessionID+"|"+messageID]
+	if !ok {
+		return nil, nil
+	}
+	cp := *q
+	return &cp, nil
+}
+
+// ListQuestions 列出会话内问题。
+func (m *MemoryContractStore) ListQuestions(_ context.Context, sessionID string) ([]*ContractQuestion, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*ContractQuestion, 0, len(m.questions))
+	for _, q := range m.questions {
+		if q.SessionID != sessionID {
+			continue
+		}
+		cp := *q
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+// Events 读取全部事件（测试用）。
+func (m *MemoryContractStore) Events() []ContractEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ContractEvent, len(m.events))
+	copy(out, m.events)
+	return out
 }

@@ -54,6 +54,8 @@ type MDFrontmatter struct {
 	Scenes []string `yaml:"scenes,omitempty"`
 	// Baseline 对标基线产物清单（TODO #75），仅 spec slot 填充。
 	Baseline []string `yaml:"baseline,omitempty"`
+	// Modules 模块职责图（2026-11-24 WP1），仅 spec slot 填充。
+	Modules []ModuleAssignment `yaml:"modules,omitempty"`
 }
 
 // EncodeSharedMD 把 shared memory 槽位编码为 MD（frontmatter + body=content）。
@@ -91,6 +93,7 @@ func EncodeSpecMD(agentID string, spec Spec, files map[string]int64) string {
 		Probes:       spec.Probes,
 		Scenes:       spec.Scenes,
 		Baseline:     spec.Baseline,
+		Modules:      spec.Modules,
 	}
 	return encodeMD(fm, renderSpecBody(spec))
 }
@@ -167,6 +170,37 @@ func renderSpecBody(s Spec) string {
 			b.WriteString("- `")
 			b.WriteString(strings.TrimSpace(bl))
 			b.WriteString("`\n")
+		}
+		b.WriteByte('\n')
+	}
+	if len(s.Modules) > 0 {
+		b.WriteString("## 模块职责\n")
+		for _, m := range s.Modules {
+			kind := m.Kind
+			if kind == "" {
+				kind = ResponsibilityVerticalModule
+			}
+			fmt.Fprintf(&b, "- `%s`", m.ModuleID)
+			if m.ModuleName != "" {
+				fmt.Fprintf(&b, "（%s）", m.ModuleName)
+			}
+			fmt.Fprintf(&b, " 职责=%s", kind)
+			if m.OwnerAgentID != "" {
+				fmt.Fprintf(&b, " 主责=%s", m.OwnerAgentID)
+			}
+			if m.IntegrationOwnerAgentID != "" {
+				fmt.Fprintf(&b, " 集成主责=%s", m.IntegrationOwnerAgentID)
+			}
+			if m.SplitReason != "" {
+				fmt.Fprintf(&b, " 拆分理由=%s", m.SplitReason)
+			}
+			if m.ContractID != "" {
+				fmt.Fprintf(&b, " 契约=%s@r%d", m.ContractID, m.ContractRevision)
+			}
+			if m.ContractExempt {
+				fmt.Fprintf(&b, " 无契约依赖（%s）", m.ContractExemptReason)
+			}
+			b.WriteByte('\n')
 		}
 		b.WriteByte('\n')
 	}

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import type { Session, AgentNode, SessionDirective, SessionReminder } from '@/types'
-import { getSessionDirective } from '@/api/session'
+import { getAcceptanceControl, getSessionDirective, resumeAcceptance, skipAcceptance, type AcceptanceControlState } from '@/api/session'
 
 const props = defineProps<{
   session: Session | null
@@ -31,6 +32,59 @@ const statusColor = computed(() => {
     default: return 'text-ink-2'
   }
 })
+
+// ---------------------------------------------------------------------------
+// 验收控制面（2026-11-24 WP0 §9.4）：跳过/恢复必须有一等 UI 入口，不能只能靠
+// 自然语言或改 YAML。徽标展示 skip/运行中/已关闭，点击可切换。
+// ---------------------------------------------------------------------------
+const acceptanceCtl = ref<AcceptanceControlState | null>(null)
+const acceptanceBusy = ref(false)
+
+async function refreshAcceptance() {
+  const id = props.session?.id
+  if (!id) { acceptanceCtl.value = null; return }
+  try {
+    const st = await getAcceptanceControl(id)
+    if (props.session?.id === id) acceptanceCtl.value = st
+  } catch { /* 未接线/网络失败：不报警，只是不显示徽标 */ }
+}
+
+watch(() => props.session?.id, () => { void refreshAcceptance() }, { immediate: true })
+
+const acceptanceBadge = computed(() => {
+  const st = acceptanceCtl.value
+  if (!st || !st.enabled || !st.control) return null
+  const c = st.control
+  if (c.skip_acceptance) {
+    return { text: '验收已跳过', type: 'warning' as const, title: c.skip_reason || '当前任务链已跳过验收（点击可恢复）' }
+  }
+  if ((c.state || '') === 'running' || (c.state || '') === 'dispatching' || (st.active || 0) > 0) {
+    return { text: `验收运行中${c.acceptance_generation ? ` gen${c.acceptance_generation}` : ''}`, type: 'info' as const, title: '测试助手正在独立复核（点击可跳过当前验收）' }
+  }
+  if (c.tester_mode_snapshot === 'off') return { text: '验收已关闭', type: 'info' as const, title: '工作目录 tester.yaml mode=off（在项目页关闭）' }
+  return null
+})
+
+async function toggleAcceptance() {
+  const id = props.session?.id
+  const st = acceptanceCtl.value
+  if (!id || !st?.control || acceptanceBusy.value) return
+  acceptanceBusy.value = true
+  try {
+    if (st.control.skip_acceptance) {
+      await resumeAcceptance(id)
+      ElMessage.success('已恢复验收：后续终答重新按工作目录配置判定')
+    } else {
+      await skipAcceptance(id, '用户在会话头显式跳过')
+      ElMessage.success('已跳过当前任务链验收：测试助手不再派发（返工与复验同样继承）')
+    }
+    await refreshAcceptance()
+  } catch (e) {
+    ElMessage.error('验收控制失败：' + (e instanceof Error ? e.message : String(e)))
+  } finally {
+    acceptanceBusy.value = false
+  }
+}
 
 const statusLabel = computed(() => {
   if (!props.session) return '未连接'
@@ -223,6 +277,10 @@ const directiveBadgeTitle = computed(() => {
       <span v-if="destroyCountdown" class="text-xs text-orange-400 font-mono shrink-0 animate-pulse">
         {{ destroyCountdown }}
       </span>
+      <!-- 验收控制徽标（2026-11-24 WP0）：skip/运行中/已关闭，点击切换（skip ↔ resume）。 -->
+      <el-tag v-if="acceptanceBadge" size="small" effect="plain" :type="acceptanceBadge.type"
+              class="!bg-transparent !border-line scale-90 shrink-0 cursor-pointer"
+              :title="acceptanceBadge.title" @click="toggleAcceptance">{{ acceptanceBadge.text }}</el-tag>
       <!-- 存活 Agent 列表入口（替代原顶部链条：只展示活着的，点开弹窗选择查看） -->
       <el-popover v-if="showAgentEntry" v-model:visible="agentListVisible"
                   placement="bottom-start" :width="320" trigger="click">

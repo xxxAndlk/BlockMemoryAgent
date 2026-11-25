@@ -4,8 +4,9 @@ import (
 	"context"      // 上下文，贯穿所有数据库调用以支持超时与取消
 	"database/sql" // 标准库 SQL 抽象层
 	"fmt"          // 格式化错误信息与 pgvector 字符串
-	"strconv"      // 解析 vector(768) 维度数字（ValidateEmbeddingDimension）
-	"strings"      // 拼接 pgvector 的逗号分隔向量分量
+	"github.com/blockmemory/agent/backend/internal/acceptctl"
+	"strconv" // 解析 vector(768) 维度数字（ValidateEmbeddingDimension）
+	"strings" // 拼接 pgvector 的逗号分隔向量分量
 )
 
 // pgVector 将 float32 切片转为 pgvector 字符串格式 [1,2,3]。
@@ -537,4 +538,13 @@ CREATE INDEX IF NOT EXISTS idx_session_decisions_axis
     ON session_decisions (session_id, axis, status, id DESC);
 `)
 	return err
+}
+
+// EnsureAcceptanceControlSchema 建验收控制面两表（2026-11-24 WP0）。
+//
+// 实现体在 acceptctl 包（控制记录与事件是该领域的类型，避免 store 反向定义业务模型）；
+// 这里只做 ensureSchemas 清单所需的薄封装：acceptctl 不 import 任何 internal 上层包，
+// store → acceptctl 不构成循环。
+func EnsureAcceptanceControlSchema(ctx context.Context, db *sql.DB) error {
+	return acceptctl.EnsureAcceptanceControlSchema(ctx, db)
 }

@@ -221,6 +221,13 @@ var sessionScopedTables = []string{
 	"logical_tasks",       // 逻辑任务当前投影
 	"logical_task_events", // 逻辑任务 append-only 事件
 	"action_events",       // Action 阶段事件底账
+	// 验收控制面（2026-11-24 WP0）：控制投影 + append-only 运行事件
+	"acceptance_controls",
+	"acceptance_run_events",
+	// 版本化模块契约与阻塞问答（2026-11-24 WP2）
+	"module_contracts",
+	"module_contract_events",
+	"contract_questions",
 }
 
 // tableExistsTx 判断表是否存在（to_regclass 对不存在的表返回 NULL）。
