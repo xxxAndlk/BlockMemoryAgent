@@ -4683,9 +4683,16 @@ func (s *ReactService) resumeSession(session *reactInternalSession) {
 		runCtx = WithUserImages(runCtx, turnImages)
 	}
 
-	// 逻辑任务合同（同 runSession）：续跑/运行中纠正按 §3.3 规则 refine 或新建任务。
-	// 用户纠正立即使旧 revision 对后续 Action 失效（新 revision 覆盖 ctx 中的合同）。
-	if task := s.ensureLogicalTask(runCtx, session, input, "user_message", wd); task != nil {
+	// 逻辑任务合同（同 runSession）：只有真实用户输入才能 refine 或新建任务。
+	// 子 Agent 回传、系统续跑等 wakeTurn 只读并复用原合同，绝不能把系统提示当成
+	// 用户新目标推进 revision；决策账本与长期记忆入口也遵循同一边界。
+	var task *team.LogicalTaskContract
+	if wakeTurn {
+		task = s.bindExistingLogicalTask(runCtx, session)
+	} else {
+		task = s.ensureLogicalTask(runCtx, session, input, "user_message", wd)
+	}
+	if task != nil {
 		runCtx = withLogicalTaskContext(runCtx, task)
 	}
 	// 验收控制意图（同 runSession）：本轮用户输入（唤醒轮除外）里的明确跳过/恢复短语

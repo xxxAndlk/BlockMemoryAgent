@@ -171,10 +171,6 @@ func runApp(root, base string) {
 		if applyInstallSeed(root) {
 			w.Dispatch(func() { setProgress(w, "已应用安装时的接入配置 ...") })
 		}
-		if st := checkSetup(root); st.NeedModel || st.NeedEmbed {
-			w.Dispatch(func() { w.SetHtml(wizardHTML(st)) })
-			gate.wait()
-		}
 		if err := bootstrap(root, base, w); err != nil {
 			w.Dispatch(func() { w.SetHtml(errorHTML(launchErrorText(err))) })
 		}
