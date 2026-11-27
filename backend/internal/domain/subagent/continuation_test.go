@@ -159,6 +159,50 @@ func TestBoundedResumeHistory(t *testing.T) {
 	}
 }
 
+func TestMergeContinuationHistoryKeepsCanonicalPrefix(t *testing.T) {
+	full := []agent.ReactMessage{
+		{Role: "user", Content: "original task"},
+		{Role: "assistant", Content: "old progress"},
+		{Role: "assistant", Content: "omitted progress"},
+		{Role: "assistant", Content: "recent progress"},
+	}
+	view := []agent.ReactMessage{full[0], {Role: "system", Content: "compressed view"}, full[3]}
+	runHistory := append(append([]agent.ReactMessage(nil), view...),
+		agent.ReactMessage{Role: "user", Content: "继续", TaskID: "task-1", RunID: "run-2"},
+		agent.ReactMessage{Role: "assistant", Content: "new result", TaskID: "task-1", RunID: "run-2"},
+	)
+	merged := mergeContinuationHistory(full, view, runHistory)
+	if len(merged) != len(full)+2 {
+		t.Fatalf("merged length = %d, want %d", len(merged), len(full)+2)
+	}
+	for i := range full {
+		if merged[i].Content != full[i].Content {
+			t.Fatalf("canonical prefix changed at %d: got %q want %q", i, merged[i].Content, full[i].Content)
+		}
+	}
+	if merged[len(full)].Content != "继续" || merged[len(full)+1].Content != "new result" {
+		t.Fatalf("new run messages not appended correctly: %+v", merged)
+	}
+	// 序号由完整历史长度接续：压缩视图仅决定偏移 full-view，不产生跳号或覆盖。
+	seqBase := len(full) - len(view)
+	for i := len(view); i < len(runHistory); i++ {
+		wantSeq := len(full) + i - len(view)
+		if got := seqBase + i; got != wantSeq {
+			t.Fatalf("new message seq = %d, want %d", got, wantSeq)
+		}
+	}
+}
+
+func TestMergeContinuationHistoryDefendsInvalidRunHistory(t *testing.T) {
+	full := []agent.ReactMessage{{Role: "user", Content: "full"}}
+	view := []agent.ReactMessage{full[0], {Role: "system", Content: "view"}}
+	short := []agent.ReactMessage{{Role: "assistant", Content: "unexpected"}}
+	got := mergeContinuationHistory(full, view, short)
+	if len(got) != 1 || got[0].Content != "unexpected" {
+		t.Fatalf("invalid implementation should return its actual history without slicing: %+v", got)
+	}
+}
+
 // TestSharedContinuationBudget root 与子 Agent 共用同一任务级计数。
 func TestSharedContinuationBudget(t *testing.T) {
 	d, _ := contEnv(t, AutoResumeEnforce, 1, 1)

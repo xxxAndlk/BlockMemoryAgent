@@ -53,7 +53,7 @@ func ParseWireImages(imgs []WireImage) ([]tool.ResultImage, error) {
 }
 
 // 用户消息视频限流：视频体积远超图片，传宿主路径不传内容
-//（TUI 与本地 Gin 服务同机同进程，路径语义成立；未来前后端分离需改 multipart 上传）。
+// （TUI 与本地 Gin 服务同机同进程，路径语义成立；未来前后端分离需改 multipart 上传）。
 // 双层执行：TUI 粘贴时拒绝 + HandleSessionMessage 400。
 const (
 	// MaxMessageVideos 单条用户消息最多携带视频个数。
@@ -425,6 +425,8 @@ type Session struct {
 	// WidgetData 界面部件瞬时数据通道的最新值（widget_id -> payload，仅内存态，
 	// 不持久化）；快照线型 json 名 widget_data 由 server 层接线决定，此处先行声明。
 	WidgetData map[string]string
+	// Title 会话短标题（2026-11-26，轻量模型异步生成）；空串 = 未生成（前端回落 Goal）。
+	Title string
 }
 
 // Event 是会话事件的 DTO，按字段逐一对齐 server.SessionEvent。
@@ -471,4 +473,16 @@ type AgentInstance struct {
 	// 冷驻（TTL 到期销毁、树节点保 Idle 待冷恢复）与终态节点为 false（终态恒 false——
 	// resume 重建的续建槽不改变节点已结束的事实）；热驻未开启（无 provider）时子节点恒 false。
 	Hot bool
+
+	TaskID                  string
+	AttemptID               string
+	RunID                   string
+	SlotEpoch               int64
+	ContinuationSeq         int
+	PauseCause              string
+	CheckpointID            string
+	ContinuationSourceRunID string
+	ContinuationDecision    string
+	ContinuationReason      string
+	DecisionBy              string
 }

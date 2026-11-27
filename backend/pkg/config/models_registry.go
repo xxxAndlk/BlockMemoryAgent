@@ -349,3 +349,39 @@ func (s *RegistryStore) Add(entry types.ModelEntry) error {
 	s.rebuildIndexLocked()
 	return nil
 }
+
+// Update 按 ID 替换模型条目并落盘；条目不存在报错。
+// id 不可变（role_bindings / model_ref 以此引用，改 id 会让既有绑定悬空）；
+// api_key 的"留空保留旧值"语义由调用方（ModelFactory.UpdateModel）处理，本层原样落盘。
+func (s *RegistryStore) Update(entry types.ModelEntry) error {
+	if entry.ID == "" || entry.Provider == "" || entry.Model == "" {
+		return fmt.Errorf("更新模型需 id/provider/model 非空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		s.file = &ModelsRegistryFile{}
+	}
+	idx := -1
+	for i, e := range s.file.Models {
+		if e.ID == entry.ID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("模型 id %q 不存在", entry.ID)
+	}
+	old := s.file.Models[idx]
+	s.file.Models[idx] = entry
+	if err := s.file.Validate(); err != nil {
+		s.file.Models[idx] = old
+		return fmt.Errorf("更新模型校验失败: %w", err)
+	}
+	if err := s.persistLocked(); err != nil {
+		s.file.Models[idx] = old
+		return err
+	}
+	s.rebuildIndexLocked()
+	return nil
+}

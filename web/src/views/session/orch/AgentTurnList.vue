@@ -4,9 +4,10 @@
 // Agent，左对齐，按发送者配色）+ AssistantTurn，按 Turn 结构渲染思考链/工具卡/最终回答。
 // 编排数据源是轮询快照（无 SSE live 帧），故 liveStreaming/liveThinking 恒传 ''，
 // clarify 恒传 null（单 Agent 直连不支持澄清交互）。
-import { ref, watch, nextTick, onMounted } from 'vue'
+import { ref, watch, nextTick } from 'vue'
 import type { AgentNode } from '@/types'
 import type { Turn } from '../chat/utils/turns'
+import { useChatScroll } from '@/composables/useChatScroll'
 import UserBubble from '../chat/components/UserBubble.vue'
 import PeerBubble from '../chat/components/PeerBubble.vue'
 import AssistantTurn from '../chat/components/AssistantTurn.vue'
@@ -33,59 +34,54 @@ function senderLabel(sender: string): string {
 }
 
 const containerRef = ref<HTMLElement | null>(null)
-const stickToBottom = ref(true)
+const contentRef = ref<HTMLElement | null>(null)
+const {
+  onScroll,
+  followContent,
+  scrollToBottom,
+  captureScrollAnchor,
+  restoreScrollAnchor,
+} = useChatScroll(containerRef, contentRef)
 
-// stick-to-bottom（对齐 MessageList.vue）：贴底时新回合自动跟随，翻历史时不打扰。
-function onScroll() {
-  if (!containerRef.value) return
-  const el = containerRef.value
-  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-}
-
-function scrollToBottom() {
-  if (!containerRef.value) return
-  containerRef.value.scrollTop = containerRef.value.scrollHeight
-}
-
+// 不能只看 turns.length：同回合新增思考、正文、工具结果时长度不变，但内容高度已变。
+// 用户贴底才跟随；上翻阅读、展开历史卡片时保持原视口。
 watch(
-  () => props.turns.length,
-  () => {
-    if (stickToBottom.value) nextTick(scrollToBottom)
-  }
+  () => props.turns,
+  () => void nextTick(followContent),
 )
 
-// 进入面板直接落到底部（双帧兜底：首帧布局后图片/Markdown 异步撑高再校正一次），
-// 不做平滑动画——容器禁用 scroll-behavior，否则 3s 轮询追加会反复播放滚动动画。
-onMounted(() => {
-  nextTick(() => {
-    scrollToBottom()
-    requestAnimationFrame(scrollToBottom)
-  })
-})
-
-defineExpose({ scrollToBottom })
+defineExpose({ scrollToBottom, captureScrollAnchor, restoreScrollAnchor })
 </script>
 
 <template>
-  <div ref="containerRef" class="flex-1 overflow-y-auto px-4 py-3 min-h-0" @scroll="onScroll">
-    <div v-if="hasMore" class="text-center mb-2">
-      <button class="text-xs text-primary hover:underline" :disabled="loading" @click="emit('load-earlier')">
-        加载更早消息
-      </button>
-    </div>
-    <div v-if="!turns.length && !loading" class="text-center text-xs text-ink-3 py-8">
-      暂无消息（Agent 启动后逐条热写）
-    </div>
-    <div v-for="turn in turns" :key="turn.id">
-      <template v-if="turn.userMessage && turn.userMessage.message">
-        <!-- 真用户消息（右侧"你"）；其余发送者（上级派发/调度器/其他 Agent）左侧他人气泡 -->
-        <UserBubble v-if="turn.userMessage.agent === 'user'" :event="turn.userMessage" />
-        <PeerBubble v-else :event="turn.userMessage"
-                    :label="senderLabel(turn.userMessage.agent)" :color-key="turn.userMessage.agent" />
-      </template>
-      <AssistantTurn :turn="turn" :clarify="null" :session-id="sessionId"
-                     :agents="agents" :mail-self-id="mailSelfId"
-                     live-streaming="" live-thinking="" />
+  <div ref="containerRef" class="chat-scroll flex-1 overflow-y-auto px-4 py-3 min-h-0" @scroll="onScroll">
+    <div ref="contentRef">
+      <div v-if="hasMore" class="text-center mb-2">
+        <button class="text-xs text-primary hover:underline" :disabled="loading" @click="emit('load-earlier')">
+          加载更早消息
+        </button>
+      </div>
+      <div v-if="!turns.length && !loading" class="text-center text-xs text-ink-3 py-8">
+        暂无消息（Agent 启动后逐条热写）
+      </div>
+      <div v-for="turn in turns" :key="turn.id">
+        <template v-if="turn.userMessage && turn.userMessage.message">
+          <!-- 真用户消息（右侧"你"）；其余发送者（上级派发/调度器/其他 Agent）左侧他人气泡 -->
+          <UserBubble v-if="turn.userMessage.agent === 'user'" :event="turn.userMessage" />
+          <PeerBubble v-else :event="turn.userMessage"
+                      :label="senderLabel(turn.userMessage.agent)" :color-key="turn.userMessage.agent" />
+        </template>
+        <AssistantTurn :turn="turn" :clarify="null" :session-id="sessionId"
+                       :agents="agents" :mail-self-id="mailSelfId"
+                       live-streaming="" live-thinking="" />
+      </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.chat-scroll {
+  overflow-anchor: none;
+  scroll-behavior: auto;
+}
+</style>

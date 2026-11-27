@@ -760,8 +760,17 @@ function Invoke-Pack {
             # vite 构建吃内存，机器内存小时默认堆上限会 OOM——给足堆。
             $env:NODE_OPTIONS = '--max-old-space-size=4096'
             Write-Log ('[pack] 执行: ' + $viteExe + ' build')
-            & $viteExe build *> $webLog
-            $webExit = $LASTEXITCODE
+            # PowerShell 5.1 在 ErrorActionPreference=Stop 下会把原生命令写往 stderr 的
+            # Rollup 普通警告当成终止错误（即使最终 exit 0）。仅在调用期间改为 Continue，
+            # stdout/stderr 仍完整落日志，最终只按真实退出码判定成败，不吞真正构建错误。
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $viteExe build *> $webLog
+                $webExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
             $env:NODE_OPTIONS = ''
             if ($webExit -ne 0) {
                 Write-Host '--- 前端构建输出（开头 10 行 / 末尾 30 行）---'

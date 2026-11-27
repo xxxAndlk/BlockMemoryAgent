@@ -143,7 +143,7 @@ func synthesizeBoardSnapshot(sessionID string, nodes []orchestrator.Node) board.
 // 调用数按 llm_input 行计——每次调用拆 llm_input/llm_output 两行（2026-10-19 修复
 // 原按 llm 行计次的双倍计数）；耗时只落在 llm_output 行（输入行 latency=0）。
 // current_context_tokens = 本会话顶层 Agent 最近一次 llm_input 的 input_tokens
-//（system+历史+tools 的真实请求输入），作为"当前上下文长度"口径，与累计消耗分开。
+// （system+历史+tools 的真实请求输入），作为"当前上下文长度"口径，与累计消耗分开。
 func (s *ReactService) metricsQueryResult(ctx context.Context, sessionID string) Result {
 	calls := 0
 	timeouts := 0
@@ -541,7 +541,7 @@ func (s *ReactService) mailboxTraceQueryResult(ctx context.Context, sessionID st
 }
 
 // readAgentMessages 读消息窗口：热层优先，热层不足时与 PG 全量切片按 seq 合并
-//（热层同 seq 覆盖 PG——热层是运行中最新版本，PG 是终态快照）。
+// （热层同 seq 覆盖 PG——热层是运行中最新版本，PG 是终态快照）。
 //
 // 只读热层不合并的场景：after_seq 增量窗口——PG 是上一轮终态快照，掺进来会把旧内容
 // 当新消息回放；该窗口仅在热层整段丢失（Redis 重启/过期）时回退 PG。
@@ -655,7 +655,20 @@ func reactMessageWire(seq int, m ReactMessage) map[string]any {
 	if m.ReasoningContent != "" {
 		w["reasoning"] = m.ReasoningContent
 	}
+	setExecutionIdentityWire(w, m.TaskID, m.AttemptID, m.RunID)
 	return w
+}
+
+func setExecutionIdentityWire(w map[string]any, taskID, attemptID, runID string) {
+	if taskID != "" {
+		w["task_id"] = taskID
+	}
+	if attemptID != "" {
+		w["attempt_id"] = attemptID
+	}
+	if runID != "" {
+		w["run_id"] = runID
+	}
 }
 
 // entriesToWire 热层条目转线型：tool_calls JSON 反序列化为数组（非法 JSON 降级省略）。
@@ -680,6 +693,7 @@ func entriesToWire(entries []store.AgentMsgEntry) []map[string]any {
 		if e.Reasoning != "" {
 			w["reasoning"] = e.Reasoning
 		}
+		setExecutionIdentityWire(w, e.TaskID, e.AttemptID, e.RunID)
 		out = append(out, w)
 	}
 	return out

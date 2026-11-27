@@ -3,7 +3,7 @@
 // 执行中发送走邮箱排队 queued=true，P0-2 steering）。
 // 数据源：GET /sessions/:id/agents/:aid/messages（热层+PG 合并分页）+ POST .../message（用户直连）。
 // 轮询策略与面板其余部分一致（3s 增量 after_seq），不新增推送通道（设计 §5）。
-import { computed, h, onUnmounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { AgentNode } from '@/types'
 import { getAgentMessages, sendAgentMessage } from '@/api/session'
@@ -30,13 +30,19 @@ const hasMore = ref(false)
 const loading = ref(false)
 const sending = ref(false)
 const draft = ref('')
+const turnListRef = ref<InstanceType<typeof AgentTurnList> | null>(null)
 
 // props.agent 每 3s 面板刷新（refreshPanels 整表替换 agents）都会是新的对象引用：若 turns
 // 直接依赖它，全量回合每 3s 重建一轮（无谓 re-render）。用只含展示字段的签名做闸门，签名不变
 // 就不换快照——新增 agentTurns 读取的字段时记得同步加进这里。
 const agentSig = computed(() => {
   const a = props.agent
-  return a ? [a.inst_id, a.name, a.status, a.type, a.parent_id].join('|') : ''
+  return a ? [
+    a.inst_id, a.name, a.status, a.type, a.parent_id,
+    a.task_id, a.attempt_id, a.run_id, a.checkpoint_id,
+    a.continuation_seq, a.continuation_decision, a.continuation_reason,
+    a.continuation_source_run_id,
+  ].join('|') : ''
 })
 const agentSnap = ref<AgentNode | null>(null)
 watch(agentSig, () => { agentSnap.value = props.agent }, { immediate: true })
@@ -54,11 +60,16 @@ const turns = computed(() => {
 
 const PAGE = 100
 
-/** 按 seq 去重合并（增量轮询与首次加载可能重叠，幂等合并最稳）。 */
+/** 数字 seq 只在同一执行身份内去重；旧数据三字段为空时统一落入 legacy 兼容域。 */
+function messageKey(m: AgentMessageItem): string {
+  return [m.task_id || 'legacy', m.attempt_id || 'legacy', m.run_id || 'legacy', m.seq].join('|')
+}
+
+/** 增量轮询与首次加载可能重叠，按执行身份 + seq 幂等合并。 */
 function mergeMessages(incoming: AgentMessageItem[]) {
   if (!incoming.length) return
-  const seen = new Set(messages.value.map((m) => m.seq))
-  const fresh = incoming.filter((m) => !seen.has(m.seq))
+  const seen = new Set(messages.value.map(messageKey))
+  const fresh = incoming.filter((m) => !seen.has(messageKey(m)))
   if (!fresh.length) return
   messages.value = [...messages.value, ...fresh].sort((a, b) => a.seq - b.seq)
 }
@@ -128,9 +139,14 @@ async function loadEarlier() {
       limit: PAGE,
     })
     if (res.messages.length) {
-      const seen = new Set(messages.value.map((m) => m.seq))
-      const older = res.messages.filter((m) => !seen.has(m.seq))
+      const anchor = turnListRef.value?.captureScrollAnchor()
+      const seen = new Set(messages.value.map(messageKey))
+      const older = res.messages.filter((m) => !seen.has(messageKey(m)))
       messages.value = [...older, ...messages.value]
+      if (older.length && anchor) {
+        await nextTick()
+        turnListRef.value?.restoreScrollAnchor(anchor)
+      }
     }
     hasMore.value = res.has_more
   } catch (e) {
@@ -182,14 +198,23 @@ const sendState = computed<'meta' | 'waiting' | 'running' | 'done' | 'paused' | 
   return 'idle'
 })
 
+const awaitingMetaDecision = computed(
+  () => props.agent?.status === 'paused' && !!props.agent.checkpoint_id,
+)
+
 // idle（热驻待复用）可发：发送即唤醒热驻 Agent 续聊并刷新墙钟（后端 WakeIdleWithMessage）。
 // running 可发（P0-2 steering）：消息入邮箱排队（后端 200{queued:true}），下一步生效。
-// paused（用户停止后）可发：消息投箱并触发续跑恢复（2026-10-16，后端 ResumePausedWithMessage）。
+// 手动 paused 可发并恢复；系统触限 paused 只能由直接父 Meta 决策，禁止用户直连绕过。
 const canSend = computed(
   () => sendState.value === 'waiting' || sendState.value === 'running' || sendState.value === 'done'
-    || sendState.value === 'idle' || sendState.value === 'paused'
+    || sendState.value === 'idle' || (sendState.value === 'paused' && !awaitingMetaDecision.value),
 )
 const placeholder = computed(() => {
+  if (awaitingMetaDecision.value) {
+    return props.agent?.continuation_decision === 'starting'
+      ? '父 Meta 已批准续跑，正在启动；请在主 Meta 对话中查看处置进度'
+      : '系统触限后等待父 Meta 决策；请在主 Meta 对话中决定续跑、放弃或接管'
+  }
   switch (sendState.value) {
     case 'waiting':
       return 'Agent 正在等下级返回，消息将立即注入并唤醒'
@@ -285,7 +310,14 @@ async function handleStop() {
 }
 
 const statusBadge = computed(() => {
-  const s = props.agent?.status || ''
+  const a = props.agent
+  const s = a?.status || ''
+  if (awaitingMetaDecision.value) {
+    return a?.continuation_decision === 'starting' ? 'Meta 已批准·启动中' : '等待父 Meta 决策'
+  }
+  if (s === 'running' && a?.continuation_decision === 'starting') {
+    return `第 ${a.continuation_seq || 1} 次续跑·执行中`
+  }
   const map: Record<string, string> = {
     // MetaAgent 的会话级活动态（RoleStatusActive），需与子 Agent 的 running 一样显示为执行中，
     // 否则头部徽章直接露出英文原值 "active"。
@@ -299,6 +331,13 @@ const statusBadge = computed(() => {
     'delivered-unverified': '未验证交付',
   }
   return map[s] || s
+})
+
+const executionBadge = computed(() => {
+  const run = props.agent?.run_id || ''
+  if (!run) return ''
+  const short = run.length > 12 ? run.slice(-12) : run
+  return `run ${short}`
 })
 
 const statusClass = computed(() => {
@@ -318,6 +357,7 @@ const statusClass = computed(() => {
       <template v-if="agent">
         <span class="font-bold text-sm text-ink truncate">{{ agent.name || agent.inst_id }}</span>
         <span class="text-[11px] px-1.5 py-0.5 rounded shrink-0" :class="statusClass">{{ statusBadge }}</span>
+        <span v-if="executionBadge" class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-page text-ink-3 shrink-0" :title="agent.run_id">{{ executionBadge }}</span>
         <span class="font-mono text-[11px] text-ink-3 truncate min-w-0">{{ agent.inst_id }}</span>
         <div class="ml-auto flex items-center gap-1 shrink-0">
           <el-icon v-if="loading" class="text-ink-3 animate-spin"><Loading /></el-icon>
@@ -328,7 +368,7 @@ const statusClass = computed(() => {
 
     <!-- 对话：回合式渲染（UserBubble/PeerBubble/AssistantTurn），分页与吸底在 AgentTurnList 内 -->
     <div v-if="agent" class="flex-1 flex flex-col min-h-0">
-      <AgentTurnList :turns="turns" :session-id="sessionId" :agents="agents || []" :mail-self-id="agent?.inst_id || ''"
+      <AgentTurnList ref="turnListRef" :turns="turns" :session-id="sessionId" :agents="agents || []" :mail-self-id="agent?.inst_id || ''"
                      :has-more="hasMore" :loading="loading"
                      @load-earlier="loadEarlier" />
     </div>

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, watch, nextTick, onMounted, computed } from 'vue'
+import { ref, watch, nextTick, computed } from 'vue'
 import type { AgentNode, SessionEvent, ClarifyPending } from '@/types'
 import { groupEventsToTurns, settleTurnsBySessionStatus } from '../utils/turns'
 import { attachMailsToTurns } from '../utils/mails'
+import { useChatScroll } from '@/composables/useChatScroll'
 import type { AgentMailItem } from '@/api/session'
 import UserBubble from './UserBubble.vue'
 import AssistantTurn from './AssistantTurn.vue'
@@ -37,7 +38,12 @@ const emit = defineEmits<{
 }>()
 
 const containerRef = ref<HTMLElement | null>(null)
-const stickToBottom = ref(true)
+const contentRef = ref<HTMLElement | null>(null)
+const {
+  onScroll,
+  followContent,
+  scrollToBottom,
+} = useChatScroll(containerRef, contentRef)
 
 // F9 修复：原 groupEventsToTurns(events) 在模板内直接调用，
 // 每次 patch 都重新 O(n) 分组。改 computed 仅在 events 变化时重算。
@@ -65,54 +71,30 @@ const turns = computed(() => {
   return ts
 })
 
-function onScroll() {
-  if (!containerRef.value) return
-  const el = containerRef.value
-  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-}
-
-function scrollToBottom() {
-  if (!containerRef.value) return
-  containerRef.value.scrollTop = containerRef.value.scrollHeight
-}
-
-watch(() => props.events.length, () => {
-  if (stickToBottom.value) {
-    nextTick(scrollToBottom)
-  }
+// 回合增长、同回合事件增长、流式正文/思考都走同一跟随入口；ResizeObserver 再覆盖
+// Markdown、图片、折叠卡展开等纯布局高度变化。用户上翻后 followContent 不会强拉。
+watch(turns, () => {
+  void nextTick(followContent)
 })
+watch(
+  [() => props.liveStreaming, () => props.liveThinking, () => props.clarifyAck],
+  () => void nextTick(followContent),
+)
 
-// 确认条出现/消失也维持吸底（条在内容流末尾，不跟会错过）
-watch(() => props.clarifyAck, () => {
-  if (stickToBottom.value) {
-    nextTick(scrollToBottom)
-  }
-})
-
-onMounted(() => {
-  // 进入会话直接落到底部（双帧兜底：首帧布局后图片/Markdown 异步撑高再校正一次）。
-  // 容器禁用 scroll-behavior 平滑动画，否则流式/轮询追加会反复播放滚动动画。
-  nextTick(() => {
-    scrollToBottom()
-    requestAnimationFrame(scrollToBottom)
-  })
-})
-
-// 暴露给父组件，让用户从外部触发"跳到底部"
+// 暴露给父组件：发送消息等明确意图可强制跳到底部，普通内容更新仍只跟随贴底用户。
 defineExpose({ scrollToBottom })
 </script>
 
 <template>
   <div ref="containerRef"
-       class="flex-1 overflow-y-auto px-6 py-4 min-h-0"
+       class="chat-scroll flex-1 overflow-y-auto px-6 py-4 min-h-0"
        @scroll="onScroll">
-    <template v-if="events.length === 0">
-      <div class="h-full flex flex-col items-center justify-center text-ink-2 text-sm gap-3">
-        <el-icon class="text-5xl text-ink-3"><ChatLineRound /></el-icon>
-        <div>选择一个会话开始查看，或在下方输入框直接下达新命令。</div>
-      </div>
-    </template>
-    <template v-else>
+    <div v-if="events.length === 0" ref="contentRef"
+         class="h-full flex flex-col items-center justify-center text-ink-2 text-sm gap-3">
+      <el-icon class="text-5xl text-ink-3"><ChatLineRound /></el-icon>
+      <div>选择一个会话开始查看，或在下方输入框直接下达新命令。</div>
+    </div>
+    <div v-else ref="contentRef">
       <div v-for="(turn, ti) in turns" :key="turn.id">
         <UserBubble v-if="turn.userMessage" :event="turn.userMessage" :session-id="sessionId" />
         <AssistantTurn :turn="turn" :verbose="verbose" :clarify="clarify"
@@ -130,6 +112,14 @@ defineExpose({ scrollToBottom })
           已收到答复，正在思考中…
         </span>
       </div>
-    </template>
+    </div>
   </div>
 </template>
+
+<style scoped>
+.chat-scroll {
+  /* 跟随与历史锚点由 useChatScroll 显式管理，禁用浏览器自动锚定和平滑动画的二次干预。 */
+  overflow-anchor: none;
+  scroll-behavior: auto;
+}
+</style>

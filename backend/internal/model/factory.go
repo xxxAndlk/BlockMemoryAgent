@@ -1257,6 +1257,88 @@ func (f *ModelFactory) AddModel(entry types.ModelEntry) error {
 	return nil
 }
 
+// UpdateModel 编辑既有模型条目（Web/TUI 模型编辑对话框）：
+// id 不可变（role_bindings / model_ref 以此引用）；api_key 留空 = 保留旧值——
+// 视图层（GET /api/models）本就不下发密钥，若把空值落盘会把绑定该条目的角色全部打断。
+// 连接参数（provider/model/base_url）变更对既有绑定即时生效（缓存失效后下一次调用解析新值）。
+func (f *ModelFactory) UpdateModel(entry types.ModelEntry) error {
+	f.switchMu.Lock()
+	defer f.switchMu.Unlock()
+	if f.registry == nil {
+		return fmt.Errorf("模型注册表未启用")
+	}
+	if entry.ID == "" {
+		return fmt.Errorf("模型 id 不能为空")
+	}
+	old, ok := f.registry.ModelByID(entry.ID)
+	if !ok {
+		return fmt.Errorf("模型 %q 不在模型注册表中", entry.ID)
+	}
+	if entry.APIKey == "" {
+		entry.APIKey = old.APIKey
+	}
+	if err := f.registry.Update(entry); err != nil {
+		return err
+	}
+	f.invalidateChangedClients()
+	return nil
+}
+
+// RoleApplyResult 一键全局应用中单个角色的结果（status: ok / skipped / error）。
+type RoleApplyResult struct {
+	RoleID string `json:"role_id"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+// ApplyModelToAllRoles 一键把全部可切换角色绑定到同一模型条目（含思考档覆盖）。
+//
+// 与逐角色 SwitchModel 的区别：同一模型的连通性探测只做一次（逐角色探测同一端点
+// 是纯浪费，8 个角色就是 8 次 60s 上限的等待），探测失败 fail-closed 一个角色都不动；
+// 探测通过后逐角色写绑定——selectable_roles 白名单外的角色记 skipped，
+// 单角色落盘失败记 error 继续，结果逐项返回，不把部分失败伪装成全成功。
+func (f *ModelFactory) ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]RoleApplyResult, error) {
+	f.switchMu.Lock()
+	defer f.switchMu.Unlock()
+	if f.registry == nil {
+		return nil, fmt.Errorf("模型注册表未启用")
+	}
+	f.checkRegistryReload()
+	entry, ok := f.entryByID(modelID)
+	if !ok {
+		return nil, fmt.Errorf("模型 %q 不在模型注册表中", modelID)
+	}
+	if entry.APIKey == "" {
+		return nil, fmt.Errorf("模型 %q 未配置 api_key", modelID)
+	}
+	// 探测一次（参照 SwitchModel 的 fail-closed 语义；MaxTokens=1 最小化开销）。
+	probeCfg := applyModelEntry(f.resolveBaseConfig("domain"), entry)
+	if thinking != "" {
+		probeCfg.Thinking = thinking
+	}
+	probeCfg.MaxTokens = 1
+	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if err := f.probe(probeCtx, probeCfg); err != nil {
+		return nil, fmt.Errorf("模型 %q 连通性探测失败，全部角色保持原绑定: %w", modelID, err)
+	}
+	roles := f.SwitchableRoles()
+	results := make([]RoleApplyResult, 0, len(roles))
+	for _, roleID := range roles {
+		if !entry.SwitchableFor(roleID) {
+			results = append(results, RoleApplyResult{RoleID: roleID, Status: "skipped", Error: "不在该模型的可选角色白名单"})
+			continue
+		}
+		if err := f.registry.SetBinding(roleID, modelID, thinking); err != nil {
+			results = append(results, RoleApplyResult{RoleID: roleID, Status: "error", Error: err.Error()})
+			continue
+		}
+		results = append(results, RoleApplyResult{RoleID: roleID, Status: "ok"})
+	}
+	f.invalidateChangedClients()
+	return results, nil
+}
+
 // metaNeedsAutoBinding 报告 meta 是否处于“没有模型可用”状态：无绑定、无内联连接、
 // 且 model_ref 解析不到（或未填）。用于新增模型后的自动绑定。
 func (f *ModelFactory) metaNeedsAutoBinding() bool {

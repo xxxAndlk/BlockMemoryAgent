@@ -33,7 +33,7 @@ import { usePanelRefresh } from '@/composables/usePanelRefresh'
 import { useSessionList } from '@/composables/useSessionList'
 import { useWorkDir } from '@/composables/useWorkDir'
 import { FILE_OPENER_KEY, resolveWorkspacePath, type FileOpener } from '@/composables/fileOpener'
-import { knownWorkDirs as knownWorkDirsOf } from '@/utils/dir'
+import { knownWorkDirs as knownWorkDirsOf, normDir } from '@/utils/dir'
 import { maybeNotifySessionDone, maybeNotifyClarifyWaiting } from '@/utils/notifications'
 import { setWidgetData } from '@/utils/widgetBus'
 import ChatView from './chat/ChatView.vue'
@@ -270,15 +270,18 @@ onUnmounted(() => {
 })
 
 async function openSession(id: string) {
+  // 同一会话的续跑重连不能先清空事件：空态会把滚动位置归零，数据回填后就像"发送后跳顶"。
+  // 只有真正切换会话才清屏；同会话保留现有 DOM，待权威快照返回后原子替换。
+  const switchingSession = activeSession.value?.id !== id
   loading.value = true
   stream.close()
   panel.stopPanelTimer()
   panel.invalidate()
-  events.value = []
+  if (switchingSession) events.value = []
   clarifyPending.value = null // 切换会话时复位待澄清选项，避免串会话残留
   clarifyAck.value = false
   clarifyDrafts.value = {}
-  replyStash.value = {}
+  if (switchingSession) replyStash.value = {}
   try {
     const s = await getSession(id)
     activeSession.value = s
@@ -553,8 +556,27 @@ const workDirSaving = ref(false)
 const activeWorkDir = computed(() =>
   activeSession.value ? activeSession.value.work_dir || '' : workDir.value,
 )
-/** 已有工作目录（跨会话去重，规范化大小写与尾分隔符）：新建会话时直接挑旧的，不必每次浏览文件系统。 */
-const knownWorkDirs = computed(() => knownWorkDirsOf(sessions.value))
+/** 已有工作目录（跨会话去重，规范化大小写与尾分隔符）：新建会话时直接挑旧的，不必每次浏览文件系统。
+ *  2026-11-26：合并手工添加的目录（侧栏「添加工作目录」落 localStorage bma:workdirs）——
+ *  没有会话的目录也要出现在新会话目录卡片里，否则"加了目录却选不到"。 */
+const knownWorkDirs = computed(() => {
+  const merged = knownWorkDirsOf(sessions.value)
+  const seen = new Set(merged.map(normDir))
+  let custom: string[] = []
+  try {
+    const raw = JSON.parse(localStorage.getItem('bma:workdirs') || '[]')
+    if (Array.isArray(raw)) custom = raw.filter((d): d is string => typeof d === 'string')
+  } catch {
+    // localStorage 脏数据按无手工目录处理
+  }
+  for (const d of custom) {
+    if (d && !seen.has(normDir(d))) {
+      merged.push(d)
+      seen.add(normDir(d))
+    }
+  }
+  return merged
+})
 
 /**
  * 目录变更：有活跃会话 → 保存到该会话（服务端权威值就地回填，SSE 快照随后亦是该值，
@@ -743,7 +765,7 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
          全局侧栏目录树，见 2026-10-16 用户定调；原搜索/新建入口随之移除） -->
     <main class="flex-1 flex flex-col min-w-0 gap-3">
       <div class="h-12 bg-card border border-line rounded-card flex items-center px-4 gap-3 shrink-0">
-        <span class="font-bold text-sm text-ink truncate">{{ activeSession?.goal || '新会话' }}</span>
+        <span class="font-bold text-sm text-ink truncate" :title="activeSession?.goal || ''">{{ activeSession?.title || activeSession?.goal || '新会话' }}</span>
         <div class="ml-auto flex bg-page border border-line rounded-lg p-0.5 shrink-0">
           <button class="px-3 py-1 text-xs rounded-md transition-colors"
                   :class="view === 'chat' ? 'bg-card text-primary font-bold shadow-sm' : 'text-ink-2 hover:text-ink'"

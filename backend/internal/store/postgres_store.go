@@ -245,6 +245,12 @@ func (s *PostgresStore) UpdateSessionWorkDir(ctx context.Context, sessionID, wor
 	return s.Session.UpdateWorkDir(ctx, sessionID, workDir)
 }
 
+// UpdateSessionTitle 只更新会话标题；委托给 SessionStore.UpdateTitle。
+// 返回是否命中行（false=会话尚未落库；调用方不补插，后续 SaveHistory 轮次带标题）。
+func (s *PostgresStore) UpdateSessionTitle(ctx context.Context, sessionID, title string) (bool, error) {
+	return s.Session.UpdateTitle(ctx, sessionID, title)
+}
+
 // SaveSessionEvents 批量持久化会话事件；委托给 SessionStore.SaveEvents。
 func (s *PostgresStore) SaveSessionEvents(ctx context.Context, sessionID string, events []SessionEventRecord) error {
 	return s.Session.SaveEvents(ctx, sessionID, events)

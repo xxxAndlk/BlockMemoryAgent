@@ -126,6 +126,10 @@ plugins:
       transport: stdio
       command: npx
       args: ["-y", "@zavora-ai/computer-use-mcp"]
+      # ax = 桌面基础工具 + Windows UIA 语义工具（get_ui_tree/find_element/click_element/
+      # fill_form/press_button）。不用 full，避免重复浏览器工具与无关高危能力进上下文。
+      env:
+        COMPUTER_USE_PROFILE: ax
       destructive: true
       # 与 ui_preview（@playwright/mcp）撞名的 browser_find/browser_tabs 已不成问题：
       # 2026-09-15 起 MCP 工具本地注册名统一带插件前缀（host_computer_use__browser_find
@@ -258,5 +262,6 @@ plugins:
       # --image-responses 缺省即 allow（截图回 image content），显式写出防误改 omit。
       args: ["--headless", "--output-dir", "/workspace/.bma/ui-artifacts", "--allow-unrestricted-file-access", "--image-responses", "allow"]
       image_passthrough: true
-      roles: ["meta","domain","ui_assistant"]
+      # 测试助手验收网页也走 DOM/ARIA 语义通道；host_computer_use 只处理原生桌面。
+      roles: ["meta","domain","ui_assistant","test_assistant"]
       exec_timeout_sec: 180

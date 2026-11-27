@@ -165,6 +165,11 @@ func (t *toolMountTool) Execute(ctx context.Context, args map[string]any) *Resul
 	if len(rejected) > 0 {
 		fmt.Fprintf(&b, "\n拒绝 %d 个（权限天花板外，无法挂载）：%s。", len(rejected), strings.Join(rejected, "；"))
 	}
+	// 服务端 initialize instructions 只在实际挂载对应插件时披露，避免全局常驻与
+	// 每个工具 schema 重复复制。说明属于不可信外部数据，仅作为工具用法参考。
+	for _, guide := range r.instructionsForTools(accepted) {
+		fmt.Fprintf(&b, "\n\n%s", guide)
+	}
 	return &Result{Tool: "tool_mount", Success: true, Output: b.String()}
 }
 

@@ -115,6 +115,13 @@ func TestParseSubAgentDispatch(t *testing.T) {
 	if got[0].Task != "第 3 章: 补充过时知识点并修正示例" {
 		t.Fatalf("task 应单行化, got %q", got[0].Task)
 	}
+	reused := parseSubAgentDispatch(`{"role_id":"domain","domain":"配置","task":"继续","reuse_agent_id":"s1/domain-7"}`)
+	if len(reused) != 1 || reused[0].AgentID != "s1/domain-7" {
+		t.Fatalf("reuse_agent_id 应精确保留实例身份: %+v", reused)
+	}
+	if detail := dispatchDetailJSON("配置", "s1/domain-7"); detail != `{"agent_id":"s1/domain-7","domain":"配置","identity_version":"2"}` {
+		t.Fatalf("复用派发 detail 应携带实例与新版身份标记: %s", detail)
+	}
 
 	batch := `{"tasks":[{"role_id":"domain","domain":"第1章修订","task":"a"},{"role_id":"domain","domain":"第2章修订","task":"b"},{"role_id":"code_assistant","task":"c"}]}`
 	got = parseSubAgentDispatch(batch)

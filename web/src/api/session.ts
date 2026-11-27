@@ -155,6 +155,10 @@ export interface AgentMessageItem {
   reasoning?: string
   tool_calls?: { id: string; name: string; input: unknown }[]
   tool_call_id?: string
+  /** 逻辑任务 / 派发尝试 / 执行切片：续跑保持前两者并更换 run_id。 */
+  task_id?: string
+  attempt_id?: string
+  run_id?: string
 }
 
 /** 一条 mailbox 留痕（后端 type=mailbox 事件，双方各一行）。 */

@@ -29,9 +29,14 @@ function atOf(m: AgentMessageItem): string {
   return m.at || ''
 }
 
-/** 合成事件 ID：seq 在 Agent 内单调唯一，直接用作稳定 key。 */
+/** 执行身份：旧消息为空时归入 legacy；不同 task/run 的同号 seq 不得共用 Vue key。 */
+function executionKey(m: AgentMessageItem): string {
+  return [m.task_id || 'legacy', m.attempt_id || 'legacy', m.run_id || 'legacy'].join('|')
+}
+
+/** 合成事件 ID：执行身份 + seq 才是稳定且唯一的展示 key。 */
 function evId(m: AgentMessageItem, suffix?: string): string {
-  return `seq-${m.seq}${suffix ? '-' + suffix : ''}`
+  return `${executionKey(m)}|seq-${m.seq}${suffix ? '-' + suffix : ''}`
 }
 
 /**
@@ -63,14 +68,15 @@ export function groupAgentMessagesToTurns(messages: AgentMessageItem[], agent: A
   const isMeta = agent?.type === 'meta' || agent?.inst_id === 'meta'
   const taskSender = isMeta ? 'user' : agent?.parent_id || 'dispatcher'
 
-  const openTurn = (ev: SessionEvent) => {
+  const openTurn = (ev: SessionEvent, id = `turn-${turns.length}`) => {
     // 新输入接替仍在运行的上一回合：标 completed，避免出现多个"处理中"假转圈。
     if (current && current.status === 'running') {
       current.status = 'completed'
       current.endedAt = ev.timestamp
     }
     current = {
-      id: `turn-${turns.length}`,
+      // 以开启回合的消息 seq 为身份：加载更早消息前插后，已有回合 key 不会整体移位。
+      id,
       userMessage: ev,
       steps: [],
       thinkChain: [],
@@ -106,7 +112,9 @@ export function groupAgentMessagesToTurns(messages: AgentMessageItem[], agent: A
     return current!
   }
 
+  let currentExecutionKey = ''
   for (const m of messages) {
+    const messageExecutionKey = executionKey(m)
     if (m.role === 'user') {
       const from = mailboxFrom(m.content)
       const ev: SessionEvent = {
@@ -115,11 +123,16 @@ export function groupAgentMessagesToTurns(messages: AgentMessageItem[], agent: A
         message: from ? stripMailboxPrefix(m.content) : m.content,
         timestamp: atOf(m),
       }
-      openTurn(ev)
+      openTurn(ev, evId(m))
+      currentExecutionKey = messageExecutionKey
       continue
     }
 
+    // 续跑的“继续”是 user 消息，本应开新回合；其后的 assistant/tool/system 若属于
+    // 另一个 task/run，也必须切段，不能因消息序号相同或名称相同而混进上一执行切片。
+    if (current && currentExecutionKey !== messageExecutionKey) current = null
     const turn = ensureTurn(m)
+    currentExecutionKey = messageExecutionKey
 
     if (m.role === 'assistant') {
       // 思考过程 → think 事件（progress/think 会命中对话页的 think 分类）

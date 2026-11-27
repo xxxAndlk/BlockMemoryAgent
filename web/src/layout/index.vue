@@ -55,12 +55,21 @@
           </el-menu-item-group>
         </el-menu>
 
-        <div class="p-4 text-xs text-ink-3 border-t border-line flex justify-between items-center">
-          <div>
-            <div>当前人格</div>
-            <div class="text-ink-2">{{ soulName }}</div>
+        <!-- Soul 人格：底部紧凑小卡片（2026-11-26 改版）。
+             mt-auto 沉底吸住侧栏末尾，卡片本身只占两行小字高度，
+             不再用 p-4 大区块把下方顶出一大片空白。 -->
+        <div class="mt-auto p-3 shrink-0">
+          <div class="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-line bg-page">
+            <span class="w-7 h-7 rounded-md bg-primary-soft text-primary flex items-center justify-center shrink-0">
+              <el-icon class="text-sm"><User /></el-icon>
+            </span>
+            <div class="min-w-0 flex-1 leading-tight">
+              <div class="text-[10px] text-ink-3">当前人格</div>
+              <div class="text-xs text-ink-2 truncate" :title="soulName">{{ soulName }}</div>
+            </div>
+            <el-icon class="cursor-pointer text-ink-3 hover:text-primary shrink-0 text-sm"
+                     title="刷新人格状态" @click="loadStatus"><Refresh /></el-icon>
           </div>
-          <el-icon class="cursor-pointer hover:text-primary" @click="loadStatus"><Refresh /></el-icon>
         </div>
       </div>
 

@@ -356,6 +356,19 @@ func boundedResumeHistory(msgs []agent.ReactMessage, cause team.PauseCause) []ag
 	return compose(tailStart)
 }
 
+// mergeContinuationHistory 把压缩续跑产生的新消息接回完整 canonical history。
+// resumeView 只供模型读取，绝不能替代持久历史；runHistory 的前缀必须就是该视图。
+func mergeContinuationHistory(fullMsgs, resumeView, runHistory []agent.ReactMessage) []agent.ReactMessage {
+	if len(runHistory) < len(resumeView) {
+		// 防御异常 Agent 实现：宁可返回其实际历史，也不能越界切片或伪造 canonical 前缀。
+		return runHistory
+	}
+	out := make([]agent.ReactMessage, 0, len(fullMsgs)+len(runHistory)-len(resumeView))
+	out = append(out, fullMsgs...)
+	out = append(out, runHistory[len(resumeView):]...)
+	return out
+}
+
 // pauseCauseOf 把 ReAct 触限原因映射到中立暂停原因；空值按上下文阈值兼容旧行为。
 func pauseCauseOf(result agent.ReactResult) team.PauseCause {
 	if result.PauseCause == "iteration_limit" {
@@ -384,15 +397,81 @@ func progressDigest(history []agent.ReactMessage) string {
 	return team.HashContextContent(strings.Join(files, "\x00") + "|" + strings.Join(hashes, "\x00") + "|" + last)
 }
 
+func newExecutionRunID(agentID string) string {
+	return fmt.Sprintf("%s-run-%d", agentID, time.Now().UnixNano())
+}
+
+func initialExecutionIdentity(ctx context.Context, agentID string) (taskID, attemptID, runID string) {
+	if b, ok := taskBindingFromContext(ctx); ok {
+		taskID, attemptID = b.TaskID, b.AttemptID
+	}
+	runID = newExecutionRunID(agentID)
+	if taskID == "" {
+		taskID = "legacy-task:" + runID
+	}
+	if attemptID == "" {
+		attemptID = "legacy-attempt:" + runID
+	}
+	return taskID, attemptID, runID
+}
+
+// executionIdentityFor 从权威树读取当前执行身份。只有旧数据尚未登记身份时才生成
+// legacy 三元组；消息日志不得脱离 Tree 自行猜测新 run，否则 UI 与控制面会分叉。
+func (d *Dispatcher) executionIdentityFor(ctx context.Context, agentID string) (taskID, attemptID, runID string) {
+	taskID, attemptID, runID = initialExecutionIdentity(ctx, agentID)
+	sid := tool.SessionIDFromContext(ctx)
+	if sid == "" || d.treeFn == nil {
+		return taskID, attemptID, runID
+	}
+	tr := d.treeFn(sid)
+	if tr == nil {
+		return taskID, attemptID, runID
+	}
+	n, ok := tr.Get(agentID)
+	if !ok || n.RunID == "" {
+		return taskID, attemptID, runID
+	}
+	if n.TaskID != "" {
+		taskID = n.TaskID
+	}
+	if n.AttemptID != "" {
+		attemptID = n.AttemptID
+	}
+	return taskID, attemptID, n.RunID
+}
+
 // recordContinuationCheckpoint 记录一次系统暂停并发出 checkpointed 事件。
-// taskID/attemptID 来自 C-03 绑定；legacy 为空。
+// Tree 是 task/run/checkpoint 的权威持久化载体；内存 continuationState 只保留进度与
+// 防循环统计。旧数据没有执行身份时才生成兼容 run，正常派发在 Register 时已建立身份。
 func (d *Dispatcher) recordContinuationCheckpoint(ctx context.Context, agentID, parentID, sid, ownerKind string, cause team.PauseCause, history []agent.ReactMessage, taskID, attemptID string) *continuationState {
 	digest := progressDigest(history)
+	runID := ""
+	continuationSeq := 0
+	if d.treeFn != nil && sid != "" {
+		if tr := d.treeFn(sid); tr != nil {
+			if n, ok := tr.Get(agentID); ok {
+				runID = n.RunID
+				continuationSeq = n.ContinuationSeq
+				if n.TaskID != "" {
+					taskID = n.TaskID
+				}
+				if n.AttemptID != "" {
+					attemptID = n.AttemptID
+				}
+			}
+		}
+	}
+	if runID == "" {
+		runID = newExecutionRunID(agentID)
+	}
 	v, _ := d.continuationStates.LoadOrStore(agentID, &continuationState{})
 	st := v.(*continuationState)
 	st.mu.Lock()
+	if continuationSeq > st.seq {
+		st.seq = continuationSeq
+	}
 	cp := team.ContinuationCheckpoint{
-		SessionID: sid, RunID: fmt.Sprintf("%s-%d", agentID, time.Now().UnixNano()),
+		SessionID: sid, RunID: runID,
 		ParentAgentID: parentID, AgentID: agentID, NodeID: agentID,
 		TaskID: taskID, AttemptID: attemptID, OwnerKind: ownerKind, Cause: cause,
 		HistoryVersion: int64(len(history)), ProgressDigest: digest,
@@ -417,18 +496,26 @@ func (d *Dispatcher) recordContinuationCheckpoint(ctx context.Context, agentID, 
 	}
 	st.blocked = false
 	st.blockedReason = ""
-	// 新检查点意味着旧 run 已暂停/退出；必须复位 single-flight，否则第二次触限
-	// 会命中 scheduled 直接返回，节点永久停在等待自动续跑。
+	// 新检查点意味着旧 run 已暂停/退出；必须复位 single-flight，旧批准不得跨检查点复用。
 	st.scheduled = false
 	st.mu.Unlock()
+	if d.treeFn != nil && sid != "" {
+		if tr := d.treeFn(sid); tr != nil {
+			if _, err := tr.SetContinuationRequest(agentID, taskID, attemptID, runID, cp.CheckpointID, string(cause), cp.ContinuationSeq); err != nil {
+				log.Printf("[subagent] continuation request persist failed: sub=%s err=%v", agentID, err)
+			}
+		}
+	}
 	d.emitContinuation(sid, agentID, "continuation_checkpointed", cp, map[string]any{
 		"owner_kind": ownerKind, "history_version": cp.HistoryVersion, "progress_digest": digest,
+		"decision": orchestrator.ContinuationPending,
 	})
 	return st
 }
 
-// scheduleContinuation 旧 run 退出后决定是否自动续跑。必须在所有运行态清理之后调用。
-func (d *Dispatcher) scheduleContinuation(ctx context.Context, sid, agentID string) {
+// scheduleContinuation 旧 run 退出后只发布“等待直接父 Agent 决策”。auto_resume
+// 配置不再拥有恢复子 Agent 的权限；主 Meta 自身的自动续跑在 agent 包独立实现，不受影响。
+func (d *Dispatcher) scheduleContinuation(_ context.Context, sid, agentID string) {
 	v, ok := d.continuationStates.Load(agentID)
 	if !ok {
 		return
@@ -436,89 +523,14 @@ func (d *Dispatcher) scheduleContinuation(ctx context.Context, sid, agentID stri
 	st := v.(*continuationState)
 	st.mu.Lock()
 	cp := st.cp
-	var optBinding *team.TaskBinding
-	if st.binding != nil {
-		bb := *st.binding
-		optBinding = &bb
-	}
-	mode := d.autoResumeMode
-	if mode == "" {
-		mode = AutoResumeShadow
-	}
-	remaining := time.Until(st.deadline)
 	st.mu.Unlock()
 	if !team.AutoResumable(cp.Cause) {
 		d.blockContinuation(sid, agentID, st, "cause_not_resumable")
 		return
 	}
-	if sid != "" && d.isSoftStop(sid) {
-		d.blockContinuation(sid, agentID, st, "user_stopped")
-		return
-	}
-	if remaining <= 0 {
-		d.blockContinuation(sid, agentID, st, string(team.PauseWallClock))
-		return
-	}
-	if d.teamBudgetExceeded != nil && sid != "" && d.teamBudgetExceeded(sid) {
-		d.blockContinuation(sid, agentID, st, string(team.PauseTeamBudget))
-		return
-	}
-	st.mu.Lock()
-	noProgress, noProgressLimit := st.noProgress, d.autoResumeNoProgressLimit
-	st.mu.Unlock()
-	if noProgressLimit > 0 && noProgress >= noProgressLimit {
-		d.blockContinuation(sid, agentID, st, "no_progress")
-		return
-	}
-	if mode == AutoResumeOff {
-		d.blockContinuation(sid, agentID, st, "auto_resume_off")
-		return
-	}
-	if mode == AutoResumeShadow {
-		// shadow 只记录“本会恢复”，保持现有人工暂停链路。
-		d.emitContinuation(sid, agentID, "continuation_scheduled_shadow", cp, map[string]any{"remaining_ms": remaining.Milliseconds()})
-		st.mu.Lock()
-		st.blocked = true
-		st.blockedReason = "shadow"
-		st.mu.Unlock()
-		return
-	}
-	// enforce：single-flight 先占位，再原子占预算（避免先 Load 后 Inc 的竞态）。
-	st.mu.Lock()
-	if st.scheduled {
-		st.mu.Unlock()
-		return
-	}
-	st.scheduled = true
-	st.blocked = false
-	st.seq++
-	seq := st.seq
-	st.mu.Unlock()
-	n, ok := d.continuationBudget(sid).TryInc(d.autoResumeMaxPerTask)
-	if !ok {
-		st.mu.Lock()
-		st.scheduled = false
-		st.mu.Unlock()
-		d.blockContinuation(sid, agentID, st, "auto_resume_max_per_task")
-		return
-	}
-	d.emitContinuation(sid, agentID, "continuation_scheduled", cp, map[string]any{
-		"continuation_seq": seq, "task_count": n, "remaining_ms": remaining.Milliseconds(),
-	})
-	if optBinding == nil {
-		if b, ok := taskBindingFromContext(ctx); ok {
-			bb := b
-			optBinding = &bb
-		} else if cp.TaskID != "" {
-			optBinding = &team.TaskBinding{SessionID: sid, TaskID: cp.TaskID, AttemptID: cp.AttemptID}
-		}
-	}
-	detached := contDetachedContext(ctx, sid, d.subAgentWorkDirFor(ctx))
-	// scheduleContinuation 本身由旧 run 最后一个 defer 调用，其余运行态清理已经完成。
-	go d.resumePausedNodeWithOptions(detached, agentID, team.ResumeOptions{
-		CheckpointID: cp.CheckpointID, Cause: cp.Cause, RemainingTimeout: remaining,
-		ContinuationSeq: seq, Origin: "system_continuation", Binding: optBinding,
-	})
+	// 无论 off/shadow/enforce 都不得在这里恢复子 Agent。父 Agent 会收到 checkpoint/run，
+	// 经 resume_agent 原子批准后才可启动；重复用户消息与重复调度都不会消耗续跑额度。
+	d.blockContinuation(sid, agentID, st, "meta_decision_required")
 }
 
 // blockContinuation 标记不可自动续跑并发审计事件。
@@ -543,11 +555,25 @@ func (d *Dispatcher) blockContinuation(sid, agentID string, st *continuationStat
 	if cp.ParentAgentID == "" {
 		return
 	}
+	if reason == "meta_decision_required" {
+		// 叶子也保持 Paused：是否还有交付价值只能由其直接父 Agent 判断，不能由
+		// 控制面偷偷标成 Unverified 并释放计数，否则父会在不知情时收到一份截断交付。
+		if d.mailbox != nil {
+			body := fmt.Sprintf("【系统通知｜等待父 Agent 决策】子 Agent %s 已触限暂停。\ncheckpoint_id=%s\nrun_id=%s\ntask_id=%s\nattempt_id=%s\n请评估已有进度：仍可交付则调用 resume_agent(agent_id, checkpoint_id, expected_run_id, reason)，无继续价值则 cancel_agent 放弃或自行接管。用户“继续”不会直接恢复该子 Agent。", cp.AgentID, cp.CheckpointID, cp.RunID, cp.TaskID, cp.AttemptID)
+			if _, err := d.mailbox.Send(&mailbox.Message{
+				From: "dispatcher", To: cp.ParentAgentID, Type: mailbox.MsgInfo,
+				Subject: "子 Agent 等待续跑决策: " + cp.AgentID, Body: body,
+			}); err != nil {
+				log.Printf("[subagent] continuation decision notify failed: to=%s err=%v", cp.ParentAgentID, err)
+			}
+		}
+		return
+	}
 	if cp.OwnerKind == "leaf" {
 		d.blockLeafContinuationWithBinding(cp, binding)
 		return
 	}
-	// Domain 无法自动续跑：必须让父知情（否则父会一直等一个不会恢复的节点）。
+	// 非可恢复原因的 domain 仍须让父知情，保留既有暂停处置出口。
 	if d.mailbox != nil {
 		if _, err := d.mailbox.Send(&mailbox.Message{
 			From: "dispatcher", To: cp.ParentAgentID, Type: mailbox.MsgInfo,

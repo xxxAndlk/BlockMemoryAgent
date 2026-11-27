@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
@@ -18,6 +19,11 @@ type ModelManager interface {
 	SwitchModel(ctx context.Context, roleID, modelID, thinking string) (types.AgentModelConfig, error)
 	// AddModelEntry 新增模型条目到注册表（config/models.json）并落盘。
 	AddModelEntry(entry types.ModelEntry) error
+	// UpdateModelEntry 编辑既有模型条目（id 不可变；api_key 空 = 保留旧值）并落盘。
+	UpdateModelEntry(entry types.ModelEntry) error
+	// ApplyModelToAllRoles 一键把全部可切换角色绑定到同一模型（探测一次 fail-closed，
+	// 逐角色返回 ok/skipped/error，不伪装部分失败）。
+	ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]model.RoleApplyResult, error)
 }
 
 // ModelCatalog GET /api/models 的响应结构（TUI /model 弹窗同源数据）。
@@ -36,12 +42,17 @@ type ModelEntryView struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	BaseURL  string `json:"base_url,omitempty"`
+	// ContextWindow 条目声明的上下文窗口 token 数（0=未声明，能力元数据）。
+	ContextWindow int `json:"context_window,omitempty"`
 	// MaxOutputTokens 条目声明的最大输出 token（0=未声明）。
 	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
 	// Description 能力/成本描述（MetaAgent 选模型与界面展示用）。
 	Description string `json:"description,omitempty"`
 	// SelectableRoles 切换允许的角色白名单（空=全员可用；界面按目标角色过滤候选）。
 	SelectableRoles []string `json:"selectable_roles,omitempty"`
+	// ThinkingLevels 该模型可选的思考档位白名单（空=默认四档 off/low/medium/high；
+	// 界面思考强度下拉按此过滤）。
+	ThinkingLevels []string `json:"thinking_levels,omitempty"`
 }
 
 // RoleModelStatus 单个可切换角色的当前模型状态。
@@ -68,9 +79,11 @@ func (s *ReactService) ListModels(ctx context.Context) (*ModelCatalog, error) {
 			Provider:        e.Provider,
 			Model:           e.Model,
 			BaseURL:         e.BaseURL,
+			ContextWindow:   e.ContextWindow,
 			MaxOutputTokens: e.MaxOutputTokens,
 			Description:     e.Description,
 			SelectableRoles: e.SelectableRoles,
+			ThinkingLevels:  e.ThinkingLevels,
 		})
 	}
 	roles := s.modelFactory.SwitchableRoles()
@@ -102,4 +115,14 @@ func (s *ReactService) SwitchModel(ctx context.Context, roleID, modelID, thinkin
 // AddModelEntry 实现 ModelManager，委托工厂（校验 + 原子落盘）。
 func (s *ReactService) AddModelEntry(entry types.ModelEntry) error {
 	return s.modelFactory.AddModel(entry)
+}
+
+// UpdateModelEntry 实现 ModelManager，委托工厂（id 不可变；api_key 空 = 保留旧值）。
+func (s *ReactService) UpdateModelEntry(entry types.ModelEntry) error {
+	return s.modelFactory.UpdateModel(entry)
+}
+
+// ApplyModelToAllRoles 实现 ModelManager，委托工厂（探测一次 fail-closed + 逐角色结果）。
+func (s *ReactService) ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]model.RoleApplyResult, error) {
+	return s.modelFactory.ApplyModelToAllRoles(ctx, modelID, thinking)
 }

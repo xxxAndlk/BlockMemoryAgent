@@ -195,7 +195,7 @@ const filteredSessions = computed(() => {
   const q = searchSession.value.trim().toLowerCase()
   if (q) {
     list = list.filter(
-      (s) => (s.goal || '').toLowerCase().includes(q) || (s.work_dir || '').toLowerCase().includes(q),
+      (s) => (s.goal || '').toLowerCase().includes(q) || (s.title || '').toLowerCase().includes(q) || (s.work_dir || '').toLowerCase().includes(q),
     )
   }
   const want = FILTER_STATUSES[filter.value]
@@ -430,7 +430,7 @@ function activityStyle(kind: string) {
             </span>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-2 mb-1 min-w-0">
-                <span class="font-bold text-sm text-ink truncate">{{ s.goal }}</span>
+                <span class="font-bold text-sm text-ink truncate" :title="s.goal">{{ s.title || s.goal }}</span>
                 <span class="shrink-0 inline-flex items-center gap-1.5 text-xs text-ink-2 whitespace-nowrap">
                   <span class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(s.status)"></span>
                   {{ statusText(s.status) }}

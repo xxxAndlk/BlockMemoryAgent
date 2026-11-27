@@ -33,6 +33,8 @@ export interface ToolCallGroup {
 export interface SubAgentRef {
   /** 事件时间戳（回合内唯一，作为列表 key） */
   key: string
+  /** 精确执行实例；仅旧事件缺失时才允许按名称/任务回退匹配。 */
+  agentId?: string
   /** 中文领域名（后端随派发事件 detail_json 带出；缺失回退角色 ID） */
   name: string
   /** 任务简要（派发事件 message，后端已单行化） */
@@ -277,6 +279,20 @@ export function isError(ev: SessionEvent): boolean {
   return isErrorEvent(ev)
 }
 
+/** 复用派发事件可携带已知实例 ID；新派 Agent 在调用事件发生时尚无 ID，不伪造。 */
+function dispatchIdentityFromDetail(raw?: string): { agentId: string; versioned: boolean } {
+  if (!raw) return { agentId: '', versioned: false }
+  try {
+    const detail = JSON.parse(raw) as { agent_id?: unknown; identity_version?: unknown }
+    return {
+      agentId: typeof detail.agent_id === 'string' ? detail.agent_id.trim() : '',
+      versioned: detail.identity_version === '2',
+    }
+  } catch {
+    return { agentId: '', versioned: false }
+  }
+}
+
 export function createToolGroup(callEv: SessionEvent): ToolCallGroup {
   return {
     id: callEv.timestamp,
@@ -424,15 +440,17 @@ export function groupEventsToTurns(events: SessionEvent[], priorReplies?: Record
       // 不把角色 ID "domain" 当名字展示给用户。
       const name = domainFromDetail(ev.detail_json) || (ev.tool && ev.tool !== 'domain' ? ev.tool : '') || '子 Agent'
       const task = (ev.message || '').trim()
-      // 同一领域的重复派发（复活返工/续建/复用热驻实例）合并成一行：这个列表回答的是
-      // "派了哪些领域、各自什么状态"，不是派发动作流水——不合并就会出现同一领域多行
-      // 重复（用户实证：两个域复活后列表变成 5 行）。保留最新的任务摘要与时间。
-      const prev = current!.subAgents.find((s) => s.name === name)
+      const { agentId, versioned } = dispatchIdentityFromDetail(ev.detail_json)
+      // 有精确实例 ID 时只合并同一实例；新版新派事件即使同名也各留一行。
+      // 只有缺少 identity_version 的旧事件才保留按名称合并的兼容行为。
+      const prev = current!.subAgents.find((s) => agentId
+        ? s.agentId === agentId
+        : !versioned && !s.agentId && s.name === name)
       if (prev) {
         prev.task = task
         prev.ts = ev.timestamp
       } else {
-        current!.subAgents.push({ key: ev.timestamp, name, task, ts: ev.timestamp })
+        current!.subAgents.push({ key: ev.timestamp, agentId: agentId || undefined, name, task, ts: ev.timestamp })
       }
       continue
     }

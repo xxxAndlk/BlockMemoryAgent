@@ -58,6 +58,8 @@ CREATE INDEX IF NOT EXISTS idx_session_history_created_at
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS meta_memory JSONB DEFAULT '[]';
 -- 同理补齐 work_dir 列（008_session_work_dir.sql）：每会话工作目录，空串回落进程默认。
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS work_dir TEXT NOT NULL DEFAULT '';
+-- 补齐 title 列（2026-11-26）：轻量模型生成的会话短标题，空串=未生成（前端回落 goal 展示）。
+ALTER TABLE session_history ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT '';
 -- 补齐 status 列（009_session_history_status.sql）：会话最后一次落库时的状态，
 -- 进程死亡遗留 running 的行在恢复时被标记为"因服务重启中断"。
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'completed';
@@ -196,6 +198,9 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     tool_call_id VARCHAR(64)  NOT NULL DEFAULT '',
     tool_calls   JSONB        NOT NULL DEFAULT '[]',
     reasoning    TEXT         NOT NULL DEFAULT '',
+    task_id      VARCHAR(256) NOT NULL DEFAULT '',
+    attempt_id   VARCHAR(256) NOT NULL DEFAULT '',
+    run_id       VARCHAR(256) NOT NULL DEFAULT '',
     owner        VARCHAR(64)  NOT NULL DEFAULT '',
     archived     BOOLEAN      NOT NULL DEFAULT FALSE,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW()
@@ -207,6 +212,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_messages_agent_seq
 -- 读路径过滤 archived=false，失败轨迹经 SQL WHERE archived 查回；owner 多租户预留。
 ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS owner VARCHAR(64) NOT NULL DEFAULT '';
 ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS task_id VARCHAR(256) NOT NULL DEFAULT '';
+ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS attempt_id VARCHAR(256) NOT NULL DEFAULT '';
+ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS run_id VARCHAR(256) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_agent_messages_session
     ON agent_messages (session_id);
 `)

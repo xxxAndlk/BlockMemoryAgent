@@ -111,7 +111,7 @@ func TestCancelAgentTool_UnknownAgent(t *testing.T) {
 	if res.Success {
 		t.Fatalf("cancelling unknown agent should fail, got: %+v", res)
 	}
-	if !strings.Contains(res.Error, "不存在或已终止") {
+	if !strings.Contains(res.Error, "不存在") {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 }

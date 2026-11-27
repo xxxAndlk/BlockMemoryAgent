@@ -131,7 +131,7 @@ func TestPauseResumeAgentTool_HotSlot(t *testing.T) {
 	})
 
 	// 运行中但未暂停：resume 应拒绝。
-	if r, _ := toolsReg.Dispatch(dispatchCtx(), "resume_agent", map[string]any{"agent_id": subID}); r.Success || !strings.Contains(r.Error, "未处于暂停态") {
+	if r, _ := toolsReg.Dispatch(dispatchCtx(), "resume_agent", map[string]any{"agent_id": subID}); r.Success || !strings.Contains(r.Error, "仅已暂停的 Agent 可恢复") {
 		t.Fatalf("未暂停槽 resume 应拒绝: %+v", r)
 	}
 

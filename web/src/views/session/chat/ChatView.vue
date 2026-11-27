@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { Session, SessionEvent, AgentNode, ClarifyPending, WireImage, SessionGear, SessionThinking, TrustMode, SessionDirectiveSpec } from '@/types'
 import type { AgentMailItem } from '@/api/session'
 import ChatHeader from './components/ChatHeader.vue'
@@ -65,6 +65,13 @@ const latestStatus = computed(() => {
 const showStatusLine = computed(() =>
   (props.session?.status === 'running' || props.session?.status === 'awaiting_child') && !!latestStatus.value,
 )
+
+const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
+// 发送是用户明确的"去看最新回合"意图，即使用户之前在上翻，也应先回到最新位置。
+// 普通 SSE/轮询更新不走这里，仍由 MessageList 判断用户是否贴底。
+watch(() => props.sending, (value, previous) => {
+  if (value && !previous) messageListRef.value?.scrollToBottom()
+})
 </script>
 
 <template>
@@ -75,7 +82,7 @@ const showStatusLine = computed(() =>
                     :session-id="session?.id || ''" :agent="agent" :agents="agents"
                     @refresh="emit('refresh')" />
     <template v-else>
-      <MessageList :events="events" :verbose="false" :clarify="clarify" :agents="agents"
+      <MessageList ref="messageListRef" :events="events" :verbose="false" :clarify="clarify" :agents="agents"
                    :clarify-ack="clarifyAck" :clarify-drafts="clarifyDrafts"
                    :session-id="session?.id || ''"
                    :first-goal="session?.goal || ''"

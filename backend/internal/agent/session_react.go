@@ -151,6 +151,10 @@ type reactInternalSession struct {
 	// 注入会话顶层系统提示（免 load_skill 按需取用）并要求优先使用；空=不指定。
 	// atomic.Value 保证跨 goroutine 读写（HTTP 切换即时生效，runSession 起跑重建提示块）。
 	pinnedSkills atomic.Value
+	// title 是会话短标题（2026-11-26）：创建会话后由轻量模型异步生成（失败回落 goal
+	// 首行截断），落 session_history.title；前端列表/头部优先展示，空串回落 goal。
+	// atomic.Value 保证生成 goroutine 与 toReactAgentSession 快照读取无数据竞争。
+	title atomic.Value
 	// logicalTask 是当前逻辑任务合同（Harness 根治 WP1）：存 *team.LogicalTaskContract。
 	// 每轮 runSession/resumeSession/sendMessage 更新；directiveBlock 与工具上下文读它，
 	// 让"当前任务是什么/允许改哪些资源/哪些不变量仍有效"不依赖会被压缩的对话历史。
@@ -591,6 +595,22 @@ func (s *reactInternalSession) setModel(model string) {
 	s.model.Store(model)
 }
 
+// currentTitle 返回会话短标题（2026-11-26，轻量模型异步生成）；空串 = 未生成
+// （前端回落 goal 展示）。atomic.Value 保证生成 goroutine 与快照读取无数据竞争。
+func (s *reactInternalSession) currentTitle() string {
+	if v := s.title.Load(); v != nil {
+		if t, ok := v.(string); ok {
+			return t
+		}
+	}
+	return ""
+}
+
+// setTitle 设置会话短标题（atomic 存储无需额外加锁）。
+func (s *reactInternalSession) setTitle(title string) {
+	s.title.Store(title)
+}
+
 // currentPinnedPlugins 返回会话级指定插件 ID 列表（KIMI 式插件选择）；
 // 未设置返回 nil（= 不指定，模型自行判断）。
 // runSession 起跑重挂与提示块构建读取；HTTP 切换经 setPinnedPlugins 原子生效。
@@ -1017,6 +1037,9 @@ func (st *reactSessionStore) persistHistory(session *reactInternalSession) {
 		// 009: 记录落库时的会话状态。轮开始时为 running（崩溃后被恢复逻辑标记中断），
 		// 轮结束时为 completed/error/paused 等终态。
 		Status: string(session.Status),
+		// 会话短标题（2026-11-26）：带上内存当前值；SaveHistory 对空 title 保留库内旧值，
+		// 轻量模型异步生成晚于本轮落库时不会被清空。
+		Title: session.currentTitle(),
 	}
 	// 使用 3 秒超时上下文，避免数据库挂起导致无限等待。
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1400,6 +1423,10 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 		},
 		// 决策账本缓存：恢复会话首次续跑时从 PG session_decisions 懒加载。
 		decisions: newSessionDecisionCache(),
+	}
+	// 会话短标题回填（2026-11-26）：历史已生成的标题重启后原样展示；空串自然回落 goal。
+	if rec.Title != "" {
+		sess.setTitle(rec.Title)
 	}
 	// 重建完整对话历史（若重启前经 persistFullHistory 持久化过）。
 	if msgs, err := NewPostgresMessagesStore(st.pgStore.DB()).LoadMessages(ctx, rec.SessionID); err == nil && len(msgs) > 0 {

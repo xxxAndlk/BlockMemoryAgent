@@ -55,6 +55,9 @@ func (l *redisMessageLogger) Log(agentID string, seq int, msg ReactMessage) {
 		ToolCallID: msg.ToolCallID,
 		ToolCalls:  calls,
 		Reasoning:  sanitizeUTF8(msg.ReasoningContent),
+		TaskID:     msg.TaskID,
+		AttemptID:  msg.AttemptID,
+		RunID:      msg.RunID,
 	})
 	if err != nil {
 		log.Printf("[agent] msg hot-log failed: agent=%s seq=%d err=%v", agentID, seq, err)

@@ -45,7 +45,7 @@ const rows = computed(() =>
     // 目录过滤按规范化比较：从工作目录页带 ?work_dir= 跳入时，写法差异不该查成空列表。
     if (workDirFilter.value && normDir(s.work_dir) !== normDir(workDirFilter.value)) return false
     const q = search.value.trim().toLowerCase()
-    if (q && !s.id.toLowerCase().includes(q) && !(s.goal || '').toLowerCase().includes(q)) return false
+    if (q && !s.id.toLowerCase().includes(q) && !(s.goal || '').toLowerCase().includes(q) && !(s.title || '').toLowerCase().includes(q)) return false
     return true
   })
 )
@@ -100,7 +100,7 @@ function duration(s: SessionSummary) {
         <el-table v-loading="loading" :data="rows" class="w-full" height="100%">
           <el-table-column label="目标" min-width="280">
             <template #default="{ row }">
-              <div class="font-bold text-sm truncate">{{ row.goal || '(无目标)' }}</div>
+              <div class="font-bold text-sm truncate" :title="row.goal">{{ row.title || row.goal || '(无目标)' }}</div>
               <div class="text-[11px] text-ink-3 font-mono">{{ row.id }}</div>
             </template>
           </el-table-column>
@@ -142,7 +142,7 @@ function duration(s: SessionSummary) {
         >
           <div class="flex items-start gap-2">
             <div class="flex-1 min-w-0">
-              <div class="font-bold text-sm leading-5 line-clamp-2">{{ row.goal || '(无目标)' }}</div>
+              <div class="font-bold text-sm leading-5 line-clamp-2" :title="row.goal">{{ row.title || row.goal || '(无目标)' }}</div>
               <div class="text-[11px] text-ink-3 font-mono truncate mt-0.5">{{ row.id }}</div>
             </div>
             <el-tag size="small" :type="statusTagType(row.status)" effect="plain" class="shrink-0 mt-0.5">

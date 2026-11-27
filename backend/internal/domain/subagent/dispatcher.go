@@ -2842,15 +2842,36 @@ func (t *cancelAgentTool) Execute(ctx context.Context, args map[string]any) *too
 	if tr == nil {
 		return &tool.Result{Tool: "cancel_agent", Error: "agent tree not available for session"}
 	}
-	// 父 ID 从调用方 ctx 取：取消动作的发起者。
+	// 只能由直接父 Agent 放弃自己派发的任务；续跑与放弃共用同一身份校验。
 	callerID := agent.AgentIDFromContext(ctx)
-	// 从树快照取节点父 ID（通知父"已被上级取消"）。
-	parentID := ""
-	for _, n := range tr.Snapshot() {
-		if n.ID == agentID {
-			parentID = n.ParentID
-			break
+	node, ok := tr.Get(agentID)
+	if !ok {
+		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 不存在", agentID)}
+	}
+	parentID := node.ParentID
+	if callerID != "" && callerID != parentID {
+		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 由 %s 派发，不能由 %s 越级取消", agentID, parentID, callerID), Category: tool.ResultCategoryValidationRejected}
+	}
+	if node.Status == orchestrator.StatusPaused && node.CheckpointID != "" {
+		checkpointID, _ := args["checkpoint_id"].(string)
+		if strings.TrimSpace(checkpointID) == "" {
+			checkpointID = node.CheckpointID
 		}
+		expectedRunID, _ := args["expected_run_id"].(string)
+		if strings.TrimSpace(expectedRunID) == "" {
+			expectedRunID = node.RunID
+		}
+		reason, _ := args["reason"].(string)
+		if strings.TrimSpace(reason) == "" {
+			reason = "父 Agent 判断无继续交付价值，放弃并保留已有产出"
+		}
+		if _, err := tr.DiscardContinuation(agentID, callerID, checkpointID, expectedRunID, callerID, reason); err != nil {
+			return &tool.Result{Tool: "cancel_agent", Error: err.Error(), Category: tool.ResultCategoryValidationRejected}
+		}
+		d.emitContinuation(sid, agentID, "continuation_meta_discarded", team.ContinuationCheckpoint{
+			SessionID: sid, AgentID: agentID, NodeID: agentID, ParentAgentID: parentID,
+			RunID: expectedRunID, CheckpointID: checkpointID, TaskID: node.TaskID, AttemptID: node.AttemptID,
+		}, map[string]any{"reason": reason})
 	}
 	if !tr.Cancel(agentID) {
 		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 不存在或已终止，无需取消", agentID)}
@@ -2993,7 +3014,8 @@ func (t *resumeAgentTool) Description() string {
 		"非热驻节点异步续跑，完成后结果照常经 mailbox 回传。只能恢复自己直派且处于暂停态的 Agent。"
 }
 
-// Execute 执行 resume_agent 工具调用。args 含 agent_id（必填）。
+// Execute 执行 resume_agent。系统触限必须携带当前 checkpoint/run（缺省时读取当前值，
+// CAS 仍会拒绝竞态旧批准）；手动暂停没有 checkpoint，保留原有恢复语义。
 func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
 	d := t.dispatcher
 	agentID, _ := args["agent_id"].(string)
@@ -3007,32 +3029,6 @@ func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *too
 			sid = agentID[:i]
 		}
 	}
-	// 热驻槽路径：优先（槽存活时按 opResume 唤醒，上下文在槽内）。
-	if d.hotEnabled() && d.pool != nil {
-		if s := d.pool.slot(sid, agentID); s != nil {
-			s.mu.Lock()
-			suspended := s.suspended
-			if suspended {
-				s.suspended = false
-			}
-			s.mu.Unlock()
-			if !suspended {
-				return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态，无需恢复", agentID)}
-			}
-			select {
-			case s.ops <- domainOp{kind: opResume, resumeMsg: "继续"}:
-			default:
-				// 指令通道拥塞：回滚标记，保持暂停态可重试。
-				s.mu.Lock()
-				s.suspended = true
-				s.mu.Unlock()
-				return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 指令通道繁忙，请稍后重试", agentID)}
-			}
-			return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
-				"已恢复 %s：从暂停时的任务继续执行。", agentID)}
-		}
-	}
-	// 非热驻路径：树节点须为 Paused（history 已落 msgStore），异步续跑。
 	if d.treeFn == nil {
 		return &tool.Result{Tool: "resume_agent", Error: "agent tree not available"}
 	}
@@ -3051,19 +3047,95 @@ func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *too
 			Category: tool.ResultCategoryValidationRejected}
 	}
 	if node.Role == "meta" {
-		return &tool.Result{Tool: "resume_agent", Error: "meta 主 Agent 不支持恢复",
-			Category: tool.ResultCategoryValidationRejected}
+		return &tool.Result{Tool: "resume_agent", Error: "meta 主 Agent 不支持恢复", Category: tool.ResultCategoryValidationRejected}
 	}
 	if node.Status != orchestrator.StatusPaused {
-		return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf(
-			"agent %s 状态为 %s，仅已暂停的 Agent 可恢复", agentID, node.Status)}
+		return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态（状态为 %s），仅已暂停的 Agent 可恢复", agentID, node.Status)}
 	}
-	if d.msgStore == nil {
+
+	var slot *domainSlot
+	if d.hotEnabled() && d.pool != nil {
+		slot = d.pool.slot(sid, agentID)
+	}
+	if slot != nil {
+		slot.mu.Lock()
+		suspended := slot.suspended
+		slot.mu.Unlock()
+		if !suspended {
+			return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态，无需恢复", agentID)}
+		}
+	} else if d.msgStore == nil {
 		return &tool.Result{Tool: "resume_agent", Error: "消息存储未接线，无法续跑（请重新派发任务）"}
 	}
-	d.resumePausedNode(ctx, agentID)
+
+	reason, _ := args["reason"].(string)
+	if strings.TrimSpace(reason) == "" {
+		reason = "父 Agent 判断当前任务仍有交付价值"
+	}
+	approvedRunID := node.RunID
+	continuationSeq := node.ContinuationSeq
+	if node.CheckpointID != "" {
+		checkpointID, _ := args["checkpoint_id"].(string)
+		if strings.TrimSpace(checkpointID) == "" {
+			checkpointID = node.CheckpointID
+		}
+		expectedRunID, _ := args["expected_run_id"].(string)
+		if strings.TrimSpace(expectedRunID) == "" {
+			expectedRunID = node.RunID
+		}
+		next, started, err := tr.BeginContinuation(agentID, callerID, checkpointID, expectedRunID, newExecutionRunID(agentID), callerID, reason)
+		if err != nil {
+			return &tool.Result{Tool: "resume_agent", Error: err.Error(), Category: tool.ResultCategoryValidationRejected}
+		}
+		if !started {
+			return &tool.Result{Tool: "resume_agent", Success: true, Output: "该检查点的续跑已受理，不重复启动。"}
+		}
+		if _, budgetOK := d.TryConsumeAutoResume(sid); !budgetOK {
+			tr.FailContinuationStart(agentID, checkpointID, next.RunID)
+			return &tool.Result{Tool: "resume_agent", Error: "本任务续跑额度已用尽；请评估已有产出后放弃或接管", Category: tool.ResultCategoryValidationRejected}
+		}
+		approvedRunID, continuationSeq = next.RunID, next.ContinuationSeq
+		d.emitContinuation(sid, agentID, "continuation_meta_approved", team.ContinuationCheckpoint{
+			SessionID: sid, AgentID: agentID, NodeID: agentID, ParentAgentID: node.ParentID,
+			RunID: expectedRunID, CheckpointID: checkpointID, TaskID: node.TaskID, AttemptID: node.AttemptID,
+		}, map[string]any{"next_run_id": next.RunID, "continuation_seq": next.ContinuationSeq, "reason": reason})
+	}
+
+	// BeginContinuation 已递增系统续跑序号；手动暂停尚未递增，展示时补 1。
+	displaySeq := continuationSeq
+	if node.CheckpointID == "" {
+		displaySeq++
+	}
+	if slot != nil {
+		slot.mu.Lock()
+		slot.suspended = false
+		slot.mu.Unlock()
+		select {
+		case slot.ops <- domainOp{kind: opResume, resumeMsg: "继续", checkpointID: node.CheckpointID, runID: approvedRunID}:
+		default:
+			slot.mu.Lock()
+			slot.suspended = true
+			slot.mu.Unlock()
+			if node.CheckpointID != "" {
+				tr.FailContinuationStart(agentID, node.CheckpointID, approvedRunID)
+			}
+			return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 指令通道繁忙，请稍后重试", agentID)}
+		}
+		return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
+			"已批准 %s 第 %d 次续跑：run_id=%s，从同一任务的暂停检查点继续。", agentID, displaySeq, approvedRunID)}
+	}
+
+	opts := team.ResumeOptions{Origin: "user_resume"}
+	if node.CheckpointID != "" {
+		opts = team.ResumeOptions{
+			Origin: "meta_approved", CheckpointID: node.CheckpointID, RunID: approvedRunID, Cause: team.PauseCause(node.PauseCause),
+			ContinuationSeq: continuationSeq, RemainingTimeout: time.Until(d.ContinuationDeadline(sid)),
+			Binding: &team.TaskBinding{SessionID: sid, TaskID: node.TaskID, AttemptID: node.AttemptID},
+		}
+	}
+	d.resumePausedNodeWithOptions(ctx, agentID, opts)
 	return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
-		"已发起 %s 的续跑（异步执行，从暂停时的任务继续；完成后结果经 mailbox 回传）。", agentID)}
+		"已批准 %s 第 %d 次续跑：run_id=%s，异步从同一任务的暂停检查点继续。", agentID, displaySeq, approvedRunID)}
 }
 
 // agentModelSetTimeout set_agent_model 的整体墙钟上限（含连通性探测；探活内部 60s）。
@@ -4067,14 +4139,18 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	if d.treeFn != nil {
 		if sid := tool.SessionIDFromContext(ctx); sid != "" {
 			if t := d.treeFn(sid); t != nil {
+				taskID, attemptID, runID := initialExecutionIdentity(ctx, subAgentID)
 				t.Register(orchestrator.Node{
-					ID:       subAgentID,
-					ParentID: parentID,
-					Role:     roleID,
-					Domain:   domain,
-					Task:     taskBrief,
-					Started:  started,
-					Status:   orchestrator.StatusRunning,
+					ID:        subAgentID,
+					ParentID:  parentID,
+					Role:      roleID,
+					Domain:    domain,
+					Task:      taskBrief,
+					Started:   started,
+					Status:    orchestrator.StatusRunning,
+					TaskID:    taskID,
+					AttemptID: attemptID,
+					RunID:     runID,
 				})
 				t.SetCancel(subAgentID, baseCancel)
 			}
@@ -4135,9 +4211,13 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 		// 注册在最前 → panic 展开时最后运行，排在下方各清理 defer 之后。
 		defer d.recoverDispatchPanic(parentID, subAgentID, meta, roleDef.ID)
 		// CompareAndDelete（而非 Delete）：复活/复用会在同一 ID 上重新 Store 新条目，
-		// 旧 run 的无条件 Delete 会把新 run 的条目误删——被复活的 Agent 随即失去活动监控
-		// 与取消句柄（scanStuck/ActivityEvidenceOf/cancel_agent 全部落空）。
-		defer d.subMeta.CompareAndDelete(subAgentID, meta)
+		// 旧 run 的无条件 Delete 会把新 run 的条目误删。暂停时保留同一个 doneOnce 所有权，
+		// 供 Meta 后续批准续跑或放弃时恰好收口一次；真正终态才回收。
+		defer func() {
+			if !paused {
+				d.subMeta.CompareAndDelete(subAgentID, meta)
+			}
+		}()
 		defer d.activity.CompareAndDelete(subAgentID, ev)
 		defer d.lastWrites.Delete(subAgentID)
 		defer d.heldSkills.Delete(subAgentID)
@@ -5151,6 +5231,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	}
 	sub := agent.NewReActAgent(subAgentID, roleDef, provider, agent.NewToolRegistryAdapterForRole(d.tools, subAgentID, d.effectiveToolAllowlist(subAgentID, &roleDef), roleDef.ID, d.pluginVisibility)).
 		WithSubAgent().
+		WithExecutionIdentity(d.executionIdentityFor(ctx, subAgentID)).
 		WithProviderFunc(func(callCtx context.Context) (agent.ModelProvider, error) {
 			return d.providerForAgent(callCtx, roleDef.ID, subAgentID)
 		}).
@@ -5405,17 +5486,15 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 				taskID, attemptID = bnd.TaskID, bnd.AttemptID
 			}
 			d.recordContinuationCheckpoint(ctx, subAgentID, parentID, sid, "domain", pauseCauseOf(result), result.History, taskID, attemptID)
-			// 仅非 enforce 模式保留旧唤醒：enforce 下父应保持等待，不转换为
-			// paused_on_child，也不机会重派（B-11 父子等待协议）。
-			if d.autoResumeMode != AutoResumeEnforce {
-				d.pokeParent(parentID)
-				d.wakeSuspendedParent(parentID, "【系统】子 Agent "+subAgentID+" 触达 token 上限已暂停，请检测并处置（可换模型续跑或 cancel 放弃）。")
-			}
+			// 所有模式都只通知直接父 Agent 决策，enforce 也不再自动恢复子 Agent。
+			d.pokeParent(parentID)
+			d.wakeSuspendedParent(parentID, "【系统】子 Agent "+subAgentID+" 触限，等待你评估后决定续跑、放弃或接管。")
 			log.Printf("[subagent] PAUSED: sub=%s role=domain (token budget, history persisted)", subAgentID)
 			return sub, result, errPaused
 		}
-		// B-11 enforce：叶子触限也走同 ID 检查点续跑，不把截断文本冒充完成。
-		if d.autoResumeMode == AutoResumeEnforce && d.msgStore != nil {
+		// 叶子触限同样保留检查点并等待直接父 Agent 决策；off/shadow/enforce 不再
+		// 决定能否绕过父级。只有历史保存失败时才退回部分产出，避免制造无法恢复的暂停。
+		if d.msgStore != nil {
 			sid := tool.SessionIDFromContext(ctx)
 			if err := d.msgStore.SaveMessages(ctx, subAgentID, sid, result.History); err != nil {
 				log.Printf("[subagent] LEAF PAUSE save messages failed: sub=%s err=%v", subAgentID, err)
@@ -5430,11 +5509,11 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 					taskID, attemptID = bnd.TaskID, bnd.AttemptID
 				}
 				d.recordContinuationCheckpoint(ctx, subAgentID, parentID, sid, "leaf", pauseCauseOf(result), result.History, taskID, attemptID)
-				log.Printf("[subagent] LEAF PAUSED: sub=%s role=%s (checkpointed, awaiting auto-resume)", subAgentID, roleDef.ID)
+				log.Printf("[subagent] LEAF PAUSED: sub=%s role=%s (checkpointed, awaiting parent decision)", subAgentID, roleDef.ID)
 				return sub, result, errPaused
 			}
 		}
-		// 叶子助手触达 token 上限（shadow/off 或检查点保存失败）:部分产出回灌父 mailbox + 标 Done。
+		// 叶子助手历史保存失败：部分产出回灌父 mailbox，不能伪装成可恢复检查点。
 		partial := truncateRunes(agent.LastAssistantText(result.History), 500)
 		result.Text = partial
 		d.saveBlockMemory(ctx, subAgentID, roleDef.ID, parentID, domain, origTask, partial, blockOutcomePartial, agent.FilesModifiedFromHistory(result.History), result.History)
@@ -5820,8 +5899,27 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	if !found {
 		return agent.ReactResult{}, fmt.Errorf("paused node not found: %s", pausedNodeID)
 	}
+	if pausedNode.CheckpointID != "" {
+		if !opts.MetaApproved() {
+			return agent.ReactResult{}, fmt.Errorf("agent %s 系统触限后只能由直接父 Agent 通过 resume_agent 批准续跑", pausedNodeID)
+		}
+		if opts.CheckpointID != pausedNode.CheckpointID || opts.RunID == "" || opts.RunID != pausedNode.RunID ||
+			pausedNode.ContinuationDecision != orchestrator.ContinuationStarting {
+			return agent.ReactResult{}, fmt.Errorf("agent %s continuation approval is stale", pausedNodeID)
+		}
+	} else if opts.MetaApproved() {
+		return agent.ReactResult{}, fmt.Errorf("agent %s has no system continuation checkpoint", pausedNodeID)
+	}
 	parentID := pausedNode.ParentID
-	// B-11：系统续跑再触限且仍可继续时，等本函数全部清理 defer 结束后再调度下一轮。
+	// 授权后、真正 Resume 前的任何失败都释放 starting 占位，允许父 Agent 幂等重试；
+	// 一旦进入 Running，后续错误走正常终态，不回滚成可重复启动。
+	resumeStarted := false
+	defer func() {
+		if opts.MetaApproved() && !resumeStarted {
+			t.FailContinuationStart(pausedNodeID, opts.CheckpointID, opts.RunID)
+		}
+	}()
+	// 再触限时只发布新的父决策请求，不自动恢复。
 	autoRepause := false
 	defer func() {
 		if autoRepause {
@@ -5834,7 +5932,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 返回 (result, nil) 使上层 resumePausedDomain 走"完成"分支——MetaAgent drain mailbox
 	// 整合部分产出并决定返工，与叶子助手 errPartialReturn 同哲学。
 	// B-11 系统续跑由任务级预算（auto_resume_max_per_task）统一限制，不再重复计旧上限。
-	if !opts.SystemContinuation() {
+	if !opts.SystemContinuation() && !opts.MetaApproved() {
 		maxRes := d.maxPausedResumes
 		if maxRes <= 0 {
 			maxRes = 1
@@ -5854,8 +5952,10 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	if len(msgs) == 0 {
 		return agent.ReactResult{}, fmt.Errorf("no persisted messages for %s", pausedNodeID)
 	}
-	// B-11：context_threshold 用有界 continuation view；完整 History 仍保留在存储中。
-	msgs = boundedResumeHistory(msgs, opts.Cause)
+	// B-11：context_threshold 只把有界 continuation view 交给模型；完整 History
+	// 单独保留用于持久化与序号映射，不能让压缩视图覆盖掉暂停前的 canonical history。
+	fullMsgs := msgs
+	resumeView := boundedResumeHistory(fullMsgs, opts.Cause)
 
 	roleDef := d.registry.Get(pausedNode.Role)
 	if roleDef == nil {
@@ -5896,6 +5996,8 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 不注入编排者人格（理由同 runSubAgentOnce：身份混淆实证）。
 	sub := agent.NewReActAgent(pausedNodeID, *roleDef, provider, agent.NewToolRegistryAdapterForRole(d.tools, pausedNodeID, d.effectiveToolAllowlist(pausedNodeID, roleDef), roleDef.ID, d.pluginVisibility)).
 		WithSubAgent().
+		WithExecutionIdentity(pausedNode.TaskID, pausedNode.AttemptID, pausedNode.RunID).
+		WithMessageLogSeqBase(len(fullMsgs) - len(resumeView)).
 		WithProviderFunc(func(callCtx context.Context) (agent.ModelProvider, error) {
 			return d.providerForAgent(callCtx, roleDef.ID, pausedNodeID)
 		}).
@@ -5939,13 +6041,32 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		subCtx = withTaskBinding(subCtx, *opts.Binding)
 	}
 	baseCtx, baseCancel := context.WithCancel(subCtx)
-	t.Resume(pausedNodeID, baseCancel)
+	if !t.Resume(pausedNodeID, baseCancel) {
+		baseCancel()
+		return agent.ReactResult{}, fmt.Errorf("agent %s pause state changed before resume", pausedNodeID)
+	}
+	resumeStarted = true
+	// 初次暂停保留的 doneOnce 跨所有续跑复用；更新本次 cancel，取消与正常终态共享同一收口门。
+	meta := &subAgentMeta{cancel: baseCancel, parentID: parentID, sessionID: sid, wallClock: d.timeout}
+	if previous, ok := d.subMeta.Load(pausedNodeID); ok {
+		meta = previous.(*subAgentMeta)
+		meta.cancel = baseCancel
+		meta.parentID, meta.sessionID, meta.wallClock = parentID, sid, d.timeout
+	}
+	d.subMeta.Store(pausedNodeID, meta)
+	trackDone := func() { meta.doneOnce.Do(func() { d.trackChildDone(parentID) }) }
+	rePaused := false
+	defer func() {
+		if !rePaused {
+			d.subMeta.CompareAndDelete(pausedNodeID, meta)
+		}
+	}()
 	d.running.Store(pausedNodeID, sub)
 	// 心跳（TODO #25-3）：resume 的 domain 注册 activity 证据，其子 Agent 活动冒泡保活；
 	// 巡检超 domain 阈值判假死。defer 清理与子 Agent 派发路径一致。
 	ev := newEvidence()
 	d.activity.Store(pausedNodeID, ev)
-	defer d.activity.Delete(pausedNodeID)
+	defer d.activity.CompareAndDelete(pausedNodeID, ev)
 	defer d.running.Delete(pausedNodeID)
 	defer d.heldSkills.Delete(pausedNodeID)
 	defer d.heldTools.Delete(pausedNodeID)
@@ -5954,7 +6075,6 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 仅终结出口清邮箱回投死信（同 runSubAgentOnce 口径）：再触限重暂停的节点
 	// 还会被 resume，误清会回投"已终结"死信并销账 pending；会话级硬删除仍由
 	// PurgeSession/finalizeSession 负责。
-	rePaused := false
 	defer func() {
 		if !rePaused {
 			d.purgeMailboxWithNotice(pausedNodeID, "已终结")
@@ -5977,7 +6097,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.boardUpdate(subCtx, parentID, pausedNode.Domain, boardSt, msg)
 		d.treeFinish(subCtx, pausedNodeID, "", gateErr)
 		d.notify(parentID, pausedNodeID, msg, nil)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, msg, gateErr)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, gateErr)
 		return agent.ReactResult{}, gateErr
@@ -5985,7 +6105,9 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	defer runCancel()
 	defer release()
 
-	result, err = sub.RunWithHistory(runCtx, "继续", msgs)
+	result, err = sub.RunWithHistory(runCtx, "继续", resumeView)
+	// 模型只读取压缩视图；所有出口（错误、再触限、正常完成）都使用完整 canonical history。
+	result.History = mergeContinuationHistory(fullMsgs, resumeView, result.History)
 	files := agent.FilesModifiedFromHistory(result.History)
 	if err != nil {
 		d.clearContinuation(pausedNodeID)
@@ -5996,7 +6118,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.boardUpdate(subCtx, parentID, pausedNode.Domain, boardSt, partial)
 		d.treeFinish(subCtx, pausedNodeID, partial, err)
 		d.notify(parentID, pausedNodeID, formatSubAgentFailure(subCtx, err, result, d.timeout, partial), files)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, partial, err)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, partial, err)
 		return result, err
@@ -6019,13 +6141,9 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.emitContinuation(sid, pausedNodeID, "continuation_repaused", cp.cp, map[string]any{
 			"origin": opts.Origin, "continuation_seq": opts.ContinuationSeq,
 		})
-		if opts.SystemContinuation() {
-			// 系统续跑再触限：父不被打扰，由控制预算决定是否再续一轮。
-			autoRepause = true
-		} else {
-			// 用户恢复再触限：父必须知情（否则父等 resume 时该节点静默占着未决计数）。
-			d.notify(parentID, pausedNodeID, "子 Agent 再次触达 token 上限已重新暂停（上下文保留）；可稍后 resume_agent 继续，或 cancel_agent 放弃并按部分产出收口。", agent.FilesModifiedFromHistory(result.History))
-		}
+		// 每次再触限都生成新 checkpoint，并在本函数清理完成后通知直接父 Agent；
+		// 旧批准已经随 RunID 变化失效，不会自动进入下一轮。
+		autoRepause = true
 		log.Printf("[subagent] resume RE-PAUSED: sub=%s (token budget, origin=%s)", pausedNodeID, opts.Origin)
 		return result, nil
 	}
@@ -6040,7 +6158,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.saveTerminalHistory(subCtx, pausedNodeID, sid, result.History)
 		d.treeFinishStatus(subCtx, pausedNodeID, msg, orchestrator.StatusUnverified, msg)
 		d.notify(parentID, pausedNodeID, failureMarker(FailureKindVerifyMissing, false)+"\n"+msg, files)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, msg, errVerifyMissing)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, errVerifyMissing)
 		return result, nil
@@ -6050,7 +6168,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	d.saveTerminalHistory(subCtx, pausedNodeID, sid, result.History)
 	d.treeFinish(subCtx, pausedNodeID, result.Text, nil)
 	d.notify(parentID, pausedNodeID, result.Text, files)
-	d.trackChildDone(parentID)
+	trackDone()
 	d.finishClaimNow(subCtx, pausedNodeID, result.Text, nil)
 	d.finishDispatchAttemptNow(subCtx, pausedNodeID, result.Text, nil)
 	return result, nil
@@ -6138,6 +6256,9 @@ func (d *Dispatcher) ResumePausedWithMessage(ctx context.Context, pausedNodeID, 
 	}
 	if n.Status != orchestrator.StatusPaused {
 		return fmt.Errorf("node %s is not paused (status %s)", pausedNodeID, n.Status)
+	}
+	if n.CheckpointID != "" {
+		return fmt.Errorf("子 Agent %s 正在等待直接父 Agent 决策（checkpoint_id=%s）；用户消息不能直接恢复系统触限任务", pausedNodeID, n.CheckpointID)
 	}
 	if seed != "" {
 		if d.mailbox == nil {

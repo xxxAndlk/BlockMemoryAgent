@@ -264,8 +264,8 @@ const directiveBadgeTitle = computed(() => {
   <div class="border-b border-line bg-card px-6 py-2 shrink-0">
     <div class="flex items-center gap-2 min-w-0 flex-wrap">
       <el-icon class="text-blue-400"><ChatLineRound /></el-icon>
-      <span class="font-semibold text-ink truncate">
-        {{ session?.goal || '尚未选择会话' }}
+      <span class="font-semibold text-ink truncate" :title="session?.goal || ''">
+        {{ session?.title || session?.goal || '尚未选择会话' }}
       </span>
       <el-tag size="small" effect="plain"
               class="!bg-transparent !border-line scale-90 shrink-0"

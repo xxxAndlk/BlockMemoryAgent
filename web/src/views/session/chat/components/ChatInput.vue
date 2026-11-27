@@ -5,12 +5,14 @@ import type { WireImage, SessionGear, SessionThinking, TrustMode, Session, Sessi
 import { setTrustMode, setSessionGear, setSessionThinking, setSessionPlugins, setSessionSkills, setSessionModel, getSessionDirective, setSessionDirective } from '@/api/session'
 import { useModelSelection } from '@/composables/useModelSelection'
 import { switchModel } from '@/api/models'
-import type { RoleModelStatus } from '@/api/models'
+import type { RoleModelStatus, ModelEntryView, RoleApplyResult, AddModelRequest } from '@/api/models'
 import { usePluginSelection } from '@/composables/usePluginSelection'
 import { useSkillSelection } from '@/composables/useSkillSelection'
 import { useRouter } from 'vue-router'
 import WorkDirPicker from '@/components/WorkDirPicker.vue'
+import ModelConfigDialog from '@/components/ModelConfigDialog.vue'
 import { useWorkDir } from '@/composables/useWorkDir'
+import { dirBaseName, sameDir } from '@/utils/dir'
 import { convertXlsxToCsv } from '@/utils/sheetConvert'
 import { formatTokens } from '@/utils/tokens'
 
@@ -733,10 +735,19 @@ watch(
 onUnmounted(() => window.clearTimeout(workDirHintTimer))
 const workDirHint = computed(() => workDirJustChanged.value)
 
+// ── 新会话目录卡片（2026-11-26）：未绑定会话时用卡片网格替代单行目录条，
+// 覆盖全部已知工作目录（会话聚合 + 手工添加，父级合并后由 knownDirs 传入）。
+// 「其它目录…」卡片弹对话框，内嵌完整 WorkDirPicker（原生选择器 / 网页浏览 / 手输路径）。
+const dirBrowseOpen = ref(false)
+function onBrowsePicked(d: string) {
+  emit('update-workdir', d)
+  dirBrowseOpen.value = false
+}
+
 // ── 模型选择（对话栏右下弹层）：本会话模型点选即切 + 全局角色绑定逐行内联切换 ──
 const {
   catalog, loading: modelsLoading,
-  ensureLoaded, doAdd,
+  ensureLoaded, doAdd, doUpdate, doApplyAll,
 } = useModelSelection()
 
 const modelPopoverVisible = ref(false)
@@ -760,6 +771,28 @@ function modelsForRole(roleId: string) {
     (m) => !m.selectable_roles || m.selectable_roles.includes(roleId),
   )
 }
+
+// ── 每模型可选思考档位（2026-11-26，参考 DSH per-model 档位自定义）：
+// 条目声明了 thinking_levels 用声明值（过滤非法档），未声明回落默认四档。
+const DEFAULT_THINKING_LEVELS = ['off', 'low', 'medium', 'high']
+function thinkingOptionsForModel(modelId?: string): string[] {
+  const entry = modelId ? catalog.value?.models.find((m) => m.id === modelId) : undefined
+  const declared = (entry?.thinking_levels ?? []).filter((t) => DEFAULT_THINKING_LEVELS.includes(t))
+  return declared.length ? declared : DEFAULT_THINKING_LEVELS
+}
+/** 模型行的档位展示文本（本会话模型列表每行的小字）。 */
+function thinkingLevelsLabel(m: ModelEntryView): string {
+  return thinkingOptionsForModel(m.id).join(' / ')
+}
+/** 角色行思考下拉选项：按行内当前选中模型过滤（未选模型时给默认四档）。 */
+function roleThinkingOptions(role: RoleModelStatus): string[] {
+  return thinkingOptionsForModel(roleModelOf(role) || role.model_id)
+}
+/** 本会话思考下拉选项：选了会话模型按它过滤；跟随全局时按本档顶层角色的绑定模型。 */
+const sessionThinkingOptions = computed(() => {
+  if (sessionModel.value) return thinkingOptionsForModel(sessionModel.value)
+  return thinkingOptionsForModel(sessionTopRole.value?.model_id)
+})
 
 async function onRoleModelChange(role: RoleModelStatus, modelId: string) {
   if (!modelId || roleSwitching[role.role_id]) return
@@ -825,33 +858,74 @@ watch(modelPopoverVisible, (v) => {
   }
 })
 
-// 新增模型对话框（4 字段落盘 models.json，免重启）。
-const addDialogVisible = ref(false)
-const adding = ref(false)
-const addForm = reactive({ provider: 'anthropic', model: '', api_key: '', base_url: '' })
+// ── 模型表单对话框：表单与视觉独立在 ModelConfigDialog，父组件只负责保存与目录刷新。
+const modelDialogVisible = ref(false)
+const modelSaving = ref(false)
+const editingId = ref('') // 空 = 新增模式
+const editingModel = ref<ModelEntryView | null>(null)
 
-async function onAddModel() {
-  if (!addForm.provider.trim() || !addForm.model.trim()) {
-    ElMessage.warning('provider 与 model 必填')
-    return
-  }
-  adding.value = true
+function openAddModel() {
+  editingId.value = ''
+  editingModel.value = null
+  modelDialogVisible.value = true
+}
+
+function openEditModel(m: ModelEntryView) {
+  editingId.value = m.id
+  editingModel.value = m
+  modelDialogVisible.value = true
+}
+
+async function onSaveModel(req: AddModelRequest) {
+  modelSaving.value = true
   try {
-    const resp = await doAdd({
-      provider: addForm.provider.trim(),
-      model: addForm.model.trim(),
-      api_key: addForm.api_key.trim(),
-      base_url: addForm.base_url.trim(),
-    })
-    ElMessage.success(`已新增 ${resp.id} 到 models.json（在角色行的模型下拉里选用）`)
-    addDialogVisible.value = false
-    addForm.model = ''
-    addForm.api_key = ''
-    addForm.base_url = ''
+    if (editingId.value) {
+      await doUpdate(editingId.value, req)
+      ElMessage.success(`已保存模型 ${editingId.value} 的修改（绑定该条目的角色下一次调用即生效）`)
+    } else {
+      const resp = await doAdd(req)
+      ElMessage.success(`已新增 ${resp.id} 到 models.json（在角色行的模型下拉里选用）`)
+    }
+    modelDialogVisible.value = false
   } catch (e) {
-    ElMessage.error(`新增失败: ${e instanceof Error ? e.message : String(e)}`)
+    ElMessage.error(`${editingId.value ? '编辑' : '新增'}失败: ${e instanceof Error ? e.message : String(e)}`)
   } finally {
-    adding.value = false
+    modelSaving.value = false
+  }
+}
+
+// ── 一键全局应用（2026-11-26）：把全部可切换角色绑定到同一模型 + 思考档。
+// 后端探测一次 fail-closed；逐角色结果（ok/skipped/error）在对话框内据实展示。
+const applyAllVisible = ref(false)
+const applyAllModel = ref('')
+const applyAllThinking = ref('')
+const applyAllRunning = ref(false)
+const applyAllResults = ref<RoleApplyResult[] | null>(null)
+const applyAllOptions = computed(() => thinkingOptionsForModel(applyAllModel.value))
+
+function openApplyAll(m: ModelEntryView) {
+  applyAllModel.value = m.id
+  applyAllThinking.value = ''
+  applyAllResults.value = null
+  applyAllVisible.value = true
+}
+
+async function onApplyAll() {
+  applyAllRunning.value = true
+  try {
+    const resp = await doApplyAll(applyAllModel.value, applyAllThinking.value)
+    applyAllResults.value = resp.results
+    const ok = resp.results.filter((r) => r.status === 'ok').length
+    const failed = resp.results.filter((r) => r.status === 'error').length
+    if (failed) {
+      ElMessage.warning(`已应用 ${ok} 个角色，${failed} 个失败（详见对话框逐项结果）`)
+    } else {
+      ElMessage.success(`已将 ${ok} 个角色切换到 ${applyAllModel.value}（含思考档设置）`)
+    }
+  } catch (e) {
+    ElMessage.error(`一键全局应用失败（全部角色保持原绑定）：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    applyAllRunning.value = false
   }
 }
 
@@ -948,8 +1022,51 @@ function onKeydown(e: KeyboardEvent) {
          :class="awaitingClarify ? 'border-amber-400 dark:border-yellow-600' : 'border-line focus-within:border-primary'"
          @dragover="onDragOver"
          @drop="onDrop">
+      <!-- 目录区：未绑定（新会话）= 卡片式目录选择（覆盖全部已知工作目录）；
+           已绑定 = 单行目录条（本会话目录，改即保存下回合生效） -->
+      <div v-if="!sessionBound" class="newdir-area">
+        <div class="flex items-center justify-between mb-1.5 gap-2">
+          <span class="text-xs text-ink-2">选择工作目录<span class="text-ink-3">（新会话的文件将写入该目录）</span></span>
+          <div class="flex items-center gap-3 text-xs shrink-0">
+            <span class="text-ink-3 whitespace-nowrap">将创建新会话</span>
+            <el-button text size="small" class="!text-ink-2 hover:!text-primary !px-1.5 shrink-0"
+                       @click="emit('new-session')">
+              <el-icon class="mr-1"><Plus /></el-icon> 新建会话
+            </el-button>
+          </div>
+        </div>
+        <div class="dir-card-grid">
+          <button type="button" class="dir-card" :class="{ active: !workDir }"
+                  title="使用服务端默认工作目录" @click="emit('update-workdir', '')">
+            <el-icon class="dir-card-icon"><House /></el-icon>
+            <div class="min-w-0">
+              <div class="dir-card-name">默认目录</div>
+              <div class="dir-card-path">{{ defaultDir || '服务端默认工作目录' }}</div>
+            </div>
+            <el-icon v-if="!workDir" class="dir-card-check"><Check /></el-icon>
+          </button>
+          <button v-for="d in knownDirs || []" :key="d" type="button" class="dir-card"
+                  :class="{ active: sameDir(d, workDir || '') }" :title="d"
+                  @click="emit('update-workdir', d)">
+            <el-icon class="dir-card-icon"><FolderOpened /></el-icon>
+            <div class="min-w-0">
+              <div class="dir-card-name">{{ dirBaseName(d) }}</div>
+              <div class="dir-card-path">{{ d }}</div>
+            </div>
+            <el-icon v-if="sameDir(d, workDir || '')" class="dir-card-check"><Check /></el-icon>
+          </button>
+          <button type="button" class="dir-card dir-card-more"
+                  title="浏览文件系统 / 手动输入路径" @click="dirBrowseOpen = true">
+            <el-icon class="dir-card-icon"><Plus /></el-icon>
+            <div class="min-w-0">
+              <div class="dir-card-name">其它目录…</div>
+              <div class="dir-card-path">浏览 / 手输路径</div>
+            </div>
+          </button>
+        </div>
+      </div>
       <!-- 目录条：单行等高对齐——文件夹图标 + 路径 + 选择目录 + 状态提示 + 新建会话 -->
-      <div class="flex items-center gap-2 min-w-0">
+      <div v-else class="flex items-center gap-2 min-w-0">
         <div class="flex items-center gap-2 min-w-0 flex-1">
           <el-icon class="text-sm text-ink-3 shrink-0"><FolderOpened /></el-icon>
           <span class="text-xs text-ink-2 whitespace-nowrap shrink-0">{{ workDirLabel }}</span>
@@ -1137,13 +1254,29 @@ function onKeydown(e: KeyboardEvent) {
                   <el-icon v-if="!sessionModel" class="shrink-0 text-primary"><Check /></el-icon>
                 </div>
                 <div v-for="m in sessionModelCandidates" :key="m.id"
-                     class="model-row" :class="{ active: sessionModel === m.id }"
+                     class="model-row group/model" :class="{ active: sessionModel === m.id }"
                      @click="onSessionModelChange(m.id)">
                   <div class="min-w-0">
                     <div class="text-ink truncate">{{ m.id }}<span v-if="m.name" class="text-ink-3"> · {{ m.name }}</span></div>
                     <div class="text-[10px] text-ink-3 truncate">{{ m.provider }}/{{ m.model }}</div>
+                    <div class="text-[10px] text-ink-3 truncate" :title="`上下文 ${m.context_window || '默认'} / 输出 ${m.max_output_tokens || '默认'} tokens；可选思考档位：${thinkingLevelsLabel(m)}`">
+                      上下文 {{ m.context_window ? formatTokens(m.context_window) : '默认' }} · 输出 {{ m.max_output_tokens ? formatTokens(m.max_output_tokens) : '默认' }} · {{ thinkingLevelsLabel(m) }}
+                    </div>
                   </div>
-                  <el-icon v-if="sessionModel === m.id" class="shrink-0 text-primary"><Check /></el-icon>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <el-icon v-if="sessionModel === m.id" class="text-primary"><Check /></el-icon>
+                    <!-- 行操作（hover 显形）：一键全局应用 / 编辑条目。stop 防触发行点选切换 -->
+                    <button type="button"
+                            class="model-action" title="一键把全部角色切换到该模型（含思考档设置）"
+                            @click.stop="openApplyAll(m)">
+                      <el-icon><Position /></el-icon>
+                    </button>
+                    <button type="button"
+                            class="model-action" title="编辑模型条目（连接参数 / 可选档位 / 角色白名单）"
+                            @click.stop="openEditModel(m)">
+                      <el-icon><EditPen /></el-icon>
+                    </button>
+                  </div>
                 </div>
                 <div v-if="!sessionModelCandidates.length" class="py-3 text-center text-ink-3">无匹配模型</div>
               </div>
@@ -1151,14 +1284,11 @@ function onKeydown(e: KeyboardEvent) {
             <!-- 本会话设置：思考强度 / 信任模式（热生效，切换即 POST 后端） -->
             <div class="border-t border-line pt-2 grid grid-cols-2 gap-2">
               <div>
-                <div class="mb-1 text-ink-2" title="只影响本会话顶层 Agent；运行中可改，下一次 LLM 调用生效">思考强度（本会话）</div>
+                <div class="mb-1 text-ink-2" title="只影响本会话顶层 Agent；运行中可改，下一次 LLM 调用生效。可选项按当前模型声明的 thinking_levels 过滤">思考强度（本会话）</div>
                 <el-select v-model="thinking" size="small" class="w-full"
                            @change="onThinkingChange($event as SessionThinking)">
                   <el-option value="" label="跟随角色默认" />
-                  <el-option value="off" label="off" />
-                  <el-option value="low" label="low" />
-                  <el-option value="medium" label="medium" />
-                  <el-option value="high" label="high" />
+                  <el-option v-for="t in sessionThinkingOptions" :key="t" :value="t" :label="t" />
                 </el-select>
               </div>
               <div v-if="sessionBound && session">
@@ -1191,16 +1321,16 @@ function onKeydown(e: KeyboardEvent) {
                   </el-select>
                   <el-select :model-value="roleThinkingOf(r)" size="small" class="role-thinking-select"
                              :disabled="!roleModelOf(r) || !!roleSwitching[r.role_id]"
-                             title="角色绑定的思考强度（需先绑定模型）"
+                             title="角色绑定的思考强度（需先绑定模型；可选项按该模型声明的 thinking_levels 过滤）"
                              @update:model-value="onRoleThinkingChange(r, $event as string)">
                     <el-option value="" label="跟随" />
-                    <el-option v-for="t in ['off', 'low', 'medium', 'high']" :key="t" :value="t" :label="t" />
+                    <el-option v-for="t in roleThinkingOptions(r)" :key="t" :value="t" :label="t" />
                   </el-select>
                 </div>
                 <div v-if="!catalog?.roles?.length && !modelsLoading" class="py-2 text-center text-ink-3">角色目录加载失败，重开弹层重试</div>
               </div>
               <div class="flex items-center justify-between pt-2">
-                <el-button link type="primary" size="small" @click="addDialogVisible = true">＋ 新增模型</el-button>
+                <el-button link type="primary" size="small" @click="openAddModel">＋ 新增模型</el-button>
                 <span class="text-[10px] text-ink-3">切换含连通性探测，失败自动回滚</span>
               </div>
             </div>
@@ -1326,32 +1456,57 @@ function onKeydown(e: KeyboardEvent) {
     <input ref="fileRef" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" @change="onFileChange" />
     <input ref="fileInputRef" type="file" multiple class="hidden" @change="onAnyFileChange" />
 
-    <!-- 新增模型对话框：4 字段落盘 config/models.json，免重启生效 -->
-    <el-dialog v-model="addDialogVisible" title="新增模型（写入 config/models.json，免重启）" width="460" append-to-body>
+    <!-- 新会话「其它目录…」：完整目录选择器（原生选择框 / 网页浏览 / 手输路径），选定即回填 -->
+    <el-dialog v-model="dirBrowseOpen" title="选择新会话工作目录" width="560" append-to-body>
+      <WorkDirPicker :model-value="workDir || ''" :existing="knownDirs"
+                     :placeholder="defaultDir || '默认目录'"
+                     @update:model-value="onBrowsePicked" />
+    </el-dialog>
+
+    <!-- 模型表单独立组件：新增 / 编辑共用；保存仍由本组件负责，成功后刷新目录。 -->
+    <ModelConfigDialog
+      :visible="modelDialogVisible"
+      :model="editingModel"
+      :roles="catalog?.roles || []"
+      :saving="modelSaving"
+      @update:visible="modelDialogVisible = $event"
+      @save="onSaveModel"
+    />
+
+    <!-- 一键全局应用：全部可切换角色绑定到同一模型 + 思考档；逐角色结果据实展示 -->
+    <el-dialog v-model="applyAllVisible" title="一键应用到全部角色" width="440" append-to-body>
       <div class="space-y-3 text-xs">
+        <div class="text-ink-2">
+          将全部可切换角色绑定到 <span class="font-bold text-ink">{{ applyAllModel }}</span>：
+        </div>
         <div>
-          <div class="mb-1 text-ink-2">provider *</div>
-          <el-select v-model="addForm.provider" class="w-full" filterable allow-create default-first-option
-                     placeholder="anthropic / openai-chat / openai-responses / ollama">
-            <el-option v-for="p in ['anthropic', 'openai-chat', 'openai-responses', 'ollama']" :key="p" :value="p" :label="p" />
+          <div class="mb-1 text-ink-2">思考档（全部角色统一覆盖；跟随 = 各角色 roles.yaml 默认）</div>
+          <el-select v-model="applyAllThinking" size="small" class="w-full">
+            <el-option value="" label="跟随角色默认" />
+            <el-option v-for="t in applyAllOptions" :key="t" :value="t" :label="t" />
           </el-select>
         </div>
-        <div>
-          <div class="mb-1 text-ink-2">model *</div>
-          <el-input v-model="addForm.model" placeholder="如 glm-5.3-flash" />
+        <div class="text-[11px] text-ink-3 leading-relaxed">
+          后端先做一次连通性探测（fail-closed，失败全部保持原绑定）；探测通过后逐角色写入 models.json role_bindings。
+          不在该模型 selectable_roles 白名单内的角色会标记 skipped。
         </div>
-        <div>
-          <div class="mb-1 text-ink-2">api_key</div>
-          <el-input v-model="addForm.api_key" show-password placeholder="密钥或 ${ENV} 引用（可空）" />
-        </div>
-        <div>
-          <div class="mb-1 text-ink-2">base_url</div>
-          <el-input v-model="addForm.base_url" placeholder="自定义端点（可空，支持 ${ENV}）" />
+        <!-- 应用后的逐角色结果：失败/跳过必须可见，不伪装全成功 -->
+        <div v-if="applyAllResults" class="border-t border-line pt-2 max-h-48 overflow-y-auto">
+          <div v-for="r in applyAllResults" :key="r.role_id"
+               class="flex items-center gap-2 py-0.5">
+            <span class="w-24 shrink-0 font-medium">{{ r.role_id }}</span>
+            <span :class="r.status === 'ok' ? 'text-green-500' : r.status === 'skipped' ? 'text-ink-3' : 'text-red-500'">
+              {{ r.status === 'ok' ? '✓ 已切换' : r.status === 'skipped' ? '跳过' : '✗ 失败' }}
+            </span>
+            <span v-if="r.error" class="text-[10px] text-ink-3 truncate" :title="r.error">{{ r.error }}</span>
+          </div>
         </div>
       </div>
       <template #footer>
-        <el-button size="small" @click="addDialogVisible = false">取消</el-button>
-        <el-button type="primary" size="small" :loading="adding" @click="onAddModel">保存</el-button>
+        <el-button size="small" @click="applyAllVisible = false">关闭</el-button>
+        <el-button type="primary" size="small" :loading="applyAllRunning" @click="onApplyAll">
+          {{ applyAllResults ? '再次应用' : '应用到全部角色' }}
+        </el-button>
       </template>
     </el-dialog>
   </div>
@@ -1389,6 +1544,29 @@ function onKeydown(e: KeyboardEvent) {
 .model-row.active {
   border-color: var(--bma-primary);
   background: var(--bma-primary-soft);
+}
+/* 模型行 hover 操作钮（一键全局 / 编辑）：默认半隐，hover 行显形 */
+.model-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--bma-text-3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+.group\/model:hover .model-action,
+.model-row.active .model-action {
+  opacity: 1;
+}
+.model-action:hover {
+  color: var(--bma-primary);
+  background: var(--bma-card);
 }
 /* 执行档位三段点选：选中项主色描边，悬停软底 */
 .gear-option {
@@ -1442,6 +1620,68 @@ function onKeydown(e: KeyboardEvent) {
 }
 .role-thinking-select {
   width: 64px;
+}
+/* 新会话目录卡片网格：自动填充列、超高滚动；选中卡主色描边 + 软底 + 右上勾 */
+.dir-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.dir-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--bma-border);
+  border-radius: 8px;
+  background: var(--bma-card);
+  cursor: pointer;
+  text-align: left;
+  position: relative;
+  transition: border-color 0.15s, background 0.15s;
+}
+.dir-card:hover {
+  border-color: var(--bma-primary);
+}
+.dir-card.active {
+  border-color: var(--bma-primary);
+  background: var(--bma-primary-soft);
+}
+.dir-card-icon {
+  color: var(--bma-text-3);
+  flex-shrink: 0;
+  font-size: 15px;
+}
+.dir-card.active .dir-card-icon {
+  color: var(--bma-primary);
+}
+.dir-card-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bma-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dir-card-path {
+  font-size: 10px;
+  color: var(--bma-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.dir-card-check {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  color: var(--bma-primary);
+  font-size: 12px;
+}
+.dir-card-more {
+  border-style: dashed;
 }
 .hidden {
   display: none;

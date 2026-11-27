@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/mailbox"
 	"github.com/blockmemory/agent/backend/pkg/enums"
 	"github.com/blockmemory/agent/backend/pkg/types"
@@ -119,6 +120,8 @@ func TestMapSubAgents_ArgValidation(t *testing.T) {
 // TestMapSubAgents_AggregateSingleMessage 验证 aggregate=true：两项完成汇成单条邮箱消息且按派发顺序排列。
 func TestMapSubAgents_AggregateSingleMessage(t *testing.T) {
 	d, _, mb, _, tr, toolsReg := newPauseTestEnv(t, &mockProvider{text: "ok"})
+	// 本用例验证聚合回传，不验证触限暂停；给足预算确保两个任务正常完成。
+	d.WithLoopConfigByRole(func(string) agent.LoopConfig { return agent.LoopConfig{TokenBudget: 1 << 30, MaxIterations: 50} })
 	if err := d.registry.Register(&types.RoleDefinition{
 		ID: "scout", Type: enums.RoleTypeDynamic, CanBeCalled: true,
 		SystemPrompt: "scout", SpecExempt: true,

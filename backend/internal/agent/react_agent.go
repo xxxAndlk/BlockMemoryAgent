@@ -183,8 +183,12 @@ type ReActAgent struct {
 	// 返回非空原因即停止本 run（错误包裹 ErrRequiredContextInvalid）。nil 时零变化。
 	contextGuard func(ctx context.Context) string
 	// msgLogger 可选的消息热层记录器（编排页对话视图）：每条入史消息同步热写。
-	// nil 时零行为。
-	msgLogger MessageLogger
+	// nil 时零行为。logSeqBase 把压缩续跑视图的本地下标映射回完整历史序号。
+	msgLogger          MessageLogger
+	logSeqBase         int
+	executionTaskID    string
+	executionAttemptID string
+	executionRunID     string
 	// promptStatsSegs 提示词构成分段计量（TODO #15①，rune 数）：buildSystemPrompt
 	// 在 sysPromptOnce 内写入（单 goroutine，无竞争）——persona/env/role_base/discipline/skill
 	// 各分段规模。首轮 LLM 调用经 logPromptStats 以明细行输出，供提示词瘦身边际对照。
@@ -526,11 +530,37 @@ func (a *ReActAgent) WithMessageLogger(l MessageLogger) *ReActAgent {
 	return a
 }
 
+// WithExecutionIdentity 设置本次执行切片的身份。热驻 Agent 每个任务起跑前都必须
+// 刷新，续跑则保持 task/attempt 并切换 run；空字段允许用于未接线的 legacy 测试。
+func (a *ReActAgent) WithExecutionIdentity(taskID, attemptID, runID string) *ReActAgent {
+	a.executionTaskID, a.executionAttemptID, a.executionRunID = taskID, attemptID, runID
+	return a
+}
+
+// WithMessageLogSeqBase 设置热写序号偏移。压缩续跑只把有界视图交给模型，但新消息
+// 的序号必须接在完整持久历史之后，不能从压缩视图的局部长度重新编号。
+func (a *ReActAgent) WithMessageLogSeqBase(base int) *ReActAgent {
+	if base < 0 {
+		base = 0
+	}
+	a.logSeqBase = base
+	return a
+}
+
 // appendLogged 追加一条消息到 history 并同步热写消息日志（编排页对话视图）。
-// seq = 追加前 history 长度，与 agent_messages 全量落库的下标口径一致。
+// seq = logSeqBase + 追加前 history 长度；history 本体仍只追加当前运行持有的视图。
 func (a *ReActAgent) appendLogged(history []ReactMessage, msg ReactMessage) []ReactMessage {
+	if msg.TaskID == "" {
+		msg.TaskID = a.executionTaskID
+	}
+	if msg.AttemptID == "" {
+		msg.AttemptID = a.executionAttemptID
+	}
+	if msg.RunID == "" {
+		msg.RunID = a.executionRunID
+	}
 	if a.msgLogger != nil {
-		a.msgLogger.Log(a.name, len(history), msg)
+		a.msgLogger.Log(a.name, a.logSeqBase+len(history), msg)
 	}
 	return append(history, msg)
 }
@@ -1069,7 +1099,7 @@ func (a *ReActAgent) RunWithHistory(ctx context.Context, input string, history [
 		// 仅子 Agent 启用（WithSubAgent）；顶层 Agent 整体跳过（硬杀会连坐会话，
 		// 见 stagnationGuard 注释）。
 		var stagnationErr error
-		history, unproductiveStreak, stagnationErr = a.stagnationGuard(unproductiveStreak, assistant.ToolCalls, drainedMbx, history)
+		history, unproductiveStreak, stagnationErr = a.stagnationGuard(unproductiveStreak, assistant.ToolCalls, results, drainedMbx, history)
 		if stagnationErr != nil {
 			return ReactResult{History: history}, stagnationErr
 		}
@@ -1120,17 +1150,27 @@ var productiveToolNames = map[string]bool{
 // 顶层 Agent（meta/domain 直跑/doc_assistant）整体跳过：硬杀 ErrLoopExit 会终止整个
 // 会话（误杀代价不可承受，2026-10-20 moyingshanhai 一日 5 次强停实证），且视觉打磨类
 // 任务的长只读验证期是合法工作节奏；预警注入对弱模型无效，还以 user 角色消息污染历史。
-func (a *ReActAgent) stagnationGuard(streak int, calls []ToolCall, mailboxDrained int, history []ReactMessage) ([]ReactMessage, int, error) {
+func (a *ReActAgent) stagnationGuard(streak int, calls []ToolCall, results []ToolResult, mailboxDrained int, history []ReactMessage) ([]ReactMessage, int, error) {
 	if !a.subAgent {
 		return history, 0, nil
 	}
 	productive := mailboxDrained > 0
 	if !productive {
-		for _, tc := range calls {
-			if productiveToolNames[tool.BareToolName(tc.Name)] {
-				productive = true
-				break
+		for i, tc := range calls {
+			if !productiveToolNames[tool.BareToolName(tc.Name)] {
+				continue
 			}
+			// 浏览器动作不是“调用即产出”：服务端明确报告无可见变化/未验证时，
+			// 必须保持停滞计数，交给 GUI 控制器和本子 Agent 守卫及时止损。
+			if strings.HasPrefix(tool.BareToolName(tc.Name), "browser_") && i < len(results) {
+				resultText := strings.ToLower(results[i].Output + "\n" + results[i].Error)
+				if !results[i].Success || results[i].Error != "" ||
+					strings.Contains(resultText, "no_visible_change") || strings.Contains(resultText, "unverified") {
+					continue
+				}
+			}
+			productive = true
+			break
 		}
 	}
 	if productive {
@@ -1394,7 +1434,9 @@ var dispatchSerializedTools = map[string]bool{
 // dispatchToolSerialized 带互斥的工具派发：写类工具按目标路径加锁、编排类工具
 // 全互斥（相对路径按 agent workDir 解析，worktree 副本天然不同键），其余零开销直通。
 func (a *ReActAgent) dispatchToolSerialized(ctx context.Context, tc ToolCall) (ToolResult, error) {
-	if dispatchSerializedTools[tc.Name] {
+	if dispatchSerializedTools[tc.Name] || tool.IsGUIAutomationTool(tc.Name) {
+		// 浏览器/桌面操作共享同一页面或前台窗口，必须串行；并行点击会让状态指纹、
+		// 元素 ref 和坐标同时失效，也会绕过连续无进展检测的顺序语义。
 		a.dispatchMu.Lock()
 		defer a.dispatchMu.Unlock()
 	}

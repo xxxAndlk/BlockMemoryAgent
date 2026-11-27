@@ -1715,6 +1715,8 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	}
 	// 在独立 goroutine 中运行 ReAct 循环，避免阻塞调用方。
 	go s.runSession(sess)
+	// 会话短标题（2026-11-26）：轻量模型异步生成，不阻塞会话启动；失败回落 goal 首行截断。
+	go s.generateSessionTitle(sess, goal)
 	// 返回转换后的公共 Session DTO。
 	return toReactAgentSession(sess), nil
 }
@@ -1826,6 +1828,7 @@ func sessionFromHistoryRecord(rec *store.SessionHistoryRecord) *Session {
 			{Role: string(enums.ChatRoleAssistant), Content: result, Timestamp: rec.CreatedAt},
 		},
 		WorkDir: rec.WorkDir,
+		Title:   rec.Title,
 	}
 }
 
@@ -3591,6 +3594,10 @@ func (s *ReactService) ListAgents(ctx context.Context, sessionID string) ([]Agen
 			Domain:    n.Domain,
 			Goal:      n.Task,
 			RoleDefID: n.Role,
+			TaskID:    n.TaskID, AttemptID: n.AttemptID, RunID: n.RunID, SlotEpoch: n.SlotEpoch,
+			ContinuationSeq: n.ContinuationSeq, PauseCause: n.PauseCause, CheckpointID: n.CheckpointID,
+			ContinuationSourceRunID: n.ContinuationSourceRunID,
+			ContinuationDecision:    n.ContinuationDecision, ContinuationReason: n.ContinuationReason, DecisionBy: n.DecisionBy,
 		}
 		// 热驻存活标记（Domain 热驻）：区分活实例与冷驻（TTL 到期销毁、节点保 Idle
 		// 待冷恢复）/终态历史节点；provider 未注入（热驻未开启）时恒 false。
@@ -4106,9 +4113,10 @@ func toolArgsLabel(argsJSON string) string {
 // subAgentDispatch 是一条派发事件要落的信息：对话栏子 Agent 列表、编排页节点、
 // TUI 阶段标记都从这里取（领域名对用户可见，必须是中文展示名）。
 type subAgentDispatch struct {
-	RoleID string // 角色 ID（domain 或固定助手）
-	Domain string // 中文领域展示名（仅 role_id=domain 时非空）
-	Task   string // 任务摘要（单行，超长截断）
+	RoleID  string // 角色 ID（domain 或固定助手）
+	Domain  string // 中文领域展示名（仅 role_id=domain 时非空）
+	Task    string // 任务摘要（单行，超长截断）
+	AgentID string // reuse_agent_id 指定的已知实例；新派 Agent 此时还没有 ID
 }
 
 // parseSubAgentDispatch 从 call_sub_agent / call_sub_agents 的入参 JSON 解析派发清单：
@@ -4125,6 +4133,8 @@ func parseSubAgentDispatch(argsJSON string) []subAgentDispatch {
 		d.RoleID, _ = m["role_id"].(string)
 		d.Domain, _ = m["domain"].(string)
 		d.Domain = strings.TrimSpace(d.Domain)
+		d.AgentID, _ = m["reuse_agent_id"].(string)
+		d.AgentID = strings.TrimSpace(d.AgentID)
 		if v, ok := m["task"].(string); ok {
 			d.Task = strings.ReplaceAll(strings.TrimSpace(v), "\n", " ")
 		}
@@ -4145,14 +4155,29 @@ func parseSubAgentDispatch(argsJSON string) []subAgentDispatch {
 	return []subAgentDispatch{one(args)}
 }
 
-// dispatchDomainJSON 把派发事件的中文领域名编码为 DetailJSON（{"domain":"..."}），
-// 供对话栏子 Agent 列表取展示名（事件 Tool 字段只放得下角色 ID，domain 角色恒为 "domain"，
-// 九个领域会同名无法区分）。空领域名返回空串。
+// dispatchDomainJSON 保留旧线型供既有调用与测试。
 func dispatchDomainJSON(domain string) string {
 	if domain == "" {
 		return ""
 	}
 	b, err := json.Marshal(map[string]string{"domain": domain})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// dispatchDetailJSON 把领域名与已知实例 ID 编码为 DetailJSON。新派 Agent 的 AgentID
+// 为空，不伪造；identity_version=2 告知前端新事件不得再按同名领域猜测合并。
+func dispatchDetailJSON(domain, agentID string) string {
+	detail := map[string]string{"identity_version": "2"}
+	if domain != "" {
+		detail["domain"] = domain
+	}
+	if agentID != "" {
+		detail["agent_id"] = agentID
+	}
+	b, err := json.Marshal(detail)
 	if err != nil {
 		return ""
 	}
@@ -5037,7 +5062,7 @@ func (s *ReactService) handleLiveEvent(session *reactInternalSession, ev LiveEve
 			// 带给前端——事件 Tool 字段只放得下角色 ID，domain 角色恒为 "domain"，
 			// 九个领域会同名无法区分谁是谁。
 			for _, dis := range parseSubAgentDispatch(ev.Input) {
-				s.store.addEventDetail(session, eventkind.Message, ev.Agent, dis.Task, eventkind.SubAgentDispatch, dis.RoleID, "", "", "", true, dispatchDomainJSON(dis.Domain))
+				s.store.addEventDetail(session, eventkind.Message, ev.Agent, dis.Task, eventkind.SubAgentDispatch, dis.RoleID, "", "", "", true, dispatchDetailJSON(dis.Domain, dis.AgentID))
 			}
 		}
 		// 其他工具的调用事件已由工具注册表的进度回调记录（handleToolEvent），此处不重复。
@@ -5607,7 +5632,7 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 		//   - 普通新指令只解开会话挂起（新工作能跑）+ 取消遗留 tester，不默认唤醒；
 		//   - 旧路径（resumePausedDomain 逐个恢复）仅作跨重启兜底（内存槽丢失时）。
 		if s.sessionAgentWaker != nil {
-			resumeAll := explicitContinueIntent(content)
+			resumeAll := false // 用户“继续”只唤醒 Meta，系统触限子 Agent 由 Meta 按检查点批准。
 			if tw, ok := s.sessionAgentWaker.(interface {
 				ResumeSessionAgentsTargeted(sessionID string, targets []string, resumeSuspended bool) int
 			}); ok {
@@ -5620,16 +5645,7 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 				s.sessionAgentWaker.ResumeSessionAgents(sessionID)
 			}
 		}
-		// PausedOnChild: 优先恢复 earliest paused domain（任意消息，含"继续"与新任务，D1）。
-		// 各 Agent 独立上下文：domain 从 agent_messages 加载 history 续跑，fresh budget。
-		// 热驻模式下域已被唤醒（ResumeSessionAgents），此处仅在唤醒器未接线或槽丢失时兜底。
-		// 无 paused domain 或未注入恢复器时回退普通 resumeSession（MetaAgent 续跑）。
-		if priorStatus == enums.SessionStatusPausedOnChild && s.resumeDispatcher != nil && s.sessionAgentWaker == nil {
-			if pausedID := s.findEarliestPausedDomain(session.ID); pausedID != "" {
-				go s.resumePausedDomain(session, pausedID)
-				return nil
-			}
-		}
+		// PausedOnChild 同样只恢复 Meta，由它决定子 Agent 续跑、放弃或接管。
 		go s.resumeSession(session)
 	}
 	return nil
@@ -6576,6 +6592,7 @@ func toReactAgentSession(s *reactInternalSession) *Session {
 		PinnedPlugins:  s.currentPinnedPlugins(),
 		PinnedSkills:   s.currentPinnedSkills(),
 		WidgetData:     widgetData,
+		Title:          s.currentTitle(),
 	}
 }
 

@@ -178,9 +178,11 @@ func NewDefaultRouter(app *App) *gin.Engine {
 	router.POST("/api/widgets/:id/hook/:token", apiHandler.WidgetHookHandler)
 
 	// 模型动态切换 API（TUI 走进程内直调，不经此端点）。
-	api.GET("/models", apiHandler.ListModelsHandler)          // 模型目录：注册表清单 + 各角色当前模型
-	api.POST("/models/switch", apiHandler.SwitchModelHandler) // 切换：{role, model_id, thinking}（含连通性探测）
-	api.POST("/models", apiHandler.AddModelHandler)           // 新增模型条目：{name?, provider, model, api_key, base_url}
+	api.GET("/models", apiHandler.ListModelsHandler)             // 模型目录：注册表清单 + 各角色当前模型
+	api.POST("/models/switch", apiHandler.SwitchModelHandler)    // 切换：{role, model_id, thinking}（含连通性探测）
+	api.POST("/models", apiHandler.AddModelHandler)              // 新增模型条目：{name?, provider, model, api_key, base_url, thinking_levels?...}
+	api.PUT("/models/:id", apiHandler.UpdateModelHandler)        // 编辑模型条目（id 不可变；api_key 空=保留旧值）
+	api.POST("/models/apply-all", apiHandler.ApplyModelToAllHandler) // 一键全角色绑定同一模型（探测一次 fail-closed）
 
 	return router
 }

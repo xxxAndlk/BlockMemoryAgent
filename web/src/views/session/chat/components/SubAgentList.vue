@@ -41,6 +41,7 @@ const UNKNOWN: StatusStyle = { text: '—', cls: 'text-ink-3', dot: 'bg-ink-3' }
  * 同名多实例（旧实例已完成、复活/续建起了新实例）时优先取**在跑的**——否则状态会
  * 挂在早已结束的旧实例上显示"已完成/空闲"，而实际工作还在跑。
  */
+const byId = computed(() => new Map(props.agents.map((a) => [a.inst_id, a])))
 const byName = computed(() => {
   const m = new Map<string, AgentNode>()
   const put = (key: string, a: AgentNode) => {
@@ -63,11 +64,14 @@ function commonPrefixLen(a: string, b: string): number {
 }
 
 /**
- * 找该派发对应的实例：领域名精确匹配优先；旧事件（后端未带 domain）回退"任务前缀 ↔
- * 实例 goal"最长公共前缀匹配，并要求唯一——多个实例并列最长说明区分不开，
+ * 找该派发对应的实例：实例 ID 精确匹配优先；旧事件（后端未带 agent_id）回退领域名，
+ * 再按"任务前缀 ↔ 实例 goal"最长公共前缀匹配，并要求唯一——多个实例并列最长说明区分不开，
  * 宁可不显示状态，也不能把 A 的状态挂到 B 头上。
  */
 function instanceOf(item: SubAgentRef): AgentNode | undefined {
+  // 新事件一旦带实例 ID，就只认这个实例；ID 已失效时宁可显示未知，也不按同名
+  // 领域把状态挂到另一个 Agent 上。名称/goal 仅用于没有 ID 的旧事件。
+  if (item.agentId) return byId.value.get(item.agentId)
   const direct = byName.value.get(item.name)
   if (direct) return direct
   const probe = item.task
@@ -94,7 +98,12 @@ function instanceOf(item: SubAgentRef): AgentNode | undefined {
 const rows = computed(() =>
   props.items.map((item) => {
     const node = instanceOf(item)
-    const style: StatusStyle = node ? STATUS_MAP[node.status] || UNKNOWN : UNKNOWN
+    let style: StatusStyle = node ? STATUS_MAP[node.status] || UNKNOWN : UNKNOWN
+    if (node?.status === 'paused' && node.checkpoint_id) {
+      style = node.continuation_decision === 'starting'
+        ? { text: 'Meta 已批准·启动中', cls: 'text-blue-600 dark:text-blue-300', dot: 'bg-blue-500 animate-pulse' }
+        : { text: '等待 Meta 决策', cls: 'text-amber-600 dark:text-amber-300', dot: 'bg-amber-500' }
+    }
     // 展示名：事件带的领域名优先；旧事件回退到匹配到的实例领域名；再兜底通用标签。
     const name =
       item.name === '子 Agent' && node?.domain ? node.domain : item.name
