@@ -684,7 +684,7 @@ function Convert-PluginsToNative([string]$Path) {
         '        # 浏览器二进制随包（离线可用）：Playwright 按此变量找浏览器。',
         '        PLAYWRIGHT_BROWSERS_PATH: ${BMA_PLAYWRIGHT_BROWSERS}',
         '      image_passthrough: true',
-        '      roles: ["meta","domain","ui_assistant"]',
+        '      roles: ["meta","domain","ui_assistant","test_assistant"]',
         '      exec_timeout_sec: 180'
     )
     if (Set-PluginBlock $Path 'ui_preview' $uiPreview) {
@@ -701,6 +701,8 @@ function Convert-PluginsToNative([string]$Path) {
         '      transport: stdio',
         '      command: ${BMA_NODE_EXE}',
         '      args: ["${BMA_COMPUTER_USE_MCP}"]',
+        '      env:',
+        '        COMPUTER_USE_PROFILE: ax',
         '      destructive: true',
         '      roles: ["meta", "test_assistant"]',
         '      image_passthrough: true',
