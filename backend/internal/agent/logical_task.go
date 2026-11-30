@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -103,19 +104,32 @@ func (s *ReactService) ensureLogicalTask(ctx context.Context, session *reactInte
 	if task == nil {
 		return nil
 	}
-	// 观测落事件流（shadow 也能看到任务划分/继承），用 System 事件避免污染对话正文档。
 	if mode != team.LogicalTaskModeEnforce {
-		s.store.addEvent(session, eventkind.System, "System",
-			fmt.Sprintf("逻辑任务（shadow）：id=%s rev=%d 状态=%s 写范围=%d 禁止=%d 目标=%s",
-				task.LogicalTaskID, task.Revision, task.Status,
-				len(task.WriteSet), len(task.ExcludedSet), runeEllipsis(task.Goal, 60)),
-			"", "", "", "", "", true)
-	}
-	if mode != team.LogicalTaskModeEnforce {
-		// shadow：只记录，不注入上下文、不参与授权（与改造前行为一致）。
+		// shadow：只写任务存储与诊断 observation，不向普通执行事件流刷合同，
+		// 也不注入上下文或参与授权（与改造前的用户可见行为一致）。
 		return nil
 	}
 	s.attachLogicalTask(session, task)
+	return task
+}
+
+// bindExistingLogicalTask 在系统唤醒轮只读复用当前 active 合同。
+// 子 Agent 回传、系统续跑不是用户新指令，不得 EnsureTask/Refine，也不得在任务
+// 已终态后借迟到回调创建新任务。enforce 下读取失败返回 nil，让 Action 管线 fail closed。
+func (s *ReactService) bindExistingLogicalTask(ctx context.Context, session *reactInternalSession) *team.LogicalTaskContract {
+	if s == nil || session == nil || s.taskManager == nil || s.taskManager.Mode() != team.LogicalTaskModeEnforce {
+		return nil
+	}
+	task, err := s.taskManager.ResolveActiveContract(ctx, session.ID)
+	if err != nil {
+		if !errors.Is(err, team.ErrLogicalTaskNotFound) {
+			log.Printf("[logical-task] bind existing failed: session=%s err=%v", session.ID, err)
+		}
+		return nil
+	}
+	if task != nil {
+		s.attachLogicalTask(session, task)
+	}
 	return task
 }
 

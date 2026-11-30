@@ -211,6 +211,7 @@ const (
 type sessionSummary struct {
 	ID        string     `json:"id"`
 	Goal      string     `json:"goal"`
+	Title     string     `json:"title,omitempty"` // 会话短标题（2026-11-26）；空=未生成（前端回落 goal）
 	Status    string     `json:"status"`
 	Result    string     `json:"result,omitempty"`
 	StartedAt time.Time  `json:"started_at"`
@@ -227,6 +228,7 @@ func toSessionSummary(s *agent.Session) sessionSummary {
 	sum := sessionSummary{
 		ID:        s.ID,
 		Goal:      s.Goal,
+		Title:     s.Title,
 		Status:    s.Status,
 		Result:    s.Result,
 		StartedAt: s.StartedAt,
@@ -360,6 +362,18 @@ type agentNode struct {
 	// "in <tool> · active Xs ago" 小字；空串表示无监控条目/非运行态。
 	ActivityKind    string `json:"activity_kind,omitempty"`
 	LastActivityAgo string `json:"last_activity_ago,omitempty"`
+
+	TaskID                  string `json:"task_id,omitempty"`
+	AttemptID               string `json:"attempt_id,omitempty"`
+	RunID                   string `json:"run_id,omitempty"`
+	SlotEpoch               int64  `json:"slot_epoch,omitempty"`
+	ContinuationSeq         int    `json:"continuation_seq,omitempty"`
+	PauseCause              string `json:"pause_cause,omitempty"`
+	CheckpointID            string `json:"checkpoint_id,omitempty"`
+	ContinuationSourceRunID string `json:"continuation_source_run_id,omitempty"`
+	ContinuationDecision    string `json:"continuation_decision,omitempty"`
+	ContinuationReason      string `json:"continuation_reason,omitempty"`
+	DecisionBy              string `json:"decision_by,omitempty"`
 }
 
 // HandleSessionAgents 处理 GET /api/sessions/{id}/agents。
@@ -410,6 +424,10 @@ func (m *SessionManager) HandleSessionAgents(c *gin.Context) {
 			BlockID:         blockID,
 			ActivityKind:    inst.ActivityKind,
 			LastActivityAgo: inst.LastActivityAgo,
+			TaskID:          inst.TaskID, AttemptID: inst.AttemptID, RunID: inst.RunID, SlotEpoch: inst.SlotEpoch,
+			ContinuationSeq: inst.ContinuationSeq, PauseCause: inst.PauseCause, CheckpointID: inst.CheckpointID,
+			ContinuationSourceRunID: inst.ContinuationSourceRunID,
+			ContinuationDecision:    inst.ContinuationDecision, ContinuationReason: inst.ContinuationReason, DecisionBy: inst.DecisionBy,
 		})
 	}
 

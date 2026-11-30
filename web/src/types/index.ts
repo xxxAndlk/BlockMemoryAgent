@@ -65,6 +65,8 @@ export type SessionThinking = '' | 'off' | 'low' | 'medium' | 'high'
 export interface SessionSummary {
   id: string
   goal: string
+  /** 会话短标题（2026-11-26，轻量模型异步生成）：空/缺省 = 未生成，展示回落 goal。 */
+  title?: string
   status: SessionStatus
   result?: string
   started_at: string
@@ -269,6 +271,20 @@ export interface AgentNode {
   activity_kind?: string
   /** 活动证据：最近活动距今时长（"5s" 格式） */
   last_activity_ago?: string
+  /** 逻辑任务与执行切片身份；续跑保持 task/attempt、切换 run。 */
+  task_id?: string
+  attempt_id?: string
+  run_id?: string
+  slot_epoch?: number
+  continuation_seq?: number
+  pause_cause?: string
+  checkpoint_id?: string
+  /** 批准前的执行切片；用于重复批准的幂等校验与审计。 */
+  continuation_source_run_id?: string
+  /** pending=等待直接父 Meta 决策；starting=已批准启动；discarded=已放弃。 */
+  continuation_decision?: 'pending' | 'approved' | 'starting' | 'discarded' | 'completed' | 'obsolete' | string
+  continuation_reason?: string
+  decision_by?: string
 }
 
 /**

@@ -41,8 +41,11 @@ func (s *PostgresTreeStore) SaveNode(ctx context.Context, sessionID string, node
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO agent_tree_nodes
-    (session_id, node_id, parent_id, role, domain, task, status, started, finished, summary, err)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    (session_id, node_id, parent_id, role, domain, task, status, started, finished, summary, err,
+     task_id, attempt_id, run_id, slot_epoch, continuation_seq, pause_cause, checkpoint_id,
+     continuation_source_run_id, continuation_decision, continuation_reason, decision_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+        $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 ON CONFLICT (session_id, node_id) DO UPDATE SET
     parent_id = EXCLUDED.parent_id,
     role = EXCLUDED.role,
@@ -52,10 +55,23 @@ ON CONFLICT (session_id, node_id) DO UPDATE SET
     started = EXCLUDED.started,
     finished = EXCLUDED.finished,
     summary = EXCLUDED.summary,
-    err = EXCLUDED.err
+    err = EXCLUDED.err,
+    task_id = EXCLUDED.task_id,
+    attempt_id = EXCLUDED.attempt_id,
+    run_id = EXCLUDED.run_id,
+    slot_epoch = EXCLUDED.slot_epoch,
+    continuation_seq = EXCLUDED.continuation_seq,
+    pause_cause = EXCLUDED.pause_cause,
+    checkpoint_id = EXCLUDED.checkpoint_id,
+    continuation_source_run_id = EXCLUDED.continuation_source_run_id,
+    continuation_decision = EXCLUDED.continuation_decision,
+    continuation_reason = EXCLUDED.continuation_reason,
+    decision_by = EXCLUDED.decision_by
 `,
 		sessionID, node.ID, node.ParentID, node.Role, node.Domain, node.Task,
 		node.Status.String(), node.Started, finished, node.Summary, node.Err,
+		node.TaskID, node.AttemptID, node.RunID, node.SlotEpoch, node.ContinuationSeq,
+		node.PauseCause, node.CheckpointID, node.ContinuationSourceRunID, node.ContinuationDecision, node.ContinuationReason, node.DecisionBy,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert agent tree node: %w", err)
@@ -70,7 +86,9 @@ func (s *PostgresTreeStore) LoadNodes(ctx context.Context, sessionID string) ([]
 		return nil, fmt.Errorf("postgres tree store: db is nil")
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT node_id, parent_id, role, domain, task, status, started, finished, summary, err
+SELECT node_id, parent_id, role, domain, task, status, started, finished, summary, err,
+       task_id, attempt_id, run_id, slot_epoch, continuation_seq, pause_cause, checkpoint_id,
+       continuation_source_run_id, continuation_decision, continuation_reason, decision_by
 FROM agent_tree_nodes
 WHERE session_id = $1
 ORDER BY started ASC
@@ -85,7 +103,9 @@ ORDER BY started ASC
 		var statusStr, role, domain, task, summary, errMsg string
 		var started time.Time
 		var finished sql.NullTime
-		if err := rows.Scan(&n.ID, &n.ParentID, &role, &domain, &task, &statusStr, &started, &finished, &summary, &errMsg); err != nil {
+		if err := rows.Scan(&n.ID, &n.ParentID, &role, &domain, &task, &statusStr, &started, &finished, &summary, &errMsg,
+			&n.TaskID, &n.AttemptID, &n.RunID, &n.SlotEpoch, &n.ContinuationSeq, &n.PauseCause, &n.CheckpointID,
+			&n.ContinuationSourceRunID, &n.ContinuationDecision, &n.ContinuationReason, &n.DecisionBy); err != nil {
 			return nil, fmt.Errorf("scan agent tree node: %w", err)
 		}
 		n.Role = role
@@ -131,11 +151,13 @@ func parseStatus(s string) orchestrator.Status {
 		return orchestrator.StatusPaused
 	case "idle":
 		return orchestrator.StatusIdle
+	case "delivered-unverified":
+		return orchestrator.StatusUnverified
 	}
 	return orchestrator.StatusRunning
 }
 
-// EnsureAgentTreeSchema 自动创建 agent_tree_nodes 表 (幂等)。
+// EnsureAgentTreeSchema 自动创建并增量升级 agent_tree_nodes 表 (幂等)。
 // 持久化 Agent 树节点元数据,服务重启后 TreeFor 调 LoadNodes 恢复。
 func EnsureAgentTreeSchema(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `
@@ -151,8 +173,30 @@ CREATE TABLE IF NOT EXISTS agent_tree_nodes (
     finished    TIMESTAMPTZ,
     summary     TEXT NOT NULL DEFAULT '',
     err         TEXT NOT NULL DEFAULT '',
+    task_id     VARCHAR(128) NOT NULL DEFAULT '',
+    attempt_id  VARCHAR(128) NOT NULL DEFAULT '',
+    run_id      VARCHAR(192) NOT NULL DEFAULT '',
+    slot_epoch  BIGINT NOT NULL DEFAULT 0,
+    continuation_seq INTEGER NOT NULL DEFAULT 0,
+    pause_cause VARCHAR(64) NOT NULL DEFAULT '',
+    checkpoint_id VARCHAR(192) NOT NULL DEFAULT '',
+    continuation_source_run_id VARCHAR(192) NOT NULL DEFAULT '',
+    continuation_decision VARCHAR(32) NOT NULL DEFAULT '',
+    continuation_reason TEXT NOT NULL DEFAULT '',
+    decision_by VARCHAR(128) NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, node_id)
 );
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS task_id VARCHAR(128) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS attempt_id VARCHAR(128) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS run_id VARCHAR(192) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS slot_epoch BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS continuation_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS pause_cause VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS checkpoint_id VARCHAR(192) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS continuation_source_run_id VARCHAR(192) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS continuation_decision VARCHAR(32) NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS continuation_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_tree_nodes ADD COLUMN IF NOT EXISTS decision_by VARCHAR(128) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_agent_tree_nodes_session
     ON agent_tree_nodes (session_id);
 `)

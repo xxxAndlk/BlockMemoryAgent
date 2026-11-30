@@ -92,16 +92,22 @@ func (c *ContinuationCheckpoint) Normalize() error {
 
 // ResumeOptions 续跑选项（用户/系统来源、单次切片与累计序号）。
 type ResumeOptions struct {
-	CheckpointID     string     `json:"checkpoint_id,omitempty"`
-	Cause            PauseCause `json:"cause,omitempty"`
+	CheckpointID     string        `json:"checkpoint_id,omitempty"`
+	RunID            string        `json:"run_id,omitempty"` // BeginContinuation 批准的新执行切片
+	Cause            PauseCause    `json:"cause,omitempty"`
 	RemainingTimeout time.Duration `json:"remaining_timeout,omitempty"`
-	ContinuationSeq  int        `json:"continuation_seq,omitempty"`
-	Origin           string     `json:"origin,omitempty"` // system_continuation/user_resume
+	ContinuationSeq  int           `json:"continuation_seq,omitempty"`
+	Origin           string        `json:"origin,omitempty"` // system_continuation/meta_approved/user_resume
 	// Binding 保留 C-03 task/attempt 绑定，重暂停时不得丢失。
 	Binding *TaskBinding `json:"binding,omitempty"`
 }
 
-// SystemContinuation 判断是否为系统自动续跑（决定重暂停是否再通知父）。
+// SystemContinuation 判断是否为旧的系统自动续跑。子 Agent 已不再产生该来源，
+// 保留方法用于兼容既有调用与主 Meta 的独立续跑实现。
 func (o ResumeOptions) SystemContinuation() bool {
 	return o.Origin == "system_continuation"
+}
+
+func (o ResumeOptions) MetaApproved() bool {
+	return o.Origin == "meta_approved"
 }

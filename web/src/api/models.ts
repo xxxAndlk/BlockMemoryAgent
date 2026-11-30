@@ -7,10 +7,13 @@ export interface ModelEntryView {
   provider: string
   model: string
   base_url?: string
+  context_window?: number
   max_output_tokens?: number
   description?: string
   /** 切换允许的角色白名单（缺省=全员可用；按目标角色过滤切换候选）。 */
   selectable_roles?: string[]
+  /** 该模型可选的思考档位白名单（off/low/medium/high 子集；缺省=默认四档）。 */
+  thinking_levels?: string[]
 }
 
 /** 单个可切换角色的当前模型状态（与后端 agent.RoleModelStatus 对齐）。 */
@@ -36,8 +39,21 @@ export interface AddModelRequest {
   model: string
   api_key?: string
   base_url?: string
+  context_window?: number
   max_output_tokens?: number
   description?: string
+  selectable_roles?: string[]
+  thinking_levels?: string[]
+}
+
+/** 编辑模型条目请求体（PUT /api/models/{id}；id 不可变，api_key 留空 = 保留旧值）。 */
+export interface UpdateModelRequest extends AddModelRequest {}
+
+/** 一键全局应用的逐角色结果（与后端 model.RoleApplyResult 对齐）。 */
+export interface RoleApplyResult {
+  role_id: string
+  status: 'ok' | 'skipped' | 'error'
+  error?: string
 }
 
 export function listModels(): Promise<ModelCatalog> {
@@ -64,5 +80,28 @@ export function addModel(req: AddModelRequest): Promise<{ status: string; id: st
     method: 'POST',
     body: JSON.stringify(req),
     timeoutMs: 15000,
+  })
+}
+
+/** 编辑模型条目（id 不可变；api_key 留空 = 保留旧值，本通道不清空密钥）。 */
+export function updateModel(id: string, req: UpdateModelRequest): Promise<{ status: string; id: string }> {
+  return fetchJson(`/models/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(req),
+    timeoutMs: 15000,
+  })
+}
+
+/** 一键把全部可切换角色绑定到同一模型（含思考档覆盖）：
+ *  后端探测一次 fail-closed（失败全部保持原绑定），逐角色返回 ok/skipped/error；
+ *  探测最长 60s，前端超时放宽到 100s。 */
+export function applyModelToAll(
+  modelId: string,
+  thinking = '',
+): Promise<{ status: string; model_id: string; thinking: string; results: RoleApplyResult[] }> {
+  return fetchJson('/models/apply-all', {
+    method: 'POST',
+    body: JSON.stringify({ model_id: modelId, thinking }),
+    timeoutMs: 100000,
   })
 }

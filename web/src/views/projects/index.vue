@@ -194,129 +194,215 @@ function fmtTime(iso: string) {
 </script>
 
 <template>
-  <div class="h-full flex gap-4 overflow-hidden text-ink">
-    <!-- 左：目录卡片列表 -->
-    <div class="flex-1 flex flex-col min-w-0 gap-4 overflow-y-auto">
-      <div class="bg-card border border-line rounded-card p-4 shrink-0">
-        <div class="font-bold text-sm mb-1">工作目录</div>
-        <p class="text-xs text-ink-2">按目录组织会话与项目偏好；新会话将以此目录作为 Agent 的工作根目录。</p>
-        <div class="flex gap-2 mt-3">
-          <div class="flex-1"><WorkDirPicker v-model="newDir" placeholder="选择要添加的目录" :existing="groups.map((g) => g.dir).filter(Boolean)" /></div>
-          <el-button type="primary" :disabled="!newDir.trim()" @click="addDir">
-            <el-icon class="mr-1"><FolderAdd /></el-icon>添加目录
+  <div class="workdir-page">
+    <!-- 左：目录列表与统一添加入口 -->
+    <main class="directory-column">
+      <section class="directory-hero">
+        <div class="hero-heading">
+          <span class="hero-icon"><el-icon><FolderOpened /></el-icon></span>
+          <div class="hero-copy">
+            <h1>工作目录</h1>
+            <p>按项目组织会话、项目偏好与验收策略，新会话将在所选目录中执行。</p>
+          </div>
+          <div class="hero-stat"><b>{{ groups.length }}</b><span>个目录</span></div>
+          <div class="hero-stat"><b>{{ sessions.length }}</b><span>个会话</span></div>
+        </div>
+        <div class="directory-add">
+          <WorkDirPicker v-model="newDir" placeholder="选择要添加的项目目录" :existing="groups.map((g) => g.dir).filter(Boolean)" />
+          <el-button type="primary" class="add-directory-button" :disabled="!newDir.trim()" @click="addDir">
+            <el-icon><FolderAdd /></el-icon><span>添加目录</span>
           </el-button>
         </div>
+      </section>
+
+      <div class="list-heading">
+        <div><h2>全部目录</h2><span>点击卡片，在右侧管理该项目</span></div>
+        <span class="list-hint">最近活跃优先</span>
       </div>
 
-      <div v-loading="loading" class="grid gap-3 xl:grid-cols-2">
-        <div
+      <div v-loading="loading" class="directory-grid">
+        <article
           v-for="g in groups"
           :key="g.dir"
-          class="bg-card border rounded-card p-4 cursor-pointer transition-colors"
-          :class="selected === g.dir ? 'border-primary shadow-card' : 'border-line hover:border-primary'"
+          class="directory-card"
+          :class="{ selected: selected === g.dir }"
+          tabindex="0"
           @click="selected = g.dir"
+          @keydown.enter="selected = g.dir"
+          @keydown.space.prevent="selected = g.dir"
         >
-          <div class="flex items-center gap-2 min-w-0">
-            <el-icon class="text-primary shrink-0"><FolderOpened /></el-icon>
-            <span class="font-mono text-sm font-bold truncate">{{ dirLabel(g.dir) }}</span>
-            <el-tag v-if="g.running" size="small" type="warning" effect="plain" class="shrink-0">
-              {{ g.running }} 运行中
-            </el-tag>
+          <div class="card-topline">
+            <span class="directory-icon"><el-icon><FolderOpened /></el-icon></span>
+            <span v-if="selected === g.dir" class="selected-badge"><el-icon><CircleCheck /></el-icon>当前目录</span>
+            <span v-else-if="g.running" class="running-badge"><i></i>{{ g.running }} 个运行中</span>
           </div>
-          <div class="flex gap-4 mt-2 text-xs text-ink-2">
-            <span>会话 {{ g.total }}</span>
-            <span>最近活跃 {{ fmtTime(g.lastActive) }}</span>
+          <div class="directory-identity">
+            <h3>{{ g.dir ? (g.dir.split(/[\\/]+/).filter(Boolean).pop() || g.dir) : '默认目录' }}</h3>
+            <p :title="g.dir || '默认目录'">{{ dirLabel(g.dir) }}</p>
           </div>
-          <div class="flex gap-2 mt-3">
-            <el-button size="small" type="primary" plain @click.stop="startSession(g.dir)">
-              <el-icon class="mr-1"><Promotion /></el-icon>发起新会话
+          <div class="directory-meta">
+            <span><el-icon><ChatDotRound /></el-icon>{{ g.total }} 个会话</span>
+            <span><el-icon><Clock /></el-icon>{{ fmtTime(g.lastActive) }}</span>
+          </div>
+          <div class="directory-actions">
+            <el-button type="primary" @click.stop="startSession(g.dir)">
+              <el-icon><Promotion /></el-icon><span>发起新会话</span>
             </el-button>
-            <el-button size="small" plain @click.stop="viewSessions(g.dir)">查看会话</el-button>
-            <el-button
-              v-if="g.dir"
-              size="small" plain type="danger"
-              @click.stop="removeDir(g.dir)"
-            >移除</el-button>
+            <el-button text @click.stop="viewSessions(g.dir)">查看会话<el-icon class="ml-1"><ArrowRight /></el-icon></el-button>
+            <el-button v-if="g.dir" text class="remove-button" title="仅从列表移除，不删除磁盘目录与会话" @click.stop="removeDir(g.dir)">
+              <el-icon><Delete /></el-icon>
+            </el-button>
           </div>
-        </div>
-        <div v-if="!loading && !groups.length" class="text-center text-sm text-ink-3 py-16 col-span-2">
-          暂无工作目录，用上方选择器添加一个。
+        </article>
+        <div v-if="!loading && !groups.length" class="directory-empty">
+          <span><el-icon><FolderAdd /></el-icon></span>
+          <h3>还没有工作目录</h3>
+          <p>从上方选择一个项目目录，开始组织你的 Agent 会话。</p>
         </div>
       </div>
-    </div>
+    </main>
 
-    <!-- 右：选中目录的项目偏好（原 project-prefs 页逻辑） + 测试助手配置 -->
-    <div class="w-[420px] shrink-0 flex flex-col gap-4 overflow-y-auto min-h-0">
-      <div class="bg-card border border-line rounded-card flex flex-col overflow-hidden flex-1 min-h-[320px]">
-        <div class="px-4 py-3 border-b border-line flex items-center justify-between gap-2">
-        <div class="min-w-0">
-          <div class="font-bold text-sm">项目偏好</div>
-          <div class="text-[11px] text-ink-3 font-mono truncate">{{ prefPath || dirLabel(selected) }}</div>
+    <!-- 右：当前目录的项目偏好与验收策略 -->
+    <aside class="settings-column">
+      <section class="settings-panel preferences-panel">
+        <header class="settings-header">
+          <div class="settings-title">
+            <span class="settings-icon"><el-icon><Document /></el-icon></span>
+            <div><h2>项目偏好</h2><p :title="prefPath || dirLabel(selected)">{{ prefPath || dirLabel(selected) }}</p></div>
+          </div>
+          <div class="settings-actions">
+            <span v-if="prefDirty" class="dirty-indicator"><i></i>未保存</span>
+            <el-button class="icon-button" text :loading="prefLoading" title="重新加载" @click="loadPrefs"><el-icon><Refresh /></el-icon></el-button>
+            <el-button type="primary" :loading="prefSaving" :disabled="!prefDirty" @click="savePrefs">保存</el-button>
+          </div>
+        </header>
+        <div class="preferences-editor">
+          <el-input
+            v-model="prefContent"
+            type="textarea"
+            spellcheck="false"
+            class="prefs-editor"
+            placeholder="「项目约定」人工维护；「项目经验」会话结束自动沉淀，注入每个 Agent 上下文。"
+            @input="prefDirty = true"
+          />
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <el-tag v-if="prefDirty" size="small" type="warning" effect="plain">未保存</el-tag>
-          <el-button size="small" plain :loading="prefLoading" @click="loadPrefs">
-            <el-icon><Refresh /></el-icon>
-          </el-button>
-          <el-button size="small" type="primary" :loading="prefSaving" :disabled="!prefDirty" @click="savePrefs">
-            保存
-          </el-button>
-        </div>
-      </div>
-      <div class="flex-1 min-h-0 p-3">
-        <el-input
-          v-model="prefContent"
-          type="textarea"
-          spellcheck="false"
-          class="prefs-editor h-full"
-          placeholder="「项目约定」人工维护；「项目经验」会话结束自动沉淀，注入每个 Agent 上下文。"
-          @input="prefDirty = true"
-        />
-      </div>
-      <div class="px-4 py-2 border-t border-line text-[11px] text-ink-3">
-        改完即时生效（下次派发即注入）；自动沉淀的行带时间戳，人工行程序永不改写。
-      </div>
-      </div>
+        <footer class="settings-note">保存后于下次派发生效；自动沉淀的内容不会覆盖人工约定。</footer>
+      </section>
 
-      <!-- 测试助手（验收）：工作目录级三态开关 -->
-      <div v-loading="testerLoading" class="bg-card border border-line rounded-card p-4 shrink-0">
-        <div class="font-bold text-sm mb-1">测试助手</div>
-        <p class="text-xs text-ink-2">
-          任务完成后的验收策略，按当前工作目录生效：关=不执行；智能=按描述由模型判断命中才执行；总是=每次完成后都验收。
-        </p>
-        <el-radio-group v-model="testerMode" class="mt-3">
-          <el-radio value="off">关</el-radio>
-          <el-radio value="auto">智能</el-radio>
-          <el-radio value="on">总是</el-radio>
+      <section v-loading="testerLoading" class="settings-panel tester-panel">
+        <header class="tester-heading">
+          <span class="settings-icon"><el-icon><MagicStick /></el-icon></span>
+          <div><h2>测试助手</h2><p>按当前工作目录设置任务完成后的验收策略。</p></div>
+        </header>
+        <el-radio-group v-model="testerMode" class="tester-mode-group">
+          <el-radio-button value="off">关闭</el-radio-button>
+          <el-radio-button value="auto">智能验收</el-radio-button>
+          <el-radio-button value="on">总是验收</el-radio-button>
         </el-radio-group>
+        <p class="mode-description">
+          {{ testerMode === 'off' ? '任务完成后不自动执行验收。' : testerMode === 'auto' ? '根据下方描述，由模型判断是否需要验收。' : '每次任务完成后都自动执行验收。' }}
+        </p>
         <el-input
           v-if="testerMode === 'auto'"
           v-model="testerPrompt"
           type="textarea"
           :rows="3"
           spellcheck="false"
-          class="mt-2"
-          placeholder="描述什么样的任务需要验收，例如「涉及前端页面交付、需要真机点击验证的任务」"
+          class="tester-prompt"
+          placeholder="例如：涉及前端页面交付、需要真机点击验证的任务"
         />
-        <div class="mt-3 flex items-center gap-2">
-          <span class="text-xs text-ink-2 shrink-0">最大复验轮次</span>
-          <el-input-number v-model="testerRounds" :min="1" :max="5" size="small" />
-          <el-button size="small" type="primary" :loading="testerSaving" class="ml-auto" @click="saveTester">
-            保存
-          </el-button>
+        <div class="tester-footer">
+          <label>最大复验轮次</label>
+          <el-input-number v-model="testerRounds" :min="1" :max="5" controls-position="right" />
+          <el-button type="primary" :loading="testerSaving" @click="saveTester">保存设置</el-button>
         </div>
-      </div>
-    </div>
+      </section>
+    </aside>
   </div>
 </template>
 
 <style scoped>
-.prefs-editor :deep(.el-textarea__inner) {
-  height: 100%;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.7;
-  background: var(--bma-page);
-  color: var(--bma-text);
+.workdir-page { height: 100%; display: flex; gap: 20px; overflow: hidden; color: var(--bma-text); }
+.directory-column { flex: 1; min-width: 0; overflow-y: auto; padding: 2px 4px 16px 2px; }
+.directory-hero { padding: 22px; border: 1px solid var(--bma-border); border-radius: 14px; background: var(--bma-card); box-shadow: var(--bma-card-shadow); }
+.hero-heading { display: flex; align-items: center; gap: 14px; }
+.hero-icon { width: 44px; height: 44px; display: grid; place-items: center; flex-shrink: 0; border-radius: 12px; background: var(--bma-primary-soft); color: var(--bma-primary); font-size: 22px; }
+.hero-copy { flex: 1; min-width: 0; }
+.hero-copy h1 { margin: 0; font-size: 20px; line-height: 1.35; font-weight: 720; letter-spacing: -.02em; }
+.hero-copy p { margin: 5px 0 0; color: var(--bma-text-2); font-size: 12px; line-height: 1.55; }
+.hero-stat { min-width: 62px; padding-left: 18px; border-left: 1px solid var(--bma-border); text-align: center; }
+.hero-stat b { display: block; font-size: 20px; line-height: 1.2; font-weight: 700; }
+.hero-stat span { display: block; margin-top: 4px; color: var(--bma-text-3); font-size: 10px; }
+.directory-add { display: flex; align-items: stretch; gap: 10px; margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--bma-border); }
+.add-directory-button { min-width: 116px; border-radius: 10px; }
+.add-directory-button :deep(.el-icon) { margin-right: 6px; }
+.list-heading { display: flex; align-items: flex-end; justify-content: space-between; margin: 24px 2px 12px; }
+.list-heading > div { display: flex; align-items: baseline; gap: 10px; }
+.list-heading h2 { margin: 0; font-size: 14px; font-weight: 700; }
+.list-heading span { color: var(--bma-text-3); font-size: 11px; }
+.list-hint { flex-shrink: 0; }
+.directory-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-height: 160px; }
+.directory-card { min-width: 0; padding: 16px; border: 1px solid var(--bma-border); border-radius: 12px; background: var(--bma-card); cursor: pointer; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.directory-card:hover { border-color: var(--bma-primary); box-shadow: 0 8px 24px rgba(15, 23, 42, .07); transform: translateY(-1px); }
+.directory-card:focus-visible { outline: 2px solid var(--bma-primary); outline-offset: 2px; }
+.directory-card.selected { border-color: var(--bma-primary); box-shadow: 0 0 0 2px var(--bma-primary-soft); }
+.card-topline { height: 34px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.directory-icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; background: var(--bma-primary-soft); color: var(--bma-primary); font-size: 17px; }
+.selected-badge, .running-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border-radius: 6px; font-size: 10px; font-weight: 600; }
+.selected-badge { background: var(--bma-primary-soft); color: var(--bma-primary); }
+.running-badge { background: #FFF7E8; color: #B45309; }
+.running-badge i, .dirty-indicator i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.directory-identity { margin-top: 10px; }
+.directory-identity h3 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 680; }
+.directory-identity p { margin: 6px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bma-text-3); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.directory-meta { display: flex; align-items: center; gap: 16px; margin-top: 14px; color: var(--bma-text-2); font-size: 11px; }
+.directory-meta span { display: inline-flex; align-items: center; gap: 5px; }
+.directory-meta .el-icon { color: var(--bma-text-3); }
+.directory-actions { display: flex; align-items: center; gap: 4px; margin: 16px -4px -6px; padding-top: 12px; border-top: 1px solid var(--bma-border); }
+.directory-actions .el-button { min-height: 32px; }
+.directory-actions .el-button--primary .el-icon { margin-right: 5px; }
+.directory-actions .remove-button { margin-left: auto; color: var(--bma-text-3); }
+.directory-actions .remove-button:hover { color: var(--bma-danger); }
+.directory-empty { grid-column: 1 / -1; padding: 52px 20px; border: 1px dashed var(--bma-border); border-radius: 12px; text-align: center; }
+.directory-empty > span { color: var(--bma-primary); font-size: 28px; }
+.directory-empty h3 { margin: 12px 0 0; font-size: 15px; }
+.directory-empty p { margin: 7px 0 0; color: var(--bma-text-3); font-size: 12px; }
+.settings-column { width: 420px; flex-shrink: 0; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; min-height: 0; padding: 2px 2px 16px; }
+.settings-panel { border: 1px solid var(--bma-border); border-radius: 14px; background: var(--bma-card); box-shadow: var(--bma-card-shadow); overflow: hidden; }
+.preferences-panel { flex: 1; min-height: 340px; display: flex; flex-direction: column; }
+.settings-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; border-bottom: 1px solid var(--bma-border); }
+.settings-title { min-width: 0; display: flex; align-items: center; gap: 10px; }
+.settings-icon { width: 32px; height: 32px; display: grid; place-items: center; flex-shrink: 0; border-radius: 8px; background: var(--bma-primary-soft); color: var(--bma-primary); }
+.settings-title h2, .tester-heading h2 { margin: 0; font-size: 14px; font-weight: 700; }
+.settings-title p { max-width: 165px; margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bma-text-3); font-size: 9px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.settings-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.dirty-indicator { display: inline-flex; align-items: center; gap: 4px; margin-right: 3px; color: var(--bma-warning); font-size: 10px; }
+.icon-button { width: 30px; padding: 0; }
+.preferences-editor { flex: 1; min-height: 0; padding: 12px; }
+.prefs-editor { height: 100%; }
+.prefs-editor :deep(.el-textarea__inner) { height: 100%; padding: 14px; border-radius: 9px; background: var(--bma-page); color: var(--bma-text); box-shadow: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.75; resize: none; }
+.prefs-editor :deep(.el-textarea__inner):focus { box-shadow: 0 0 0 1px var(--bma-primary) inset; }
+.settings-note { padding: 10px 16px; border-top: 1px solid var(--bma-border); color: var(--bma-text-3); font-size: 10px; line-height: 1.5; }
+.tester-panel { flex-shrink: 0; padding: 16px; }
+.tester-heading { display: flex; align-items: center; gap: 10px; }
+.tester-heading p { margin: 4px 0 0; color: var(--bma-text-3); font-size: 10px; }
+.tester-mode-group { width: 100%; display: flex; margin-top: 16px; }
+.tester-mode-group :deep(.el-radio-button) { flex: 1; }
+.tester-mode-group :deep(.el-radio-button__inner) { width: 100%; min-height: 34px; display: grid; place-items: center; padding: 8px; font-size: 11px; }
+.mode-description { margin: 10px 0 0; color: var(--bma-text-2); font-size: 11px; line-height: 1.55; }
+.tester-prompt { margin-top: 10px; }
+.tester-prompt :deep(.el-textarea__inner) { border-radius: 8px; background: var(--bma-page); font-size: 11px; }
+.tester-footer { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+.tester-footer label { flex: 1; color: var(--bma-text-2); font-size: 11px; }
+.tester-footer :deep(.el-input-number) { width: 82px; }
+@media (max-width: 1500px) {
+  .directory-grid { grid-template-columns: 1fr; }
+  .settings-column { width: 390px; }
+}
+@media (max-width: 1100px) {
+  .workdir-page { overflow-y: auto; flex-direction: column; }
+  .directory-column { overflow: visible; }
+  .settings-column { width: 100%; overflow: visible; }
+  .hero-stat { display: none; }
 }
 </style>

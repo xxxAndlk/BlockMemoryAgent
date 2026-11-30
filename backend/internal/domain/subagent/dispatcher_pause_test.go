@@ -106,8 +106,23 @@ func dispatchCtx() context.Context {
 	return tool.WithSessionID(agent.WithAgentID(context.Background(), "s1"), "s1")
 }
 
+func waitContinuationNotice(t *testing.T, mb *mailbox.Mailbox, parentID string) *mailbox.Message {
+	t.Helper()
+	var got *mailbox.Message
+	waitForCond(t, "parent continuation decision", func() bool {
+		for _, m := range mb.Drain(parentID) {
+			if strings.Contains(m.Body, "等待父 Agent 决策") {
+				got = m
+				return true
+			}
+		}
+		return false
+	})
+	return got
+}
+
 // TestRunSubAgent_DomainLimitReachedPauses 验证 DomainAgent 触达 token 上限（经 Execute 包装器）：
-// tree.Paused + msgStore 存 history + 父 pending 不减（paused 不 trackChildDone）+ 父 mailbox 不 notify。
+// tree.Paused + msgStore 存 history + 父 pending 不减 + 直接父收到带 checkpoint/run 的决策请求。
 func TestRunSubAgent_DomainLimitReachedPauses(t *testing.T) {
 	d, _, mb, msgStore, tr, toolsReg := newPauseTestEnv(t, &tokenUsageProvider{text: "domain work"})
 	res, err := toolsReg.Dispatch(dispatchCtx(), "call_sub_agent", map[string]any{
@@ -120,58 +135,53 @@ func TestRunSubAgent_DomainLimitReachedPauses(t *testing.T) {
 		t.Fatalf("dispatch domain failed: err=%v res=%+v", err, res)
 	}
 	subID := subAgentIDOf(res)
-	// 等 tree 节点进入 Paused。
-	waitForCond(t, "domain paused", func() bool {
+	waitForCond(t, "domain paused with checkpoint", func() bool {
 		n, ok := tr.Get(subID)
-		return ok && n.Status == orchestrator.StatusPaused
+		return ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != "" && n.RunID != ""
 	})
-	// 父 pending 不减（paused 路径不 trackChildDone）。
 	if got := d.PendingChildren("s1"); got != 1 {
 		t.Errorf("pending after = %d, want 1 (paused must not decrement)", got)
 	}
-	// msgStore 存 history。
 	if len(msgStore.saved) != 1 || msgStore.saved[0].agentID != subID {
 		t.Errorf("msgStore.SaveMessages not called with subID=%s, got %+v", subID, msgStore.saved)
 	}
-	// 父 mailbox 不 notify。
-	if drains := mb.Drain("s1"); len(drains) != 0 {
-		t.Errorf("parent mailbox should be empty on pause, got %d msgs", len(drains))
+	notice := waitContinuationNotice(t, mb, "s1")
+	n, _ := tr.Get(subID)
+	if !strings.Contains(notice.Body, n.CheckpointID) || !strings.Contains(notice.Body, n.RunID) {
+		t.Fatalf("decision notice must carry current checkpoint/run, got %q node=%+v", notice.Body, n)
 	}
 }
 
-// TestRunSubAgent_AssistantLimitReachedPartialReturn 验证叶子助手触达 token 上限（经 Execute 包装器）：
-// tree.Finish Done + 父 mailbox notify + 父 pending 减（trackChildDone 照常）。
-func TestRunSubAgent_AssistantLimitReachedPartialReturn(t *testing.T) {
+// TestRunSubAgent_AssistantLimitReachedWaitsParentDecision 验证叶子触限同样保持 Paused：
+// 控制面不得擅自部分交付或释放 pending，必须由直接父 Meta 决定续跑、放弃或接管。
+func TestRunSubAgent_AssistantLimitReachedWaitsParentDecision(t *testing.T) {
 	d, _, mb, _, tr, toolsReg := newPauseTestEnv(t, &tokenUsageProvider{text: "partial work"})
 	res, err := toolsReg.Dispatch(dispatchCtx(), "call_sub_agent", map[string]any{
 		"role_id":     "code_assistant",
 		"task":        "write code",
-		"verify_kind": "none", // 本测试验证 token 上限部分返回路径，校验分层无关
+		"verify_kind": "none",
 	})
 	if err != nil || !res.Success {
 		t.Fatalf("dispatch assistant failed: err=%v res=%+v", err, res)
 	}
 	subID := subAgentIDOf(res)
-	// 等 tree 节点 Done（部分回灌标 Done）。
-	waitForCond(t, "assistant done", func() bool {
+	waitForCond(t, "assistant paused with checkpoint", func() bool {
 		n, ok := tr.Get(subID)
-		return ok && n.Status == orchestrator.StatusDone
+		return ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != ""
 	})
-	// 父 pending 减。
-	if got := d.PendingChildren("s1"); got != 0 {
-		t.Errorf("pending after = %d, want 0 (assistant must decrement)", got)
+	if got := d.PendingChildren("s1"); got != 1 {
+		t.Errorf("pending after = %d, want 1 (paused assistant must not decrement)", got)
 	}
-	// 父 mailbox notify 部分产出。
-	if drains := mb.Drain("s1"); len(drains) == 0 {
-		t.Error("parent mailbox should have notify on partial return")
+	notice := waitContinuationNotice(t, mb, "s1")
+	if !strings.Contains(notice.Body, subID) {
+		t.Fatalf("parent should receive decision request for %s, got %q", subID, notice.Body)
 	}
 }
 
-// TestResumePaused_ConcludesAfterResumeCap 验证 Paused domain 的续跑次数上限（maxPausedResumes=1）：
-// 首次 ResumePaused 正常续跑（mock 仍触限 -> re-pause，父 pending 不减、notify 一条"重新暂停"）；
-// 第二次 ResumePaused 触顶 -> 未验证强制收口：tree.Unverified + 父 mailbox notify + 父 pending 减。
-// 绑定点在续跑层：续跑重置 fresh budget，无上限则"触限-暂停-续跑"环路永不收敛（v10 实证研磨 30 分钟）。
-func TestResumePaused_ConcludesAfterResumeCap(t *testing.T) {
+// TestResumePausedRequiresMetaApprovalAndInvalidatesOldCheckpoint 验证：
+// 未授权底层入口拒绝；Meta 批准后同 task/attempt 以新 run 续跑；再次触限生成新检查点，
+// 旧批准失效；父 Agent 放弃只收口一次。maxPausedResumes 不得限制 Meta 的显式决策。
+func TestResumePausedRequiresMetaApprovalAndInvalidatesOldCheckpoint(t *testing.T) {
 	d, _, mb, msgStore, tr, toolsReg := newPauseTestEnv(t, &tokenUsageProvider{text: "domain work"})
 	d.WithMaxPausedResumes(1)
 	res, err := toolsReg.Dispatch(dispatchCtx(), "call_sub_agent", map[string]any{
@@ -184,55 +194,65 @@ func TestResumePaused_ConcludesAfterResumeCap(t *testing.T) {
 		t.Fatalf("dispatch domain failed: err=%v res=%+v", err, res)
 	}
 	subID := subAgentIDOf(res)
-	waitForCond(t, "domain paused", func() bool {
+	waitForCond(t, "domain paused with checkpoint", func() bool {
 		n, ok := tr.Get(subID)
-		return ok && n.Status == orchestrator.StatusPaused
+		return ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != ""
 	})
 	if len(msgStore.saved) != 1 {
 		t.Fatalf("want 1 persisted history, got %d", len(msgStore.saved))
 	}
+	waitContinuationNotice(t, mb, "s1")
+	first, _ := tr.Get(subID)
 
-	// 第一次续跑：正常路径，mock 继续触限 -> re-pause。
-	r1, err := d.ResumePaused(dispatchCtx(), subID)
-	if err != nil {
-		t.Fatalf("first resume should not error, got %v", err)
+	if _, err := d.ResumePaused(dispatchCtx(), subID); err == nil || !strings.Contains(err.Error(), "只能由直接父 Agent") {
+		t.Fatalf("unapproved ResumePaused must be rejected, got %v", err)
 	}
-	if !r1.LimitReached {
-		t.Fatalf("first resume should re-hit limit (re-pause), got %+v", r1)
+	approved := (&resumeAgentTool{dispatcher: d}).Execute(dispatchCtx(), map[string]any{
+		"agent_id": subID, "checkpoint_id": first.CheckpointID, "expected_run_id": first.RunID,
+	})
+	if !approved.Success || !strings.Contains(approved.Output, "第 1 次续跑") {
+		t.Fatalf("Meta approval failed: %+v", approved)
 	}
-	if n, ok := tr.Get(subID); !ok || n.Status != orchestrator.StatusPaused {
-		t.Fatalf("after first resume node should be Paused again, got %+v", n)
+	waitForCond(t, "new checkpoint after approved re-pause", func() bool {
+		n, ok := tr.Get(subID)
+		return ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != "" && n.CheckpointID != first.CheckpointID
+	})
+	second, _ := tr.Get(subID)
+	if second.TaskID != first.TaskID || second.AttemptID != first.AttemptID {
+		t.Fatalf("continuation must keep task/attempt: first=%+v second=%+v", first, second)
+	}
+	if second.RunID == first.RunID || second.ContinuationSeq != first.ContinuationSeq+1 {
+		t.Fatalf("continuation must use a new run and increment seq: first=%+v second=%+v", first, second)
 	}
 	if got := d.PendingChildren("s1"); got != 1 {
 		t.Fatalf("pending after re-pause = %d, want 1", got)
 	}
-	// 再触限必须通知父（否则父在等续跑期间该节点静默占着未决计数）。
-	reDrains := mb.Drain("s1")
-	if len(reDrains) != 1 || !strings.Contains(reDrains[0].Body, "重新暂停") {
-		t.Fatalf("re-pause should notify parent once, got %+v", reDrains)
-	}
+	waitContinuationNotice(t, mb, "s1")
 
-	// 第二次续跑：触顶 -> 强制收口部分返回。
-	r2, err := d.ResumePaused(dispatchCtx(), subID)
-	if err != nil {
-		t.Fatalf("conclude should not error, got %v", err)
-	}
-	if !strings.Contains(r2.Text, "续跑上限") {
-		t.Fatalf("conclude text should mention resume cap, got %q", r2.Text)
-	}
-	waitForCond(t, "node unverified after conclude", func() bool {
-		n, ok := tr.Get(subID)
-		return ok && n.Status == orchestrator.StatusUnverified
+	stale := (&resumeAgentTool{dispatcher: d}).Execute(dispatchCtx(), map[string]any{
+		"agent_id": subID, "checkpoint_id": first.CheckpointID, "expected_run_id": first.RunID,
 	})
+	if stale.Success || !strings.Contains(stale.Error, "stale") {
+		t.Fatalf("old checkpoint/run must be rejected, got %+v", stale)
+	}
+	discarded := (&cancelAgentTool{dispatcher: d}).Execute(dispatchCtx(), map[string]any{
+		"agent_id": subID, "checkpoint_id": second.CheckpointID, "expected_run_id": second.RunID,
+	})
+	if !discarded.Success {
+		t.Fatalf("Meta discard failed: %+v", discarded)
+	}
+	if n, _ := tr.Get(subID); n.Status != orchestrator.StatusCancelled || n.ContinuationDecision != orchestrator.ContinuationDiscarded {
+		t.Fatalf("discard should cancel exactly once with audit state, got %+v", n)
+	}
 	if got := d.PendingChildren("s1"); got != 0 {
-		t.Fatalf("pending after conclude = %d, want 0", got)
+		t.Fatalf("pending after discard = %d, want 0", got)
+	}
+	if again := (&cancelAgentTool{dispatcher: d}).Execute(dispatchCtx(), map[string]any{"agent_id": subID}); again.Success {
+		t.Fatalf("terminal child must not be discarded twice: %+v", again)
 	}
 	drains := mb.Drain("s1")
-	if len(drains) != 1 {
-		t.Fatalf("parent mailbox should have exactly 1 conclude notify (re-pause one already drained), got %d", len(drains))
-	}
-	if !strings.Contains(drains[0].Body, "续跑上限") {
-		t.Fatalf("conclude notify should mention resume cap, got %q", drains[0].Body)
+	if len(drains) != 1 || !strings.Contains(drains[0].Body, "已被上级取消") {
+		t.Fatalf("discard should emit exactly one cancel notice, got %+v", drains)
 	}
 }
 func TestDispatcher_HasPausedChild(t *testing.T) {

@@ -39,8 +39,8 @@ func TestSliceMessagesWire(t *testing.T) {
 // TestEntriesToWire 验证热层条目转线型：tool_calls JSON 反序列化为数组，空串省略。
 func TestEntriesToWire(t *testing.T) {
 	in := []store.AgentMsgEntry{
-		{Seq: 0, At: "2026-09-11T00:00:00Z", Role: "user", Content: "hi"},
-		{Seq: 1, At: "2026-09-11T00:00:01Z", Role: "assistant", Content: "ok", ToolCalls: `[{"id":"c1","name":"ReadFile","input":{"path":"a.go"}}]`},
+		{Seq: 0, At: "2026-09-11T00:00:00Z", Role: "user", Content: "hi", TaskID: "task-1", AttemptID: "attempt-1", RunID: "run-1"},
+		{Seq: 1, At: "2026-09-11T00:00:01Z", Role: "assistant", Content: "ok", ToolCalls: `[{"id":"c1","name":"ReadFile","input":{"path":"a.go"}}]`, TaskID: "task-1", AttemptID: "attempt-1", RunID: "run-2"},
 	}
 	got := entriesToWire(in)
 	if len(got) != 2 {
@@ -52,5 +52,15 @@ func TestEntriesToWire(t *testing.T) {
 	calls, ok := got[1]["tool_calls"].([]any)
 	if !ok || len(calls) != 1 {
 		t.Fatalf("tool_calls 应反序列化为数组, got %#v", got[1]["tool_calls"])
+	}
+	if got[0]["task_id"] != "task-1" || got[0]["attempt_id"] != "attempt-1" || got[0]["run_id"] != "run-1" {
+		t.Fatalf("热层消息身份未完整输出: %#v", got[0])
+	}
+	if got[1]["run_id"] != "run-2" {
+		t.Fatalf("续跑消息必须输出新 run_id: %#v", got[1])
+	}
+	pg := reactMessageWire(7, ReactMessage{Role: "assistant", Content: "pg", TaskID: "task-pg", AttemptID: "attempt-pg", RunID: "run-pg"})
+	if pg["seq"] != 7 || pg["task_id"] != "task-pg" || pg["attempt_id"] != "attempt-pg" || pg["run_id"] != "run-pg" {
+		t.Fatalf("PG 线型必须与热层携带同一执行身份: %#v", pg)
 	}
 }

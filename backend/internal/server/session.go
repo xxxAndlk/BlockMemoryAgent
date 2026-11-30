@@ -64,6 +64,8 @@ type Session struct {
 	// WidgetData 界面部件瞬时数据通道最新值（widget_id -> payload，仅内存态不持久化）：
 	// 快照帧携带全量 map，SSE 重连后首帧天然补齐断档期间错过的推送。
 	WidgetData map[string]string `json:"widget_data,omitempty"`
+	// Title 会话短标题（2026-11-26，轻量模型异步生成）；空串 = 未生成（前端回落 Goal 展示）。
+	Title string `json:"title,omitempty"`
 }
 
 // SessionEvent 是会话事件流中的单个事件，对应前端展示的一条日志/消息。
@@ -415,6 +417,7 @@ func ToServerSession(a *agent.Session) *Session {
 		PinnedPlugins: a.PinnedPlugins,
 		PinnedSkills:  a.PinnedSkills,
 		WidgetData:    a.WidgetData,
+		Title:         a.Title,
 	}
 }
 

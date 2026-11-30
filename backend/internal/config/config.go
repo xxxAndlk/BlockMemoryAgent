@@ -337,6 +337,11 @@ type FeatureTogglesConfig struct {
 	// ContractVerificationMode 合同验收模式（WP5）：off|shadow|enforce。
 	// shadow 只记录 L0/L1 判定结果；enforce 下必需证据缺失只能交付 unverified。
 	ContractVerificationMode string `yaml:"contract_verification_mode"`
+	// ModuleResponsibilityGate 模块主责/横向拆分门禁模式（2026-11-24 WP1）：
+	//   off      完全关闭门禁（与改造前逐字节一致）；
+	//   shadow   记录本应拒绝的派发（含 legacy 无模块声明），但放行（默认）；
+	//   enforce  横向层拆分缺拆分理由/集成主责、同模块多个垂直主责、依赖无契约时拒派。
+	ModuleResponsibilityGate string `yaml:"module_responsibility_gate"`
 	// CheckpointDir Shadow Git 检查点根目录（WP2）。空=按 BMA 数据目录下的
 	// checkpoints/ 解析（不写用户 .git、不写用户工作区）。
 	CheckpointDir string `yaml:"checkpoint_dir"`

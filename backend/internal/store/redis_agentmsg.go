@@ -30,6 +30,9 @@ type AgentMsgEntry struct {
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	ToolCalls  string `json:"tool_calls,omitempty"` // JSON 字符串（[]ToolCall），空省略
 	Reasoning  string `json:"reasoning,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	AttemptID  string `json:"attempt_id,omitempty"`
+	RunID      string `json:"run_id,omitempty"`
 }
 
 // AgentMsgRedisStore 负责消息热层读写。client 为 nil 时全部方法 no-op（降级 PG 直读）。

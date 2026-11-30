@@ -423,3 +423,158 @@ func TestTaskManager_EnsureTaskRefinesActive(t *testing.T) {
 		t.Fatalf("revision must bump: %d -> %d", first.Revision, second.Revision)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 2026-11-24 WP2：版本化契约 CAS / 旧回复隔离 / 阻塞问答
+// ---------------------------------------------------------------------------
+
+func newContractForTest() *ModuleContract {
+	return &ModuleContract{
+		SessionID:  "sess-c",
+		ContractID: "ct-1",
+		ModuleID:   "order-list",
+		Endpoints: []ContractEndpoint{
+			{Name: "listOrders", Method: "GET", Path: "/api/orders",
+				RequestSchema: `{"type":"object"}`, ResponseSchema: `{"type":"object","properties":{"items":{"type":"array"}}}`},
+		},
+		Participants: []ContractParticipant{
+			{AgentID: "agent-front", Required: true},
+			{AgentID: "agent-back", Required: true},
+		},
+	}
+}
+
+// TestContractProposeCASRejectsStaleRevision 单方改约被拒：expected_revision 不匹配时
+// 返回当前版本，不覆盖别人已经确认的契约（Q03/Q04）。
+func TestContractProposeCASRejectsStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	svc := NewContractService(NewMemoryContractStore())
+	c1 := newContractForTest()
+	got, err := svc.Propose(ctx, c1, 0, "agent-back")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if got.Revision != 1 {
+		t.Fatalf("首个 revision 应为 1, got %d", got.Revision)
+	}
+	// 基于旧版本（0）提交变更 → 拒绝。
+	if _, err := svc.Propose(ctx, newContractForTest(), 0, "agent-back"); !errors.Is(err, ErrContractRevisionStale) {
+		t.Fatalf("stale expected_revision 必须被拒, got %v", err)
+	}
+	// 基于当前版本提交 → revision 递增且参与方确认失效。
+	c2 := newContractForTest()
+	c2.Endpoints[0].Path = "/api/orders/v2"
+	got2, err := svc.Propose(ctx, c2, 1, "agent-back")
+	if err != nil {
+		t.Fatalf("revision 2: %v", err)
+	}
+	if got2.Revision != 2 || got2.Status != ContractStatusRevised {
+		t.Fatalf("变更后应为 r2/revised, got %+v", got2)
+	}
+	for _, p := range got2.Participants {
+		if p.AlignedRevision != 0 {
+			t.Fatalf("变更后旧确认必须失效: %+v", p)
+		}
+	}
+}
+
+// TestContractValidateRejectsProseSchema 散文 schema 不算契约（§4.2）。
+func TestContractValidateRejectsProseSchema(t *testing.T) {
+	c := newContractForTest()
+	c.Endpoints[0].ResponseSchema = "返回正常数据"
+	if err := NormalizeModuleContract(c); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if err := ValidateModuleContract(c); err == nil {
+		t.Fatal("散文 schema 必须被拒")
+	}
+}
+
+// TestContractAlignRequiresAllParticipants 全部必需参与方确认后才进入 aligned。
+func TestContractAlignRequiresAllParticipants(t *testing.T) {
+	ctx := context.Background()
+	svc := NewContractService(NewMemoryContractStore())
+	if _, err := svc.Propose(ctx, newContractForTest(), 0, "meta"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := svc.Align(ctx, "sess-c", "ct-1", "agent-front"); err != nil {
+		t.Fatalf("align front: %v", err)
+	}
+	mid, _ := svc.Current(ctx, "sess-c", "ct-1")
+	if mid.Status == ContractStatusAligned {
+		t.Fatal("单个参与方确认不得进入 aligned")
+	}
+	final, err := svc.Align(ctx, "sess-c", "ct-1", "agent-back")
+	if err != nil {
+		t.Fatalf("align back: %v", err)
+	}
+	if final.Status != ContractStatusAligned {
+		t.Fatalf("全部确认后应 aligned, got %s", final.Status)
+	}
+}
+
+// TestQuestionPersistAndOldRevisionReplyIsolated 阻塞问答：旧 revision 回复只归档，
+// 不解决当前问题；重启（新服务实例同存储）后阻塞状态仍可恢复（Q05/Q06）。
+func TestQuestionPersistAndOldRevisionReplyIsolated(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryContractStore()
+	svc := NewContractService(store)
+	q := &ContractQuestion{
+		SessionID: "sess-c", ContractID: "ct-1", Revision: 2, Topic: "Cookie 属性",
+		Blocking: true, RequiredAt: AlignBeforeIntegration, AskedBy: "agent-front", AskedTo: "agent-back",
+		MessageID: "msg-q1",
+	}
+	if _, err := svc.AskQuestion(ctx, q); err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if open, _ := svc.OpenBlocking(ctx, "sess-c"); len(open) != 1 {
+		t.Fatalf("应有一个阻塞问题: %+v", open)
+	}
+	// 旧版本回复（r1 答复 r2 问题）→ stale_archived，不销账。
+	_, state, err := svc.AnswerQuestion(ctx, "sess-c", "msg-q1", 1, "同意")
+	if err != nil {
+		t.Fatalf("answer stale: %v", err)
+	}
+	if state != QuestionStaleReply {
+		t.Fatalf("旧 revision 回复必须归档, got %s", state)
+	}
+	if open, _ := svc.OpenBlocking(ctx, "sess-c"); len(open) != 1 {
+		t.Fatalf("旧回复不得解决当前问题: %+v", open)
+	}
+	// 缺 revision → missing_revision，仍不销账。
+	if _, state, _ := svc.AnswerQuestion(ctx, "sess-c", "msg-q1", 0, "同意"); state != "missing_revision" {
+		t.Fatalf("缺 revision 应拒绝销账, got %s", state)
+	}
+	// 同 revision 回复 → answered（阻塞问题仍需主责确认 resolved）。
+	if _, state, _ := svc.AnswerQuestion(ctx, "sess-c", "msg-q1", 2, "Cookie 用 SameSite=Lax"); state != QuestionAnswered {
+		t.Fatalf("同 revision 应答应 answered, got %s", state)
+	}
+	// 重启：同一存储的新服务仍能读到问题。
+	svc2 := NewContractService(store)
+	if open, _ := svc2.OpenBlocking(ctx, "sess-c"); len(open) != 1 {
+		t.Fatalf("重启后阻塞状态必须仍在（answered 需主责确认）: %+v", open)
+	}
+	if _, err := svc2.ResolveAnswered(ctx, "sess-c", "msg-q1"); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if open, _ := svc2.OpenBlocking(ctx, "sess-c"); len(open) != 0 {
+		t.Fatalf("resolved 后不应再阻塞: %+v", open)
+	}
+}
+
+// TestQuestionTimeoutEscalates 超时升级：不自动通过、不静默放行（Q07）。
+func TestQuestionTimeoutEscalates(t *testing.T) {
+	ctx := context.Background()
+	svc := NewContractService(NewMemoryContractStore())
+	q := &ContractQuestion{SessionID: "sess-c", ContractID: "ct-1", Revision: 1, Topic: "鉴权头", Blocking: true, MessageID: "msg-q2"}
+	if _, err := svc.AskQuestion(ctx, q); err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if _, err := svc.TimeoutQuestion(ctx, "sess-c", "msg-q2", "sess-c/meta"); err != nil {
+		t.Fatalf("timeout: %v", err)
+	}
+	open, _ := svc.OpenBlocking(ctx, "sess-c")
+	if len(open) != 1 || open[0].State != QuestionEscalated || open[0].EscalatedTo == "" {
+		t.Fatalf("超时应升级并保持阻塞: %+v", open)
+	}
+}

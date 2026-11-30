@@ -291,7 +291,7 @@ function relTime(iso: string) {
             @click="openSession(s)"
           >
             <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="statusDotClass(s.status)"></span>
-            <span class="text-xs truncate min-w-0 flex-1" :class="s.id === activeSessionId ? 'text-primary font-medium' : 'text-ink-2'">{{ s.goal || '(无目标)' }}</span>
+            <span class="text-xs truncate min-w-0 flex-1" :class="s.id === activeSessionId ? 'text-primary font-medium' : 'text-ink-2'">{{ s.title || s.goal || '(无目标)' }}</span>
             <span class="text-[10px] text-ink-3 shrink-0 tabular-nums" :title="statusText(s.status)">{{ relTime(s.started_at) }}</span>
           </div>
 

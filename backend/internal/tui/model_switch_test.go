@@ -14,18 +14,23 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/blockmemory/agent/backend/internal/agent"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // modelManagerStubTUI 复用 mockAgentForPlan 提供 agent.Agent 表面，追加 ModelManager 能力。
 type modelManagerStubTUI struct {
 	*mockAgentForPlan
-	models    []agent.ModelEntryView
-	roles     []agent.RoleModelStatus
-	switched  []string
-	switchErr error
-	added     []types.ModelEntry
-	addErr    error
+	models       []agent.ModelEntryView
+	roles        []agent.RoleModelStatus
+	switched     []string
+	switchErr    error
+	added        []types.ModelEntry
+	addErr       error
+	updated      []types.ModelEntry
+	applied      []string
+	applyErr     error
+	applyResults []model.RoleApplyResult
 }
 
 func (s *modelManagerStubTUI) ListModels(ctx context.Context) (*agent.ModelCatalog, error) {
@@ -50,6 +55,22 @@ func (s *modelManagerStubTUI) AddModelEntry(entry types.ModelEntry) error {
 	s.added = append(s.added, entry)
 	s.models = append(s.models, agent.ModelEntryView{ID: entry.ID, Provider: entry.Provider, Model: entry.Model})
 	return nil
+}
+
+func (s *modelManagerStubTUI) UpdateModelEntry(entry types.ModelEntry) error {
+	if s.addErr != nil {
+		return s.addErr
+	}
+	s.updated = append(s.updated, entry)
+	return nil
+}
+
+func (s *modelManagerStubTUI) ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]model.RoleApplyResult, error) {
+	if s.applyErr != nil {
+		return nil, s.applyErr
+	}
+	s.applied = append(s.applied, modelID+"→"+thinking)
+	return s.applyResults, nil
 }
 
 func newModelSwitchTestModel(t *testing.T, stub *modelManagerStubTUI) *Model {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/blockmemory/agent/backend/internal/agent"
+	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/pkg/types"
 	"github.com/gin-gonic/gin"
 )
@@ -77,22 +78,25 @@ func (h *APIHandler) SwitchModelHandler(c *gin.Context) {
 }
 
 // AddModelHandler 处理 POST /api/models — 新增模型条目（落 config/models.json）。
-// body {name?, provider, model, api_key, base_url, max_output_tokens?, description?}；
-// id 缺省由 model 名 slug 化生成，冲突时追加 -2/-3 后缀。
+// body {name?, provider, model, api_key, base_url, max_output_tokens?, description?,
+// selectable_roles?, thinking_levels?}；id 缺省由 model 名 slug 化生成，冲突时追加 -2/-3 后缀。
 func (h *APIHandler) AddModelHandler(c *gin.Context) {
 	if h.modelMgr == nil {
 		c.String(http.StatusServiceUnavailable, "model manager not initialized")
 		return
 	}
 	var req struct {
-		ID              string `json:"id"`
-		Name            string `json:"name"`
-		Provider        string `json:"provider"`
-		Model           string `json:"model"`
-		APIKey          string `json:"api_key"`
-		BaseURL         string `json:"base_url"`
-		MaxOutputTokens int    `json:"max_output_tokens"`
-		Description     string `json:"description"`
+		ID              string   `json:"id"`
+		Name            string   `json:"name"`
+		Provider        string   `json:"provider"`
+		Model           string   `json:"model"`
+		APIKey          string   `json:"api_key"`
+		BaseURL         string   `json:"base_url"`
+		ContextWindow   int      `json:"context_window"`
+		MaxOutputTokens int      `json:"max_output_tokens"`
+		Description     string   `json:"description"`
+		SelectableRoles []string `json:"selectable_roles"`
+		ThinkingLevels  []string `json:"thinking_levels"`
 	}
 	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
 		c.String(http.StatusBadRequest, "invalid body: %s", err.Error())
@@ -113,14 +117,130 @@ func (h *APIHandler) AddModelHandler(c *gin.Context) {
 		Model:           req.Model,
 		APIKey:          req.APIKey,
 		BaseURL:         req.BaseURL,
+		ContextWindow:   req.ContextWindow,
 		MaxOutputTokens: req.MaxOutputTokens,
 		Description:     req.Description,
+		SelectableRoles: req.SelectableRoles,
+		ThinkingLevels:  sanitizeThinkingLevels(req.ThinkingLevels),
 	}
 	if err := h.modelMgr.AddModelEntry(entry); err != nil {
 		c.String(http.StatusBadRequest, "%s", err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, map[string]any{"status": "ok", "id": entry.ID})
+}
+
+// UpdateModelHandler 处理 PUT /api/models/{id} — 编辑既有模型条目。
+// id 来自路径且不可变（role_bindings / model_ref 以此引用）；api_key 留空 = 保留旧值
+// （视图层不下发密钥，空值落盘会把绑定该条目的角色全部打断；本通道不支持清空密钥）。
+func (h *APIHandler) UpdateModelHandler(c *gin.Context) {
+	if h.modelMgr == nil {
+		c.String(http.StatusServiceUnavailable, "model manager not initialized")
+		return
+	}
+	id := c.Param("id")
+	if id == "" {
+		c.String(http.StatusBadRequest, "model id is required")
+		return
+	}
+	var req struct {
+		Name            string   `json:"name"`
+		Provider        string   `json:"provider"`
+		Model           string   `json:"model"`
+		APIKey          string   `json:"api_key"`
+		BaseURL         string   `json:"base_url"`
+		ContextWindow   int      `json:"context_window"`
+		MaxOutputTokens int      `json:"max_output_tokens"`
+		Description     string   `json:"description"`
+		SelectableRoles []string `json:"selectable_roles"`
+		ThinkingLevels  []string `json:"thinking_levels"`
+	}
+	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		c.String(http.StatusBadRequest, "invalid body: %s", err.Error())
+		return
+	}
+	if req.Provider == "" || req.Model == "" {
+		c.String(http.StatusBadRequest, "provider and model are required")
+		return
+	}
+	entry := types.ModelEntry{
+		ID:              id,
+		Name:            req.Name,
+		Provider:        req.Provider,
+		Model:           req.Model,
+		APIKey:          req.APIKey,
+		BaseURL:         req.BaseURL,
+		ContextWindow:   req.ContextWindow,
+		MaxOutputTokens: req.MaxOutputTokens,
+		Description:     req.Description,
+		SelectableRoles: req.SelectableRoles,
+		ThinkingLevels:  sanitizeThinkingLevels(req.ThinkingLevels),
+	}
+	if err := h.modelMgr.UpdateModelEntry(entry); err != nil {
+		c.String(http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, map[string]any{"status": "ok", "id": entry.ID})
+}
+
+// ApplyModelToAllHandler 处理 POST /api/models/apply-all — 一键把全部可切换角色
+// 绑定到同一模型（含思考档覆盖）。探测一次 fail-closed（失败全部保持原绑定）；
+// 逐角色返回 ok/skipped/error，前端据实展示部分失败。
+// 探测最长 60s，handler 超时给 90s 余量。
+func (h *APIHandler) ApplyModelToAllHandler(c *gin.Context) {
+	if h.modelMgr == nil {
+		c.String(http.StatusServiceUnavailable, "model manager not initialized")
+		return
+	}
+	var req struct {
+		ModelID  string `json:"model_id"`
+		Thinking string `json:"thinking"`
+	}
+	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		c.String(http.StatusBadRequest, "invalid body: %s", err.Error())
+		return
+	}
+	if req.ModelID == "" {
+		c.String(http.StatusBadRequest, "model_id is required")
+		return
+	}
+	thinking := tool.NormalizeThinking(req.Thinking)
+	if !tool.ValidThinking(thinking) {
+		c.String(http.StatusBadRequest, "invalid thinking: %s", req.Thinking)
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	defer cancel()
+	results, err := h.modelMgr.ApplyModelToAllRoles(ctx, req.ModelID, thinking)
+	if err != nil {
+		c.String(http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, map[string]any{
+		"status":   "ok",
+		"model_id": req.ModelID,
+		"thinking": thinking,
+		"results":  results,
+	})
+}
+
+// sanitizeThinkingLevels 过滤非法思考档位（保持声明顺序、去重）；
+// 全非法/空输入返回 nil（= 缺省默认四档，见 ModelEntry.ThinkingOptions）。
+func sanitizeThinkingLevels(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, t := range in {
+		t = tool.NormalizeThinking(t)
+		if !types.ValidThinkingLevel(t) || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out
 }
 
 // slugModelID 由 model 名生成条目 ID（小写、非法字符转 -），冲突追加数字后缀。

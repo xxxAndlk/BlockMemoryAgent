@@ -49,6 +49,9 @@ func RegisterSessionRoutes(rg gin.IRouter, m *SessionManager) {
 	rg.POST("/sessions/:id/plugins", m.HandleSessionPlugins)                       // 会话级指定插件切换（KIMI 式插件选择：选中=优先使用）
 	rg.POST("/sessions/:id/skills", m.HandleSessionSkills)                         // 会话级指定技能切换（技能选择器：选中=全文直载并提权）
 	rg.POST("/sessions/:id/accept", m.HandleSessionAcceptResult)                   // 用户显式接受结果（Harness 根治 WP6：accepted 才允许正面学习）
+	rg.GET("/sessions/:id/accept", m.HandleAcceptanceControl)                      // 验收控制面状态（skip/off/代际 + 事件，2026-11-24 WP0）
+	rg.POST("/sessions/:id/accept/skip", m.HandleAcceptanceSkip)                   // 显式跳过当前任务链验收
+	rg.POST("/sessions/:id/accept/resume", m.HandleAcceptanceResume)               // 解除验收跳过（恢复验收）
 	rg.POST("/sessions/:id/workdir", m.HandleSessionWorkDir)                       // 每会话工作目录修改（落库即时保存）
 	rg.GET("/sessions/:id/workspace/*path", m.HandleSessionWorkspace)              // 工作区文件服务（对话栏媒体/HTML 预览）
 	rg.DELETE("/sessions/:id", m.HandleDeleteSession)                              // 硬删除会话（不可恢复）

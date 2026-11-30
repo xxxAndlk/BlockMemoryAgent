@@ -12,16 +12,16 @@
 package mcpbridge
 
 import (
-	"context"     // 生命周期与调用上下文
+	"context"       // 生命周期与调用上下文
 	"encoding/json" // 结果序列化
-	"fmt"         // 错误包装
-	"log/slog"    // 结构化日志
-	"net/http"    // HTTP 客户端
-	"os"          // 子进程环境
-	"os/exec"     // stdio 子进程
-	"strings"     // 结果文本拼接
-	"sync"        // 桥接内部状态锁
-	"time"        // 退避与超时
+	"fmt"           // 错误包装
+	"log/slog"      // 结构化日志
+	"net/http"      // HTTP 客户端
+	"os"            // 子进程环境
+	"os/exec"       // stdio 子进程
+	"strings"       // 结果文本拼接
+	"sync"          // 桥接内部状态锁
+	"time"          // 退避与超时
 
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/plugins"
@@ -280,7 +280,7 @@ func New(id string, settings Settings, logger *slog.Logger) *Bridge {
 func (b *Bridge) Manifest() plugins.Manifest { return b.manifest }
 
 // Init 实现 plugins.Plugin：校验配置，并展开 volumes 中的 ${WORKDIR} 占位符
-//（deps.WorkDir 即 bootstrap 的 os.Getwd()，挂载随启动目录解析，支持多目录多开）。
+// （deps.WorkDir 即 bootstrap 的 os.Getwd()，挂载随启动目录解析，支持多目录多开）。
 func (b *Bridge) Init(ctx context.Context, deps plugins.Deps) error {
 	b.volumesRaw = append([]string(nil), b.settings.Volumes...)
 	// 原始 args/env 模板（带 ${WORKDIR}）：按会话目录起独立进程时要重新展开，
@@ -367,7 +367,7 @@ func (b *Bridge) SetLifecycleHooks(h LifecycleHooks) { b.hooks = h }
 // Start 实现 plugins.Plugin：建立连接并拉取工具列表。
 // 成功返回后 Tools() 即返回可用工具；后续断线由内部重连循环接管（经 hooks 通知）。
 // 首次连接失败返回错误（Enable 回滚）；Stop 后再次 Start 会重置状态重新连接
-//（热插拔 enable-after-disable 语义，Manager 复用同一实例）。
+// （热插拔 enable-after-disable 语义，Manager 复用同一实例）。
 func (b *Bridge) Start(ctx context.Context) error {
 	b.mu.Lock()
 	if b.stopped {
@@ -438,9 +438,13 @@ func (b *Bridge) connectWith(ctx context.Context, container, workDir string, vol
 		b.killCmd(cmd)
 		return nil, nil, nil, fmt.Errorf("mcp list tools %s: %w", b.id, err)
 	}
+	instructions := ""
+	if initialized := session.InitializeResult(); initialized != nil {
+		instructions = initialized.Instructions
+	}
 	tools := make([]tool.Tool, 0, len(list.Tools))
 	for _, mt := range list.Tools {
-		tools = append(tools, b.wrapTool(mt))
+		tools = append(tools, b.wrapToolWithInstructions(mt, instructions))
 	}
 	return session, cmd, tools, nil
 }
@@ -753,6 +757,16 @@ func (b *Bridge) callTool(ctx context.Context, name string, args map[string]any)
 		return &tool.Result{Tool: name, Error: fmt.Sprintf("MCP 调用失败: %v", err), Category: tool.ResultCategoryExecutionFailed}
 	}
 	text := renderContent(res.Content)
+	// 结构化结果可能承载 effect/next_call 等恢复语义；Content 只有人类可读摘要时
+	// 也必须保留。服务端已把同一份 JSON 填进 Content 时不重复追加。
+	if res.StructuredContent != nil {
+		if raw, marshalErr := json.Marshal(res.StructuredContent); marshalErr == nil && !strings.Contains(text, string(raw)) {
+			if text != "" {
+				text += "\n"
+			}
+			text += "[structuredContent]\n" + string(raw)
+		}
+	}
 	if res.IsError {
 		return &tool.Result{Tool: name, Success: false, Error: text, Category: tool.ResultCategoryExecutionFailed}
 	}

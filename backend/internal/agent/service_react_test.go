@@ -6,10 +6,10 @@ import (
 	"context"
 	// os 与 path/filepath 用于在临时目录相关测试中创建/校验目录与文件。
 	// strings 用于断言事件消息内容。
-	"strings"
-	"sync"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	// testing 提供 Go 标准测试框架。
 	"testing"
 	// time 用于设置轮询超时与休眠间隔。
@@ -671,9 +671,9 @@ type recallMemStore struct {
 
 func newRecallMemStore() *recallMemStore { return &recallMemStore{data: map[string]string{}} }
 
-func (s *recallMemStore) Set(_ context.Context, k, v string) error    { s.data[k] = v; return nil }
+func (s *recallMemStore) Set(_ context.Context, k, v string) error        { s.data[k] = v; return nil }
 func (s *recallMemStore) Get(_ context.Context, k string) (string, error) { return s.data[k], nil }
-func (s *recallMemStore) Delete(_ context.Context, k string) error   { delete(s.data, k); return nil }
+func (s *recallMemStore) Delete(_ context.Context, k string) error        { delete(s.data, k); return nil }
 func (s *recallMemStore) Keys(_ context.Context) []string {
 	out := make([]string, 0, len(s.data))
 	for k := range s.data {
@@ -838,9 +838,9 @@ func waitForStatus(t *testing.T, svc *ReactService, sessionID string, want enums
 	t.Fatalf("会话未进入 %s 状态", name)
 }
 
-// TestSendMessageRoutesToPausedDomain 验证 PausedOnChild 态发消息优先恢复 earliest paused domain：
-// resumeDispatcher.ResumePaused 被调用 + 完成后 MetaAgent 经 resumeSession 整合结果。
-func TestSendMessageRoutesToPausedDomain(t *testing.T) {
+// TestSendMessageKeepsPausedChildUnderMetaControl 验证 PausedOnChild 态用户“继续”只唤醒 Meta：
+// 不得由 HTTP/会话层直接恢复子 Agent，触限子 Agent 必须等直接父 Meta 按 checkpoint 批准。
+func TestSendMessageKeepsPausedChildUnderMetaControl(t *testing.T) {
 	llm := &mockReactModelProvider{responses: []*blades.Message{
 		blades.AssistantMessage("init"),
 		blades.AssistantMessage("整合完毕：ok"),
@@ -860,17 +860,18 @@ func TestSendMessageRoutesToPausedDomain(t *testing.T) {
 	if err := svc.sendMessage(context.Background(), created.ID, "继续"); err != nil {
 		t.Fatalf("sendMessage: %v", err)
 	}
-	// 完成后 MetaAgent resumeSession 接管整合 -> 会话 Completed。
+	// 主 Meta 正常恢复，但子 Agent 仍保持 Paused，且未消耗任何子 Agent 续跑。
 	waitForStatus(t, svc, created.ID, enums.SessionStatusCompleted, "completed")
-	if resumer.calls != 1 {
-		t.Errorf("ResumePaused calls = %d, want 1 (should route to paused domain)", resumer.calls)
+	if resumer.calls != 0 {
+		t.Errorf("ResumePaused calls = %d, want 0 (user message must not bypass Meta)", resumer.calls)
 	}
-	if resumer.nodeID != pausedID {
-		t.Errorf("ResumePaused nodeID = %q, want %q", resumer.nodeID, pausedID)
+	if n, ok := svc.TreeFor(created.ID).Get(pausedID); !ok || n.Status != orchestrator.StatusPaused {
+		t.Errorf("paused child should remain paused, got %+v", n)
 	}
 }
 
-// TestResumePausedDomainRePause 验证 domain resume 再触限（LimitReached）时回退 PausedOnChild。
+// TestResumePausedDomainRePause 仅验证恢复结果适配器：Meta 已批准的续跑再触限时回退 PausedOnChild。
+// 用户消息不得进入此路径，用户入口的防旁路由上一个用例覆盖。
 func TestResumePausedDomainRePause(t *testing.T) {
 	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
 	resumer := &mockPausedDomainResumer{result: ReactResult{LimitReached: true}}
@@ -881,19 +882,19 @@ func TestResumePausedDomainRePause(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 	waitForStatus(t, svc, created.ID, enums.SessionStatusCompleted, "initial completed")
-	setSessionPausedOnChild(t, svc, created.ID)
+	pausedID := setSessionPausedOnChild(t, svc, created.ID)
+	svc.store.mu.Lock()
+	session := svc.store.sessions[created.ID]
+	svc.store.mu.Unlock()
+	svc.resumePausedDomain(session, pausedID)
 
-	if err := svc.sendMessage(context.Background(), created.ID, "继续"); err != nil {
-		t.Fatalf("sendMessage: %v", err)
-	}
-	// 再触限 -> 回退 PausedOnChild 等下次"继续"。
 	waitForStatus(t, svc, created.ID, enums.SessionStatusPausedOnChild, "paused_on_child (re-pause)")
 	if resumer.calls != 1 {
 		t.Errorf("ResumePaused calls = %d, want 1", resumer.calls)
 	}
 }
 
-// TestResumePausedDomainCompletes 验证 domain resume 完成后 MetaAgent resumeSession 整合结果。
+// TestResumePausedDomainCompletes 验证 Meta 批准的 domain 续跑完成后由 Meta 整合结果。
 func TestResumePausedDomainCompletes(t *testing.T) {
 	llm := &mockReactModelProvider{responses: []*blades.Message{
 		blades.AssistantMessage("init"),
@@ -908,11 +909,12 @@ func TestResumePausedDomainCompletes(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 	waitForStatus(t, svc, created.ID, enums.SessionStatusCompleted, "initial completed")
-	setSessionPausedOnChild(t, svc, created.ID)
+	pausedID := setSessionPausedOnChild(t, svc, created.ID)
+	svc.store.mu.Lock()
+	session := svc.store.sessions[created.ID]
+	svc.store.mu.Unlock()
+	svc.resumePausedDomain(session, pausedID)
 
-	if err := svc.sendMessage(context.Background(), created.ID, "继续"); err != nil {
-		t.Fatalf("sendMessage: %v", err)
-	}
 	waitForStatus(t, svc, created.ID, enums.SessionStatusCompleted, "completed")
 	snap, _ := svc.Get(context.Background(), created.ID)
 	if !strings.Contains(snap.Result, "最终整合答案") {

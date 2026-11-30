@@ -684,7 +684,7 @@ function Convert-PluginsToNative([string]$Path) {
         '        # 浏览器二进制随包（离线可用）：Playwright 按此变量找浏览器。',
         '        PLAYWRIGHT_BROWSERS_PATH: ${BMA_PLAYWRIGHT_BROWSERS}',
         '      image_passthrough: true',
-        '      roles: ["meta","domain","ui_assistant"]',
+        '      roles: ["meta","domain","ui_assistant","test_assistant"]',
         '      exec_timeout_sec: 180'
     )
     if (Set-PluginBlock $Path 'ui_preview' $uiPreview) {
@@ -701,6 +701,8 @@ function Convert-PluginsToNative([string]$Path) {
         '      transport: stdio',
         '      command: ${BMA_NODE_EXE}',
         '      args: ["${BMA_COMPUTER_USE_MCP}"]',
+        '      env:',
+        '        COMPUTER_USE_PROFILE: ax',
         '      destructive: true',
         '      roles: ["meta", "test_assistant"]',
         '      image_passthrough: true',
@@ -760,8 +762,17 @@ function Invoke-Pack {
             # vite 构建吃内存，机器内存小时默认堆上限会 OOM——给足堆。
             $env:NODE_OPTIONS = '--max-old-space-size=4096'
             Write-Log ('[pack] 执行: ' + $viteExe + ' build')
-            & $viteExe build *> $webLog
-            $webExit = $LASTEXITCODE
+            # PowerShell 5.1 在 ErrorActionPreference=Stop 下会把原生命令写往 stderr 的
+            # Rollup 普通警告当成终止错误（即使最终 exit 0）。仅在调用期间改为 Continue，
+            # stdout/stderr 仍完整落日志，最终只按真实退出码判定成败，不吞真正构建错误。
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $viteExe build *> $webLog
+                $webExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
             $env:NODE_OPTIONS = ''
             if ($webExit -ne 0) {
                 Write-Host '--- 前端构建输出（开头 10 行 / 末尾 30 行）---'

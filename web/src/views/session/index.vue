@@ -33,7 +33,7 @@ import { usePanelRefresh } from '@/composables/usePanelRefresh'
 import { useSessionList } from '@/composables/useSessionList'
 import { useWorkDir } from '@/composables/useWorkDir'
 import { FILE_OPENER_KEY, resolveWorkspacePath, type FileOpener } from '@/composables/fileOpener'
-import { knownWorkDirs as knownWorkDirsOf } from '@/utils/dir'
+import { knownWorkDirs as knownWorkDirsOf, normDir } from '@/utils/dir'
 import { maybeNotifySessionDone, maybeNotifyClarifyWaiting } from '@/utils/notifications'
 import { setWidgetData } from '@/utils/widgetBus'
 import ChatView from './chat/ChatView.vue'
@@ -270,15 +270,18 @@ onUnmounted(() => {
 })
 
 async function openSession(id: string) {
+  // 同一会话的续跑重连不能先清空事件：空态会把滚动位置归零，数据回填后就像"发送后跳顶"。
+  // 只有真正切换会话才清屏；同会话保留现有 DOM，待权威快照返回后原子替换。
+  const switchingSession = activeSession.value?.id !== id
   loading.value = true
   stream.close()
   panel.stopPanelTimer()
   panel.invalidate()
-  events.value = []
+  if (switchingSession) events.value = []
   clarifyPending.value = null // 切换会话时复位待澄清选项，避免串会话残留
   clarifyAck.value = false
   clarifyDrafts.value = {}
-  replyStash.value = {}
+  if (switchingSession) replyStash.value = {}
   try {
     const s = await getSession(id)
     activeSession.value = s
@@ -553,8 +556,27 @@ const workDirSaving = ref(false)
 const activeWorkDir = computed(() =>
   activeSession.value ? activeSession.value.work_dir || '' : workDir.value,
 )
-/** 已有工作目录（跨会话去重，规范化大小写与尾分隔符）：新建会话时直接挑旧的，不必每次浏览文件系统。 */
-const knownWorkDirs = computed(() => knownWorkDirsOf(sessions.value))
+/** 已有工作目录（跨会话去重，规范化大小写与尾分隔符）：新建会话时直接挑旧的，不必每次浏览文件系统。
+ *  2026-11-26：合并手工添加的目录（侧栏「添加工作目录」落 localStorage bma:workdirs）——
+ *  没有会话的目录也要出现在新会话目录卡片里，否则"加了目录却选不到"。 */
+const knownWorkDirs = computed(() => {
+  const merged = knownWorkDirsOf(sessions.value)
+  const seen = new Set(merged.map(normDir))
+  let custom: string[] = []
+  try {
+    const raw = JSON.parse(localStorage.getItem('bma:workdirs') || '[]')
+    if (Array.isArray(raw)) custom = raw.filter((d): d is string => typeof d === 'string')
+  } catch {
+    // localStorage 脏数据按无手工目录处理
+  }
+  for (const d of custom) {
+    if (d && !seen.has(normDir(d))) {
+      merged.push(d)
+      seen.add(normDir(d))
+    }
+  }
+  return merged
+})
 
 /**
  * 目录变更：有活跃会话 → 保存到该会话（服务端权威值就地回填，SSE 快照随后亦是该值，
@@ -603,33 +625,36 @@ function handleSessionUpdated(patch: { gear?: SessionGear; thinking?: SessionThi
 /**
  * 停止（2026-10-16 统一停止交互，唯一停止入口：运行中发送区红色「停止」按钮 /
  * 待澄清态发送区小「停止」逃生口）。
- * 弹窗带勾选框（默认不勾选）：勾选=停止子 Agent + 主 Agent（全停，软停止语义可续跑）；
- * 不勾选=只停主 Agent——运行中的子 Agent 继续执行、结果保留，停止后发送消息即可继续。
- * 待澄清态 = 放弃当前提问并停止（无勾选，固定全停）。
+ * 弹窗默认**全停**（停止主 Agent + 全部子 Agent + 活跃验收）；「只停主 Agent」降为
+ * 高级选项并显式提示风险（子 Agent 仍可能继续修改文件/发回调）。
+ * 停止后展示**实际回执**（applied_mode / agent_count / stopped_count / acceptance_count /
+ * status），partial/noop/failed 必须可见（2026-11-24 WP0 §9.1：不能把弹窗关闭当停止成功）。
+ * 待澄清态 = 放弃当前提问并停止（无选项，固定全停）。
  */
 async function handleStop() {
   const sess = activeSession.value
   if (!sess) return
-  // 待澄清（有真实提问）：放弃提问并停止，无勾选框。
+  // 待澄清（有真实提问）：放弃提问并停止，无选项。
   const clarifyAsk = sess.status === 'awaiting_clarify' && !!clarifyPending.value
-  // 勾选值（非响应式渲染——原生 checkbox 自持视觉态，事件回写即可）。
-  const picked = { stopAll: false }
+  // 选择值（非响应式渲染——原生 checkbox 自持视觉态，事件回写即可）。
+  // 默认 stopAll=true：用户点「停止」的意图就是全停，不再默认只停主 Agent。
+  const picked = { stopAll: true }
   try {
     await ElMessageBox({
       title: clarifyAsk ? '放弃当前提问并停止？' : '停止运行？',
-      message: h('div', { class: 'space-y-1.5 text-sm leading-relaxed', style: 'max-width: 380px' }, clarifyAsk
+      message: h('div', { class: 'space-y-1.5 text-sm leading-relaxed', style: 'max-width: 420px' }, clarifyAsk
         ? [
-            h('div', null, '将放弃当前待回答的提问，并停止运行中的全部 Agent（含子 Agent）。停止后发送消息可继续。'),
+            h('div', null, '将放弃当前待回答的提问，并停止运行中的全部 Agent（含子 Agent 与验收）。停止后发送消息可继续。'),
           ]
         : [
-            h('div', null, '不勾选（默认）：只停主 Agent——运行中的子 Agent 会继续执行，结果保留；停止后发送消息即可继续。'),
-            h('label', { class: 'flex items-center gap-2 pt-1 cursor-pointer select-none' }, [
+            h('div', null, '默认**停止全部**：主 Agent + 所有子 Agent + 运行中的验收测试助手（软停止，停止后发送消息可继续）。'),
+            h('label', { class: 'flex items-start gap-2 pt-1 cursor-pointer select-none' }, [
               h('input', {
                 type: 'checkbox',
-                class: 'accent-[var(--bma-primary)]',
-                onChange: (e: Event) => { picked.stopAll = (e.target as HTMLInputElement).checked },
+                class: 'accent-[var(--bma-primary)] mt-0.5',
+                onChange: (e: Event) => { picked.stopAll = !(e.target as HTMLInputElement).checked },
               }),
-              h('span', null, '同时停止运行中的子 Agent'),
+              h('span', { class: 'text-xs text-ink-2' }, '高级：只停主 Agent（不推荐）——子 Agent 与验收会继续执行，仍可能修改文件或发回调'),
             ]),
           ]),
       showCancelButton: true,
@@ -642,8 +667,26 @@ async function handleStop() {
     return // 取消/关闭
   }
   try {
-    await stopSession(sess.id, { stop_children: clarifyAsk ? true : picked.stopAll })
-    ElMessage.success('已停止；发送消息可继续')
+    const resp = await stopSession(sess.id, {
+      mode: clarifyAsk || picked.stopAll ? 'stop_all' : 'meta_only',
+    })
+    // 停止回执：必须展示实际分支与计数（partial/失败可诊断）。
+    const receipt = resp.receipt
+    if (receipt) {
+      const counts = `子 Agent ${receipt.stopped_count}/${receipt.agent_count}，取消验收 ${receipt.acceptance_count}`
+      if (receipt.status === 'noop') {
+        ElMessage.warning(`停止回执：会话已不在运行态（${receipt.note || '无需重复停止'}）`)
+      } else if (receipt.status === 'partial') {
+        ElMessage.warning(`停止部分生效：${counts}；未取消节点：${(receipt.failed_node_ids || []).join(', ') || '未知'}`)
+      } else if (receipt.status === 'failed') {
+        ElMessage.error(`停止失败：${receipt.note || '未知原因'}`)
+      } else {
+        const modeText = receipt.applied_mode === 'meta_only' ? '只停主 Agent（子 Agent 仍在执行）' : '停止全部'
+        ElMessage.success(`已停止（${modeText}）：主 Agent ${receipt.root_cancelled ? '已取消' : '未在跑'}；${counts}`)
+      }
+    } else {
+      ElMessage.success('已停止；发送消息可继续')
+    }
     // 立即回取快照收口：SSE 状态帧到达前先把徽章/按钮切到停止态，避免"点了没反应"
     //（对齐原终止路径的即时收口）。
     liveStreaming.value = ''
@@ -722,7 +765,7 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
          全局侧栏目录树，见 2026-10-16 用户定调；原搜索/新建入口随之移除） -->
     <main class="flex-1 flex flex-col min-w-0 gap-3">
       <div class="h-12 bg-card border border-line rounded-card flex items-center px-4 gap-3 shrink-0">
-        <span class="font-bold text-sm text-ink truncate">{{ activeSession?.goal || '新会话' }}</span>
+        <span class="font-bold text-sm text-ink truncate" :title="activeSession?.goal || ''">{{ activeSession?.title || activeSession?.goal || '新会话' }}</span>
         <div class="ml-auto flex bg-page border border-line rounded-lg p-0.5 shrink-0">
           <button class="px-3 py-1 text-xs rounded-md transition-colors"
                   :class="view === 'chat' ? 'bg-card text-primary font-bold shadow-sm' : 'text-ink-2 hover:text-ink'"

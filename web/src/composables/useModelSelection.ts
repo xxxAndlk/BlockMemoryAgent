@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { addModel, listModels, switchModel } from '@/api/models'
+import { addModel, listModels, switchModel, updateModel, applyModelToAll } from '@/api/models'
 import type { AddModelRequest, ModelCatalog } from '@/api/models'
 
 // 模型选择共享状态（模块级单例，同 useWorkDir 模式）：
@@ -46,6 +46,20 @@ export function useModelSelection() {
     return resp
   }
 
+  /** 编辑模型条目（id 不可变；api_key 留空 = 保留旧值）。 */
+  async function doUpdate(id: string, req: AddModelRequest) {
+    const resp = await updateModel(id, req)
+    await ensureLoaded(true)
+    return resp
+  }
+
+  /** 一键把全部可切换角色绑定到同一模型（逐角色结果由调用方展示）。 */
+  async function doApplyAll(modelId: string, thinking = '') {
+    const resp = await applyModelToAll(modelId, thinking)
+    await ensureLoaded(true)
+    return resp
+  }
+
   return {
     catalog,
     loading,
@@ -55,5 +69,7 @@ export function useModelSelection() {
     ensureLoaded,
     doSwitch,
     doAdd,
+    doUpdate,
+    doApplyAll,
   }
 }

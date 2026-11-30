@@ -539,6 +539,21 @@ type Dispatcher struct {
 	// 热驻模式下触限暂停波及全树：叶子与 domain 的 SuspendGate.Park 阻塞在 wake 上。
 	suspendStates sync.Map
 
+	// moduleGateMode 模块主责门禁模式（2026-11-24 WP1）：off|shadow|enforce，
+	// 默认 shadow（只记录本应拒绝的派发）。bootstrap 按 config 注入。
+	moduleGateMode string
+	// moduleMu / moduleRegs 会话级模块职责登记（module_gate.go）：按 module_id 判
+	// 重复垂直主责、横向拆分集成主责与依赖契约。
+	moduleMu   sync.Mutex
+	moduleRegs map[string]*sessionModuleRegistry
+
+	// contracts 版本化模块契约服务（2026-11-24 WP2）：send_message 的契约问答持久化
+	// 与阻塞判定。nil 时零行为（send_message 保持既有语义）。
+	contracts *team.ContractService
+	// contractQuestionGate 阻塞契约问答的完成门模式：off|shadow|enforce。
+	// enforce 下存在未解决的阻塞问题时终答不执行独立验收（blocked_contract）。
+	contractQuestionGate string
+
 	// pushedViolations 已推送契约违例指纹集合（TODO #70 去重）：键 "parentID\x00指纹"，
 	// 同指纹不重推——每波兄弟完成即重跑契约检查时，未修复的旧违例只推一次，
 	// 复验仍未过时升级文案"已知违例仍未修复"而非原样重发（实证 2026-08-25：
@@ -2613,7 +2628,14 @@ func (t *sendMessageTool) Description() string {
 		"注意：把问句标成 reply/info 时对方不会按询问处置（不触发\"当轮必须回复\"纪律），你会等到沉默。" +
 		"目标 Agent 已销毁时返回\"消息未送达\"。" +
 		"reply_to：回答提问时填来信的 id（来信注入头 [mailbox from X id=…] 里有），" +
-		"未填时系统自动配对最近一条该方向的未答提问；问答超时会升级给你的上级。"
+		"未填时系统自动配对最近一条该方向的未答提问；问答超时会升级给你的上级。\n" +
+		"契约问答（2026-11-24，跨模块协作必用）：涉及跨模块接口/响应/Cookie/鉴权/按钮链路时，" +
+		"带 contract_id（已 WriteSpec 的模块契约）+ module_id + revision（契约版本）+ topic；" +
+		"blocking=true 表示该问题未答就不能继续（依赖方会保持 blocked_contract、验收不执行）；" +
+		"required_at=before_implementation/on_contract_change/before_integration 标注何时必须答。" +
+		"回答契约提问时必须带 resolves_revision=你回答的契约版本（旧版本答复只会归档、不解决当前问题）；" +
+		"答复落 answered 后由提问方确认 resolved。参数两种写法：contract={contract_id,module_id,revision,topic,blocking,required_at}，" +
+		"或平铺 contract_id/module_id/contract_topic/resolves_revision/blocking。"
 }
 
 // Execute 执行 send_message 工具调用。
@@ -2694,6 +2716,10 @@ func (t *sendMessageTool) Execute(ctx context.Context, args map[string]any) *too
 		return &tool.Result{Tool: "send_message", Error: fmt.Sprintf("消息未送达: %v", err)}
 	}
 
+	// 契约问答元数据（2026-11-24 WP2 §4.3）：request/escalate 带 contract 时持久化
+	// 阻塞问题；reply 带 resolves_revision 时按 revision 解决（旧版本答复只归档）。
+	contractNote := d.persistContractQuestion(ctx, fromID, toID, replyTo, id, msg.ThreadID, msgType, subject, body, args)
+
 	// 问答配对登记：request/escalate 入册等答，patrol sweep 超时升级；Send 已把
 	// 缺省 ThreadID 回填为消息 ID，这里直接读。
 	if (msgType == mailbox.MsgRequest || msgType == mailbox.MsgEscalate) && d.pendingReqs != nil {
@@ -2735,7 +2761,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, args map[string]any) *too
 	return &tool.Result{
 		Tool:    "send_message",
 		Success: true,
-		Output:  id + mislabeledInquiryHint(msgType, subject, body),
+		Output:  id + contractNote + mislabeledInquiryHint(msgType, subject, body),
 	}
 }
 
@@ -2816,15 +2842,36 @@ func (t *cancelAgentTool) Execute(ctx context.Context, args map[string]any) *too
 	if tr == nil {
 		return &tool.Result{Tool: "cancel_agent", Error: "agent tree not available for session"}
 	}
-	// 父 ID 从调用方 ctx 取：取消动作的发起者。
+	// 只能由直接父 Agent 放弃自己派发的任务；续跑与放弃共用同一身份校验。
 	callerID := agent.AgentIDFromContext(ctx)
-	// 从树快照取节点父 ID（通知父"已被上级取消"）。
-	parentID := ""
-	for _, n := range tr.Snapshot() {
-		if n.ID == agentID {
-			parentID = n.ParentID
-			break
+	node, ok := tr.Get(agentID)
+	if !ok {
+		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 不存在", agentID)}
+	}
+	parentID := node.ParentID
+	if callerID != "" && callerID != parentID {
+		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 由 %s 派发，不能由 %s 越级取消", agentID, parentID, callerID), Category: tool.ResultCategoryValidationRejected}
+	}
+	if node.Status == orchestrator.StatusPaused && node.CheckpointID != "" {
+		checkpointID, _ := args["checkpoint_id"].(string)
+		if strings.TrimSpace(checkpointID) == "" {
+			checkpointID = node.CheckpointID
 		}
+		expectedRunID, _ := args["expected_run_id"].(string)
+		if strings.TrimSpace(expectedRunID) == "" {
+			expectedRunID = node.RunID
+		}
+		reason, _ := args["reason"].(string)
+		if strings.TrimSpace(reason) == "" {
+			reason = "父 Agent 判断无继续交付价值，放弃并保留已有产出"
+		}
+		if _, err := tr.DiscardContinuation(agentID, callerID, checkpointID, expectedRunID, callerID, reason); err != nil {
+			return &tool.Result{Tool: "cancel_agent", Error: err.Error(), Category: tool.ResultCategoryValidationRejected}
+		}
+		d.emitContinuation(sid, agentID, "continuation_meta_discarded", team.ContinuationCheckpoint{
+			SessionID: sid, AgentID: agentID, NodeID: agentID, ParentAgentID: parentID,
+			RunID: expectedRunID, CheckpointID: checkpointID, TaskID: node.TaskID, AttemptID: node.AttemptID,
+		}, map[string]any{"reason": reason})
 	}
 	if !tr.Cancel(agentID) {
 		return &tool.Result{Tool: "cancel_agent", Error: fmt.Sprintf("agent %s 不存在或已终止，无需取消", agentID)}
@@ -2967,7 +3014,8 @@ func (t *resumeAgentTool) Description() string {
 		"非热驻节点异步续跑，完成后结果照常经 mailbox 回传。只能恢复自己直派且处于暂停态的 Agent。"
 }
 
-// Execute 执行 resume_agent 工具调用。args 含 agent_id（必填）。
+// Execute 执行 resume_agent。系统触限必须携带当前 checkpoint/run（缺省时读取当前值，
+// CAS 仍会拒绝竞态旧批准）；手动暂停没有 checkpoint，保留原有恢复语义。
 func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
 	d := t.dispatcher
 	agentID, _ := args["agent_id"].(string)
@@ -2981,32 +3029,6 @@ func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *too
 			sid = agentID[:i]
 		}
 	}
-	// 热驻槽路径：优先（槽存活时按 opResume 唤醒，上下文在槽内）。
-	if d.hotEnabled() && d.pool != nil {
-		if s := d.pool.slot(sid, agentID); s != nil {
-			s.mu.Lock()
-			suspended := s.suspended
-			if suspended {
-				s.suspended = false
-			}
-			s.mu.Unlock()
-			if !suspended {
-				return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态，无需恢复", agentID)}
-			}
-			select {
-			case s.ops <- domainOp{kind: opResume, resumeMsg: "继续"}:
-			default:
-				// 指令通道拥塞：回滚标记，保持暂停态可重试。
-				s.mu.Lock()
-				s.suspended = true
-				s.mu.Unlock()
-				return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 指令通道繁忙，请稍后重试", agentID)}
-			}
-			return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
-				"已恢复 %s：从暂停时的任务继续执行。", agentID)}
-		}
-	}
-	// 非热驻路径：树节点须为 Paused（history 已落 msgStore），异步续跑。
 	if d.treeFn == nil {
 		return &tool.Result{Tool: "resume_agent", Error: "agent tree not available"}
 	}
@@ -3025,19 +3047,95 @@ func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *too
 			Category: tool.ResultCategoryValidationRejected}
 	}
 	if node.Role == "meta" {
-		return &tool.Result{Tool: "resume_agent", Error: "meta 主 Agent 不支持恢复",
-			Category: tool.ResultCategoryValidationRejected}
+		return &tool.Result{Tool: "resume_agent", Error: "meta 主 Agent 不支持恢复", Category: tool.ResultCategoryValidationRejected}
 	}
 	if node.Status != orchestrator.StatusPaused {
-		return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf(
-			"agent %s 状态为 %s，仅已暂停的 Agent 可恢复", agentID, node.Status)}
+		return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态（状态为 %s），仅已暂停的 Agent 可恢复", agentID, node.Status)}
 	}
-	if d.msgStore == nil {
+
+	var slot *domainSlot
+	if d.hotEnabled() && d.pool != nil {
+		slot = d.pool.slot(sid, agentID)
+	}
+	if slot != nil {
+		slot.mu.Lock()
+		suspended := slot.suspended
+		slot.mu.Unlock()
+		if !suspended {
+			return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态，无需恢复", agentID)}
+		}
+	} else if d.msgStore == nil {
 		return &tool.Result{Tool: "resume_agent", Error: "消息存储未接线，无法续跑（请重新派发任务）"}
 	}
-	d.resumePausedNode(ctx, agentID)
+
+	reason, _ := args["reason"].(string)
+	if strings.TrimSpace(reason) == "" {
+		reason = "父 Agent 判断当前任务仍有交付价值"
+	}
+	approvedRunID := node.RunID
+	continuationSeq := node.ContinuationSeq
+	if node.CheckpointID != "" {
+		checkpointID, _ := args["checkpoint_id"].(string)
+		if strings.TrimSpace(checkpointID) == "" {
+			checkpointID = node.CheckpointID
+		}
+		expectedRunID, _ := args["expected_run_id"].(string)
+		if strings.TrimSpace(expectedRunID) == "" {
+			expectedRunID = node.RunID
+		}
+		next, started, err := tr.BeginContinuation(agentID, callerID, checkpointID, expectedRunID, newExecutionRunID(agentID), callerID, reason)
+		if err != nil {
+			return &tool.Result{Tool: "resume_agent", Error: err.Error(), Category: tool.ResultCategoryValidationRejected}
+		}
+		if !started {
+			return &tool.Result{Tool: "resume_agent", Success: true, Output: "该检查点的续跑已受理，不重复启动。"}
+		}
+		if _, budgetOK := d.TryConsumeAutoResume(sid); !budgetOK {
+			tr.FailContinuationStart(agentID, checkpointID, next.RunID)
+			return &tool.Result{Tool: "resume_agent", Error: "本任务续跑额度已用尽；请评估已有产出后放弃或接管", Category: tool.ResultCategoryValidationRejected}
+		}
+		approvedRunID, continuationSeq = next.RunID, next.ContinuationSeq
+		d.emitContinuation(sid, agentID, "continuation_meta_approved", team.ContinuationCheckpoint{
+			SessionID: sid, AgentID: agentID, NodeID: agentID, ParentAgentID: node.ParentID,
+			RunID: expectedRunID, CheckpointID: checkpointID, TaskID: node.TaskID, AttemptID: node.AttemptID,
+		}, map[string]any{"next_run_id": next.RunID, "continuation_seq": next.ContinuationSeq, "reason": reason})
+	}
+
+	// BeginContinuation 已递增系统续跑序号；手动暂停尚未递增，展示时补 1。
+	displaySeq := continuationSeq
+	if node.CheckpointID == "" {
+		displaySeq++
+	}
+	if slot != nil {
+		slot.mu.Lock()
+		slot.suspended = false
+		slot.mu.Unlock()
+		select {
+		case slot.ops <- domainOp{kind: opResume, resumeMsg: "继续", checkpointID: node.CheckpointID, runID: approvedRunID}:
+		default:
+			slot.mu.Lock()
+			slot.suspended = true
+			slot.mu.Unlock()
+			if node.CheckpointID != "" {
+				tr.FailContinuationStart(agentID, node.CheckpointID, approvedRunID)
+			}
+			return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 指令通道繁忙，请稍后重试", agentID)}
+		}
+		return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
+			"已批准 %s 第 %d 次续跑：run_id=%s，从同一任务的暂停检查点继续。", agentID, displaySeq, approvedRunID)}
+	}
+
+	opts := team.ResumeOptions{Origin: "user_resume"}
+	if node.CheckpointID != "" {
+		opts = team.ResumeOptions{
+			Origin: "meta_approved", CheckpointID: node.CheckpointID, RunID: approvedRunID, Cause: team.PauseCause(node.PauseCause),
+			ContinuationSeq: continuationSeq, RemainingTimeout: time.Until(d.ContinuationDeadline(sid)),
+			Binding: &team.TaskBinding{SessionID: sid, TaskID: node.TaskID, AttemptID: node.AttemptID},
+		}
+	}
+	d.resumePausedNodeWithOptions(ctx, agentID, opts)
 	return &tool.Result{Tool: "resume_agent", Success: true, Output: fmt.Sprintf(
-		"已发起 %s 的续跑（异步执行，从暂停时的任务继续；完成后结果经 mailbox 回传）。", agentID)}
+		"已批准 %s 第 %d 次续跑：run_id=%s，异步从同一任务的暂停检查点继续。", agentID, displaySeq, approvedRunID)}
 }
 
 // agentModelSetTimeout set_agent_model 的整体墙钟上限（含连通性探测；探活内部 60s）。
@@ -3163,6 +3261,11 @@ func (t *callSubAgentTool) Description() string {
 		"takeover=异名续建时填旧 domain 名，看板未完成条目迁移留痕（同名续建自动覆盖无需填）；" +
 		"task_id/attempt_id/plan_version=精确绑定已批准计划的单个任务（看板只更新该任务，旧 attempt 迟到结果被拒绝；普通派发省略保持按领域整组语义）；" +
 		"worktree=true 隔离派发到 git worktree 副本（子 Agent 全部文件写入落在副本，主目录零写入；成功收尾产出全量 patch，用 merge_worktree review 看完整 diff 后 merge/reject——仅文件级独立且需并行的任务使用；与 reuse_agent_id 互斥，热驻 domain 不支持）。\n" +
+		"模块主责（2026-11-24）：module_id=用户可感知功能模块身份（如「订单列表」「订单详情」，同一个按钮/接口/鉴权/回显链路的全部工作归一个模块）；module_name=中文展示名；" +
+		"responsibility_kind=vertical_module(默认，端到端主责)/horizontal_layer(前端/后端等技术层拆分)/integration_only(只做联调)；" +
+		"横向层拆分必须带 split_reason + integration_owner_agent_id（谁的活由谁收口），否则 enforce 下拒派；" +
+		"depends_on_modules=[跨模块依赖的 module_id]，依赖项必须带 contract_id（版本化契约）或 contract_exempt+contract_exempt_reason；" +
+		"同一模块出现第二个 vertical 主责会被拒（主责唯一）；跨模块接口/鉴权/Cookie/按钮链路必须先对齐契约，未解决的阻塞契约问答会让验收保持 blocked_contract。\n" +
 		"可调用的 role_id：" + strings.Join(entries, "；") + "。"
 }
 
@@ -3472,6 +3575,13 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 	if reuseAgentID != "" && strings.TrimSpace(task) == "" {
 		return &tool.Result{Tool: "call_sub_agent", Error: "task is required", Category: tool.ResultCategoryValidationRejected}
 	}
+	// 模块主责门禁（2026-11-24 WP1 §6.2）：在派发前判定"同一模块是否被多个技术层
+	// Agent 各自宣称完成 / 横向拆分是否缺集成主责 / 依赖模块是否无契约"。
+	// shadow 只记录并回警告；enforce 直接拒派，让主 Agent 修正任务图再派。
+	gateDec := d.checkModuleResponsibility(ctx, parentID, args)
+	if gateDec.Reject != "" {
+		return &tool.Result{Tool: "call_sub_agent", Error: gateDec.Reject, Category: tool.ResultCategoryValidationRejected}
+	}
 	// spec 豁免（TODO 第七项②）：spec_exempt 角色跳过 WriteSpec 强制门——
 	// scout 类侦察角色本身就是"先定位"的工具，spec 先于侦察存在则门永远挡住合法路径。
 	var specWarn string
@@ -3499,6 +3609,8 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 		errRes.Tool = "call_sub_agent"
 		return errRes
 	}
+	// 派发成功才登记模块归属：vertical 的首个派发者成为该模块唯一主责。
+	d.confirmModuleAssignment(gateDec, roleID, subAgentID)
 	out := subAgentID
 	if takeover != "" && takeover != strings.TrimSpace(domain) {
 		out += fmt.Sprintf("（已接管旧领域 %q 的未完成看板条目并留痕）", takeover)
@@ -3510,6 +3622,9 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 	}
 	if specWarn != "" {
 		warns = append(warns, specWarn)
+	}
+	if gw := moduleGateWarnText(gateDec); gw != "" {
+		warns = append(warns, gw)
 	}
 	if len(warns) > 0 {
 		out += "。警告: " + strings.Join(warns, "；")
@@ -4024,14 +4139,18 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	if d.treeFn != nil {
 		if sid := tool.SessionIDFromContext(ctx); sid != "" {
 			if t := d.treeFn(sid); t != nil {
+				taskID, attemptID, runID := initialExecutionIdentity(ctx, subAgentID)
 				t.Register(orchestrator.Node{
-					ID:       subAgentID,
-					ParentID: parentID,
-					Role:     roleID,
-					Domain:   domain,
-					Task:     taskBrief,
-					Started:  started,
-					Status:   orchestrator.StatusRunning,
+					ID:        subAgentID,
+					ParentID:  parentID,
+					Role:      roleID,
+					Domain:    domain,
+					Task:      taskBrief,
+					Started:   started,
+					Status:    orchestrator.StatusRunning,
+					TaskID:    taskID,
+					AttemptID: attemptID,
+					RunID:     runID,
 				})
 				t.SetCancel(subAgentID, baseCancel)
 			}
@@ -4092,9 +4211,13 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 		// 注册在最前 → panic 展开时最后运行，排在下方各清理 defer 之后。
 		defer d.recoverDispatchPanic(parentID, subAgentID, meta, roleDef.ID)
 		// CompareAndDelete（而非 Delete）：复活/复用会在同一 ID 上重新 Store 新条目，
-		// 旧 run 的无条件 Delete 会把新 run 的条目误删——被复活的 Agent 随即失去活动监控
-		// 与取消句柄（scanStuck/ActivityEvidenceOf/cancel_agent 全部落空）。
-		defer d.subMeta.CompareAndDelete(subAgentID, meta)
+		// 旧 run 的无条件 Delete 会把新 run 的条目误删。暂停时保留同一个 doneOnce 所有权，
+		// 供 Meta 后续批准续跑或放弃时恰好收口一次；真正终态才回收。
+		defer func() {
+			if !paused {
+				d.subMeta.CompareAndDelete(subAgentID, meta)
+			}
+		}()
 		defer d.activity.CompareAndDelete(subAgentID, ev)
 		defer d.lastWrites.Delete(subAgentID)
 		defer d.heldSkills.Delete(subAgentID)
@@ -5108,6 +5231,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	}
 	sub := agent.NewReActAgent(subAgentID, roleDef, provider, agent.NewToolRegistryAdapterForRole(d.tools, subAgentID, d.effectiveToolAllowlist(subAgentID, &roleDef), roleDef.ID, d.pluginVisibility)).
 		WithSubAgent().
+		WithExecutionIdentity(d.executionIdentityFor(ctx, subAgentID)).
 		WithProviderFunc(func(callCtx context.Context) (agent.ModelProvider, error) {
 			return d.providerForAgent(callCtx, roleDef.ID, subAgentID)
 		}).
@@ -5362,17 +5486,15 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 				taskID, attemptID = bnd.TaskID, bnd.AttemptID
 			}
 			d.recordContinuationCheckpoint(ctx, subAgentID, parentID, sid, "domain", pauseCauseOf(result), result.History, taskID, attemptID)
-			// 仅非 enforce 模式保留旧唤醒：enforce 下父应保持等待，不转换为
-			// paused_on_child，也不机会重派（B-11 父子等待协议）。
-			if d.autoResumeMode != AutoResumeEnforce {
-				d.pokeParent(parentID)
-				d.wakeSuspendedParent(parentID, "【系统】子 Agent "+subAgentID+" 触达 token 上限已暂停，请检测并处置（可换模型续跑或 cancel 放弃）。")
-			}
+			// 所有模式都只通知直接父 Agent 决策，enforce 也不再自动恢复子 Agent。
+			d.pokeParent(parentID)
+			d.wakeSuspendedParent(parentID, "【系统】子 Agent "+subAgentID+" 触限，等待你评估后决定续跑、放弃或接管。")
 			log.Printf("[subagent] PAUSED: sub=%s role=domain (token budget, history persisted)", subAgentID)
 			return sub, result, errPaused
 		}
-		// B-11 enforce：叶子触限也走同 ID 检查点续跑，不把截断文本冒充完成。
-		if d.autoResumeMode == AutoResumeEnforce && d.msgStore != nil {
+		// 叶子触限同样保留检查点并等待直接父 Agent 决策；off/shadow/enforce 不再
+		// 决定能否绕过父级。只有历史保存失败时才退回部分产出，避免制造无法恢复的暂停。
+		if d.msgStore != nil {
 			sid := tool.SessionIDFromContext(ctx)
 			if err := d.msgStore.SaveMessages(ctx, subAgentID, sid, result.History); err != nil {
 				log.Printf("[subagent] LEAF PAUSE save messages failed: sub=%s err=%v", subAgentID, err)
@@ -5387,11 +5509,11 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 					taskID, attemptID = bnd.TaskID, bnd.AttemptID
 				}
 				d.recordContinuationCheckpoint(ctx, subAgentID, parentID, sid, "leaf", pauseCauseOf(result), result.History, taskID, attemptID)
-				log.Printf("[subagent] LEAF PAUSED: sub=%s role=%s (checkpointed, awaiting auto-resume)", subAgentID, roleDef.ID)
+				log.Printf("[subagent] LEAF PAUSED: sub=%s role=%s (checkpointed, awaiting parent decision)", subAgentID, roleDef.ID)
 				return sub, result, errPaused
 			}
 		}
-		// 叶子助手触达 token 上限（shadow/off 或检查点保存失败）:部分产出回灌父 mailbox + 标 Done。
+		// 叶子助手历史保存失败：部分产出回灌父 mailbox，不能伪装成可恢复检查点。
 		partial := truncateRunes(agent.LastAssistantText(result.History), 500)
 		result.Text = partial
 		d.saveBlockMemory(ctx, subAgentID, roleDef.ID, parentID, domain, origTask, partial, blockOutcomePartial, agent.FilesModifiedFromHistory(result.History), result.History)
@@ -5777,8 +5899,27 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	if !found {
 		return agent.ReactResult{}, fmt.Errorf("paused node not found: %s", pausedNodeID)
 	}
+	if pausedNode.CheckpointID != "" {
+		if !opts.MetaApproved() {
+			return agent.ReactResult{}, fmt.Errorf("agent %s 系统触限后只能由直接父 Agent 通过 resume_agent 批准续跑", pausedNodeID)
+		}
+		if opts.CheckpointID != pausedNode.CheckpointID || opts.RunID == "" || opts.RunID != pausedNode.RunID ||
+			pausedNode.ContinuationDecision != orchestrator.ContinuationStarting {
+			return agent.ReactResult{}, fmt.Errorf("agent %s continuation approval is stale", pausedNodeID)
+		}
+	} else if opts.MetaApproved() {
+		return agent.ReactResult{}, fmt.Errorf("agent %s has no system continuation checkpoint", pausedNodeID)
+	}
 	parentID := pausedNode.ParentID
-	// B-11：系统续跑再触限且仍可继续时，等本函数全部清理 defer 结束后再调度下一轮。
+	// 授权后、真正 Resume 前的任何失败都释放 starting 占位，允许父 Agent 幂等重试；
+	// 一旦进入 Running，后续错误走正常终态，不回滚成可重复启动。
+	resumeStarted := false
+	defer func() {
+		if opts.MetaApproved() && !resumeStarted {
+			t.FailContinuationStart(pausedNodeID, opts.CheckpointID, opts.RunID)
+		}
+	}()
+	// 再触限时只发布新的父决策请求，不自动恢复。
 	autoRepause := false
 	defer func() {
 		if autoRepause {
@@ -5791,7 +5932,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 返回 (result, nil) 使上层 resumePausedDomain 走"完成"分支——MetaAgent drain mailbox
 	// 整合部分产出并决定返工，与叶子助手 errPartialReturn 同哲学。
 	// B-11 系统续跑由任务级预算（auto_resume_max_per_task）统一限制，不再重复计旧上限。
-	if !opts.SystemContinuation() {
+	if !opts.SystemContinuation() && !opts.MetaApproved() {
 		maxRes := d.maxPausedResumes
 		if maxRes <= 0 {
 			maxRes = 1
@@ -5811,8 +5952,10 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	if len(msgs) == 0 {
 		return agent.ReactResult{}, fmt.Errorf("no persisted messages for %s", pausedNodeID)
 	}
-	// B-11：context_threshold 用有界 continuation view；完整 History 仍保留在存储中。
-	msgs = boundedResumeHistory(msgs, opts.Cause)
+	// B-11：context_threshold 只把有界 continuation view 交给模型；完整 History
+	// 单独保留用于持久化与序号映射，不能让压缩视图覆盖掉暂停前的 canonical history。
+	fullMsgs := msgs
+	resumeView := boundedResumeHistory(fullMsgs, opts.Cause)
 
 	roleDef := d.registry.Get(pausedNode.Role)
 	if roleDef == nil {
@@ -5853,6 +5996,8 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 不注入编排者人格（理由同 runSubAgentOnce：身份混淆实证）。
 	sub := agent.NewReActAgent(pausedNodeID, *roleDef, provider, agent.NewToolRegistryAdapterForRole(d.tools, pausedNodeID, d.effectiveToolAllowlist(pausedNodeID, roleDef), roleDef.ID, d.pluginVisibility)).
 		WithSubAgent().
+		WithExecutionIdentity(pausedNode.TaskID, pausedNode.AttemptID, pausedNode.RunID).
+		WithMessageLogSeqBase(len(fullMsgs) - len(resumeView)).
 		WithProviderFunc(func(callCtx context.Context) (agent.ModelProvider, error) {
 			return d.providerForAgent(callCtx, roleDef.ID, pausedNodeID)
 		}).
@@ -5896,13 +6041,32 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		subCtx = withTaskBinding(subCtx, *opts.Binding)
 	}
 	baseCtx, baseCancel := context.WithCancel(subCtx)
-	t.Resume(pausedNodeID, baseCancel)
+	if !t.Resume(pausedNodeID, baseCancel) {
+		baseCancel()
+		return agent.ReactResult{}, fmt.Errorf("agent %s pause state changed before resume", pausedNodeID)
+	}
+	resumeStarted = true
+	// 初次暂停保留的 doneOnce 跨所有续跑复用；更新本次 cancel，取消与正常终态共享同一收口门。
+	meta := &subAgentMeta{cancel: baseCancel, parentID: parentID, sessionID: sid, wallClock: d.timeout}
+	if previous, ok := d.subMeta.Load(pausedNodeID); ok {
+		meta = previous.(*subAgentMeta)
+		meta.cancel = baseCancel
+		meta.parentID, meta.sessionID, meta.wallClock = parentID, sid, d.timeout
+	}
+	d.subMeta.Store(pausedNodeID, meta)
+	trackDone := func() { meta.doneOnce.Do(func() { d.trackChildDone(parentID) }) }
+	rePaused := false
+	defer func() {
+		if !rePaused {
+			d.subMeta.CompareAndDelete(pausedNodeID, meta)
+		}
+	}()
 	d.running.Store(pausedNodeID, sub)
 	// 心跳（TODO #25-3）：resume 的 domain 注册 activity 证据，其子 Agent 活动冒泡保活；
 	// 巡检超 domain 阈值判假死。defer 清理与子 Agent 派发路径一致。
 	ev := newEvidence()
 	d.activity.Store(pausedNodeID, ev)
-	defer d.activity.Delete(pausedNodeID)
+	defer d.activity.CompareAndDelete(pausedNodeID, ev)
 	defer d.running.Delete(pausedNodeID)
 	defer d.heldSkills.Delete(pausedNodeID)
 	defer d.heldTools.Delete(pausedNodeID)
@@ -5911,7 +6075,6 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 仅终结出口清邮箱回投死信（同 runSubAgentOnce 口径）：再触限重暂停的节点
 	// 还会被 resume，误清会回投"已终结"死信并销账 pending；会话级硬删除仍由
 	// PurgeSession/finalizeSession 负责。
-	rePaused := false
 	defer func() {
 		if !rePaused {
 			d.purgeMailboxWithNotice(pausedNodeID, "已终结")
@@ -5934,7 +6097,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.boardUpdate(subCtx, parentID, pausedNode.Domain, boardSt, msg)
 		d.treeFinish(subCtx, pausedNodeID, "", gateErr)
 		d.notify(parentID, pausedNodeID, msg, nil)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, msg, gateErr)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, gateErr)
 		return agent.ReactResult{}, gateErr
@@ -5942,7 +6105,9 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	defer runCancel()
 	defer release()
 
-	result, err = sub.RunWithHistory(runCtx, "继续", msgs)
+	result, err = sub.RunWithHistory(runCtx, "继续", resumeView)
+	// 模型只读取压缩视图；所有出口（错误、再触限、正常完成）都使用完整 canonical history。
+	result.History = mergeContinuationHistory(fullMsgs, resumeView, result.History)
 	files := agent.FilesModifiedFromHistory(result.History)
 	if err != nil {
 		d.clearContinuation(pausedNodeID)
@@ -5953,7 +6118,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.boardUpdate(subCtx, parentID, pausedNode.Domain, boardSt, partial)
 		d.treeFinish(subCtx, pausedNodeID, partial, err)
 		d.notify(parentID, pausedNodeID, formatSubAgentFailure(subCtx, err, result, d.timeout, partial), files)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, partial, err)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, partial, err)
 		return result, err
@@ -5976,13 +6141,9 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.emitContinuation(sid, pausedNodeID, "continuation_repaused", cp.cp, map[string]any{
 			"origin": opts.Origin, "continuation_seq": opts.ContinuationSeq,
 		})
-		if opts.SystemContinuation() {
-			// 系统续跑再触限：父不被打扰，由控制预算决定是否再续一轮。
-			autoRepause = true
-		} else {
-			// 用户恢复再触限：父必须知情（否则父等 resume 时该节点静默占着未决计数）。
-			d.notify(parentID, pausedNodeID, "子 Agent 再次触达 token 上限已重新暂停（上下文保留）；可稍后 resume_agent 继续，或 cancel_agent 放弃并按部分产出收口。", agent.FilesModifiedFromHistory(result.History))
-		}
+		// 每次再触限都生成新 checkpoint，并在本函数清理完成后通知直接父 Agent；
+		// 旧批准已经随 RunID 变化失效，不会自动进入下一轮。
+		autoRepause = true
 		log.Printf("[subagent] resume RE-PAUSED: sub=%s (token budget, origin=%s)", pausedNodeID, opts.Origin)
 		return result, nil
 	}
@@ -5997,7 +6158,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.saveTerminalHistory(subCtx, pausedNodeID, sid, result.History)
 		d.treeFinishStatus(subCtx, pausedNodeID, msg, orchestrator.StatusUnverified, msg)
 		d.notify(parentID, pausedNodeID, failureMarker(FailureKindVerifyMissing, false)+"\n"+msg, files)
-		d.trackChildDone(parentID)
+		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, msg, errVerifyMissing)
 		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, errVerifyMissing)
 		return result, nil
@@ -6007,7 +6168,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	d.saveTerminalHistory(subCtx, pausedNodeID, sid, result.History)
 	d.treeFinish(subCtx, pausedNodeID, result.Text, nil)
 	d.notify(parentID, pausedNodeID, result.Text, files)
-	d.trackChildDone(parentID)
+	trackDone()
 	d.finishClaimNow(subCtx, pausedNodeID, result.Text, nil)
 	d.finishDispatchAttemptNow(subCtx, pausedNodeID, result.Text, nil)
 	return result, nil
@@ -6095,6 +6256,9 @@ func (d *Dispatcher) ResumePausedWithMessage(ctx context.Context, pausedNodeID, 
 	}
 	if n.Status != orchestrator.StatusPaused {
 		return fmt.Errorf("node %s is not paused (status %s)", pausedNodeID, n.Status)
+	}
+	if n.CheckpointID != "" {
+		return fmt.Errorf("子 Agent %s 正在等待直接父 Agent 决策（checkpoint_id=%s）；用户消息不能直接恢复系统触限任务", pausedNodeID, n.CheckpointID)
 	}
 	if seed != "" {
 		if d.mailbox == nil {
@@ -6495,6 +6659,8 @@ type specMirror struct {
 	Files        []string       `json:"files,omitempty"`
 	VerifyLevels []string       `json:"verify_levels,omitempty"`
 	Contract     *tool.Contract `json:"contract,omitempty"`
+	// Modules 模块职责图（2026-11-24 WP1）：派发门禁与子 Agent 注入的机器依据。
+	Modules []tool.ModuleAssignment `json:"modules,omitempty"`
 }
 
 // parentSpecRecord 是父 Agent spec 的结构化缓存（æ ¡éªåå±/å¥çº¦/éªæ¶å±çº§）：
@@ -6924,6 +7090,26 @@ func renderSpecPrefix(s specMirror) string {
 		b.WriteString("验收层级: ")
 		b.WriteString(strings.Join(s.VerifyLevels, "/"))
 		b.WriteByte('\n')
+	}
+	if len(s.Modules) > 0 {
+		b.WriteString("模块职责:\n")
+		for _, m := range s.Modules {
+			kind := string(m.Kind)
+			if kind == "" {
+				kind = string(tool.ResponsibilityVerticalModule)
+			}
+			fmt.Fprintf(&b, "  - %s (%s)", m.ModuleID, kind)
+			if m.ModuleName != "" {
+				fmt.Fprintf(&b, " %s", m.ModuleName)
+			}
+			if m.IntegrationOwnerAgentID != "" {
+				fmt.Fprintf(&b, " 集成主责=%s", m.IntegrationOwnerAgentID)
+			}
+			if m.ContractID != "" {
+				fmt.Fprintf(&b, " 契约=%s@r%d", m.ContractID, m.ContractRevision)
+			}
+			b.WriteByte('\n')
+		}
 	}
 	// 范围锚定：规范是父 Agent 的全局目标（常含多领域拆分与其他 Agent 职责），
 	// 你的执行范围以 task 正文为准。其他 Agent 的进度与你无关——不要等待、不要汇报、
@@ -7537,4 +7723,550 @@ func sessionIDFromAgentID(agentID string) string {
 		return agentID[:idx]
 	}
 	return agentID
+}
+
+// ---------------------------------------------------------------------------
+// 模块主责与横向拆分门禁（2026-11-24 WP1，原 module_gate.go 合并至此）
+// ---------------------------------------------------------------------------
+
+// module_gate.go 模块主责与横向拆分门禁（2026-11-24 改造方案 §6.2 / WP1）。
+//
+// 背景：事故会话把任务按"前端 Agent / 后端 Agent"横向拆分，没有任何 Agent 对
+// "按钮点下去到底能不能用"的完整结果负责；接口不一致要到最终测试才暴露。
+// 本文件在 Dispatcher 创建子 Agent 之前做机器门禁（不靠提示词自觉）：
+//
+//   - 同一 ModuleID 同时出现多个互相独立宣称完成的技术层 Agent → 拒绝/记录；
+//   - kind=horizontal_layer 缺 split_reason 或 integration_owner_agent_id → 拒绝/记录；
+//   - 模块依赖的模块既无 contract_id 也无显式 contract_exempt → 拒绝/记录；
+//   - 未声明 module_id 的派发按 legacy 记录（不假装满足新门禁），但放行——
+//     单模块小任务本来就不需要团队编排（§6.1）。
+//
+// 灰度：agent.module_responsibility_gate = off|shadow|enforce（默认 shadow）。
+// shadow 只记录本应拒绝的派发并打日志/回警告，不改变现有行为；enforce 真正拒派。
+
+// ModuleGateMode 门禁模式取值（与 internal/config.HarnessMode* 同值）。
+const (
+	ModuleGateOff     = "off"
+	ModuleGateShadow  = "shadow"
+	ModuleGateEnforce = "enforce"
+)
+
+// ModuleGateRejectedEvent 门禁拒绝/记录的统一日志前缀（审计与指标采集依据）。
+const ModuleGateRejectedEvent = "module.assignment.split_rejected"
+
+// moduleRecord 一个模块在本会话内的职责归属（进程内观测，重启按需由事件底账重建）。
+type moduleRecord struct {
+	ModuleID                string
+	ModuleName              string
+	Kind                    tool.ResponsibilityKind
+	OwnerAgentID            string
+	IntegrationOwnerAgentID string
+	ContractID              string
+	ContractRevision        uint64
+	ContractExempt          bool
+	SplitReason             string
+	// DispatchedAgentIDs 本模块历史上参与派发的 Agent（观测/诊断用）。
+	DispatchedAgentIDs []string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// sessionModuleRegistry 会话级模块职责登记表。
+type sessionModuleRegistry struct {
+	mu      sync.Mutex
+	modules map[string]*moduleRecord
+	// rejections 被门禁拒绝/本应拒绝的派发记录（shadow 期对拍误报用）。
+	rejections []moduleRejection
+}
+
+// moduleRejection 一次门禁判定结果（拒绝或本应拒绝）。
+type moduleRejection struct {
+	ModuleID string
+	AgentID  string
+	RoleID   string
+	Reason   string
+	At       time.Time
+	Enforced bool
+}
+
+// moduleArgs 是 call_sub_agent 的模块职责参数（全部可选：省略=legacy）。
+type moduleArgs struct {
+	ModuleID                string
+	ModuleName              string
+	Kind                    tool.ResponsibilityKind
+	OwnerAgentID            string
+	IntegrationOwnerAgentID string
+	SplitReason             string
+	ContractID              string
+	ContractRevision        uint64
+	ContractExempt          bool
+	ContractExemptReason    string
+	DependsOn               []string
+}
+
+// empty 判定是否未声明模块身份（legacy 派发）。
+func (a moduleArgs) empty() bool { return strings.TrimSpace(a.ModuleID) == "" }
+
+// parseModuleArgs 从 call_sub_agent args 解析模块职责参数。
+func parseModuleArgs(args map[string]any) moduleArgs {
+	getStr := func(k string) string {
+		s, _ := args[k].(string)
+		return strings.TrimSpace(s)
+	}
+	getBool := func(k string) bool {
+		v, ok := args[k].(bool)
+		return ok && v
+	}
+	a := moduleArgs{
+		ModuleID:                getStr("module_id"),
+		ModuleName:              getStr("module_name"),
+		Kind:                    tool.ResponsibilityKind(getStr("responsibility_kind")),
+		OwnerAgentID:            getStr("module_owner_agent_id"),
+		IntegrationOwnerAgentID: getStr("integration_owner_agent_id"),
+		SplitReason:             getStr("split_reason"),
+		ContractID:              getStr("contract_id"),
+		ContractRevision:        uint64(int64Arg(args, "contract_revision")),
+		ContractExempt:          getBool("contract_exempt"),
+		ContractExemptReason:    getStr("contract_exempt_reason"),
+		DependsOn:               parseStringList(args["depends_on_modules"]),
+	}
+	if a.Kind == "" {
+		a.Kind = tool.ResponsibilityVerticalModule
+	}
+	return a
+}
+
+// parseStringList 从 args 值提取字符串列表（兼容 []any / []string / 单字符串）。
+func parseStringList(v any) []string {
+	var out []string
+	add := func(s string) {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	switch vv := v.(type) {
+	case []string:
+		for _, s := range vv {
+			add(s)
+		}
+	case []any:
+		for _, x := range vv {
+			if s, ok := x.(string); ok {
+				add(s)
+			}
+		}
+	case string:
+		for _, part := range strings.Split(vv, ",") {
+			add(part)
+		}
+	}
+	return out
+}
+
+// moduleRegistryFor 取/建会话级模块登记表。
+func (d *Dispatcher) moduleRegistryFor(sessionID string) *sessionModuleRegistry {
+	if d == nil || sessionID == "" {
+		return nil
+	}
+	d.moduleMu.Lock()
+	defer d.moduleMu.Unlock()
+	if d.moduleRegs == nil {
+		d.moduleRegs = map[string]*sessionModuleRegistry{}
+	}
+	reg, ok := d.moduleRegs[sessionID]
+	if !ok {
+		reg = &sessionModuleRegistry{modules: map[string]*moduleRecord{}}
+		d.moduleRegs[sessionID] = reg
+	}
+	return reg
+}
+
+// WithModuleResponsibilityGate 注入门禁模式（bootstrap 按 config 注入；空=shadow）。
+func (d *Dispatcher) WithModuleResponsibilityGate(mode string) *Dispatcher {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ModuleGateOff:
+		d.moduleGateMode = ModuleGateOff
+	case ModuleGateEnforce:
+		d.moduleGateMode = ModuleGateEnforce
+	default:
+		d.moduleGateMode = ModuleGateShadow
+	}
+	return d
+}
+
+// WithContractService 注入版本化契约服务（WP2；nil=关闭契约问答持久化）。
+func (d *Dispatcher) WithContractService(svc *team.ContractService) *Dispatcher {
+	d.contracts = svc
+	return d
+}
+
+// WithContractQuestionGate 注入阻塞契约问答完成门模式：off|shadow|enforce。
+func (d *Dispatcher) WithContractQuestionGate(mode string) *Dispatcher {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off":
+		d.contractQuestionGate = "off"
+	case "enforce":
+		d.contractQuestionGate = "enforce"
+	default:
+		d.contractQuestionGate = "shadow"
+	}
+	return d
+}
+
+// ContractQuestionGateMode 返回当前完成门模式（诊断/测试用）。
+func (d *Dispatcher) ContractQuestionGateMode() string {
+	if d == nil || d.contractQuestionGate == "" {
+		return "shadow"
+	}
+	return d.contractQuestionGate
+}
+
+// ModuleGateMode 返回当前门禁模式（诊断/测试用）。
+func (d *Dispatcher) ModuleGateMode() string {
+	if d == nil || d.moduleGateMode == "" {
+		return ModuleGateShadow
+	}
+	return d.moduleGateMode
+}
+
+// HasModuleAssignments 会话是否已登记模块主责（模块交付完成门用：off 档
+// 只对模块交付追加"未经验收"，普通问答不打扰）。
+func (d *Dispatcher) HasModuleAssignments(sessionID string) bool {
+	if d == nil || sessionID == "" {
+		return false
+	}
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return false
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return len(reg.modules) > 0
+}
+
+// ModuleAssignments 返回会话内模块职责登记快照（HTTP 查询/测试用）。
+func (d *Dispatcher) ModuleAssignments(sessionID string) []moduleRecord {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	out := make([]moduleRecord, 0, len(reg.modules))
+	for _, r := range reg.modules {
+		cp := *r
+		cp.DispatchedAgentIDs = append([]string(nil), r.DispatchedAgentIDs...)
+		out = append(out, cp)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ModuleID < out[j].ModuleID })
+	return out
+}
+
+// ModuleRejections 返回会话内门禁拒绝/本应拒绝记录（shadow 期对拍误报用）。
+func (d *Dispatcher) ModuleRejections(sessionID string) []moduleRejection {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	out := make([]moduleRejection, len(reg.rejections))
+	copy(out, reg.rejections)
+	return out
+}
+
+// moduleGateDecision 一次派发前的门禁判定结果。
+type moduleGateDecision struct {
+	// Reject 非空 = 拒绝派发（仅 enforce 下生效；shadow 转为警告）。
+	Reject string
+	// Warn 放行时的结构化警告（回给父 Agent，让它修正任务图）。
+	Warn []string
+	// Args 解析后的模块参数（派发成功后登记用）。
+	Args moduleArgs
+	// SessionID 会话 ID（登记用）。
+	SessionID string
+}
+
+// checkModuleResponsibility 派发前的机器门禁（§6.2）。
+//
+// 只在明确声明了模块身份时才做严格判定；未声明（legacy）按观测记录放行——
+// 门禁要阻止的是"同模块多人各自宣称完成"，不是禁止单 Agent 小任务。
+func (d *Dispatcher) checkModuleResponsibility(ctx context.Context, parentID string, args map[string]any) moduleGateDecision {
+	dec := moduleGateDecision{Args: parseModuleArgs(args)}
+	if d == nil {
+		return dec
+	}
+	sid := tool.SessionIDFromContext(ctx)
+	if sid == "" {
+		if i := strings.Index(parentID, "/"); i > 0 {
+			sid = parentID[:i]
+		}
+	}
+	dec.SessionID = sid
+	mode := d.ModuleGateMode()
+	if mode == ModuleGateOff {
+		return dec
+	}
+	if dec.Args.empty() {
+		// legacy：记录观测（不伪造模块身份），放行。
+		d.recordModuleRejection(sid, "", parentID, "legacy: 未声明 module_id（单模块小任务允许；多模块协作必须声明）", mode == ModuleGateEnforce)
+		return dec
+	}
+	reg := d.moduleRegistryFor(sid)
+	if reg == nil {
+		return dec
+	}
+
+	var problems []string
+	if !tool.ValidResponsibilityKind(dec.Args.Kind) {
+		problems = append(problems, fmt.Sprintf("kind %q 非法", dec.Args.Kind))
+	}
+	if dec.Args.Kind == tool.ResponsibilityHorizontalLayer {
+		if dec.Args.SplitReason == "" {
+			problems = append(problems, "横向技术层拆分缺 split_reason（必须登记拆分理由）")
+		}
+		if dec.Args.IntegrationOwnerAgentID == "" {
+			problems = append(problems, "横向技术层拆分缺 integration_owner_agent_id（必须指定集成主责，否则没人对完整功能负责）")
+		} else if dec.Args.IntegrationOwnerAgentID == dec.Args.OwnerAgentID && dec.Args.OwnerAgentID != "" {
+			problems = append(problems, "integration_owner_agent_id 与 module_owner_agent_id 相同：集成主责不能由技术层实现者兼任")
+		}
+	}
+	reg.mu.Lock()
+	rec := reg.modules[dec.Args.ModuleID]
+	// 同模块已由别的 Agent 垂直承接，再来一个垂直主责 = 责任分裂。
+	if rec != nil && rec.OwnerAgentID != "" && dec.Args.Kind == tool.ResponsibilityVerticalModule {
+		if dec.Args.OwnerAgentID != "" && dec.Args.OwnerAgentID != rec.OwnerAgentID {
+			problems = append(problems, fmt.Sprintf("模块 %s 已有垂直主责 %s：同一模块不能有第二个独立垂直主责（横向例外必须声明 integration_owner_agent_id）",
+				dec.Args.ModuleID, rec.OwnerAgentID))
+		} else if dec.Args.OwnerAgentID == "" {
+			problems = append(problems, fmt.Sprintf("模块 %s 已有垂直主责 %s：新派发必须复用该主责（reuse），或改派 integration_only 承接集成",
+				dec.Args.ModuleID, rec.OwnerAgentID))
+		}
+	}
+	// 依赖模块必须有契约或显式豁免。
+	for _, dep := range dec.Args.DependsOn {
+		if dep == dec.Args.ModuleID {
+			problems = append(problems, fmt.Sprintf("模块 %s 依赖自身", dep))
+			continue
+		}
+		depRec, ok := reg.modules[dep]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("依赖模块 %s 尚未登记/未声明（无法确认契约是否对齐）", dep))
+			continue
+		}
+		if depRec.ContractID == "" && !depRec.ContractExempt {
+			problems = append(problems, fmt.Sprintf("依赖模块 %s 既无 contract_id 也未声明 contract_exempt（无契约依赖必须显式说明）", dep))
+		}
+	}
+	reg.mu.Unlock()
+
+	if len(problems) == 0 {
+		return dec
+	}
+	reason := ModuleGateRejectedEvent + ": " + strings.Join(problems, "；")
+	if mode == ModuleGateEnforce {
+		dec.Reject = "模块主责门禁拒绝派发：" + strings.Join(problems, "；") +
+			"。【修正】为同一功能模块指定唯一垂直主责；若确需横向拆分，声明 split_reason + integration_owner_agent_id 并让集成主责提交端到端完成证据；依赖模块补 contract_id 或 contract_exempt。"
+	}
+	dec.Warn = append(dec.Warn, "模块主责门禁（"+mode+"）："+strings.Join(problems, "；"))
+	d.recordModuleRejection(sid, dec.Args.ModuleID, parentID, reason, mode == ModuleGateEnforce)
+	return dec
+}
+
+// recordModuleRejection 记录一次门禁判定（shadow 与 enforce 都留底，便于对拍误报）。
+func (d *Dispatcher) recordModuleRejection(sessionID, moduleID, agentID, reason string, enforced bool) {
+	reg := d.moduleRegistryFor(sessionID)
+	if reg == nil {
+		return
+	}
+	reg.mu.Lock()
+	reg.rejections = append(reg.rejections, moduleRejection{
+		ModuleID: moduleID, AgentID: agentID, Reason: reason,
+		At: time.Now(), Enforced: enforced,
+	})
+	// 单会话保留最近 100 条，防长会话无界增长。
+	if len(reg.rejections) > 100 {
+		reg.rejections = reg.rejections[len(reg.rejections)-100:]
+	}
+	reg.mu.Unlock()
+	log.Printf("[module-gate] %s session=%s agent=%s module=%s enforced=%t reason=%s",
+		ModuleGateRejectedEvent, sessionID, agentID, moduleID, enforced, reason)
+}
+
+// confirmModuleAssignment 派发成功后登记模块归属：
+// vertical_module 的首个派发者成为该模块主责；horizontal_layer/integration_only 只登记参与关系。
+func (d *Dispatcher) confirmModuleAssignment(dec moduleGateDecision, roleID, subAgentID string) {
+	if d == nil || dec.Args.empty() || dec.SessionID == "" {
+		return
+	}
+	reg := d.moduleRegistryFor(dec.SessionID)
+	if reg == nil {
+		return
+	}
+	a := dec.Args
+	now := time.Now()
+	reg.mu.Lock()
+	rec := reg.modules[a.ModuleID]
+	if rec == nil {
+		rec = &moduleRecord{ModuleID: a.ModuleID, CreatedAt: now}
+		reg.modules[a.ModuleID] = rec
+	}
+	rec.ModuleName = a.ModuleName
+	rec.Kind = a.Kind
+	rec.IntegrationOwnerAgentID = a.IntegrationOwnerAgentID
+	rec.ContractID = a.ContractID
+	rec.ContractRevision = a.ContractRevision
+	rec.ContractExempt = a.ContractExempt
+	rec.SplitReason = a.SplitReason
+	rec.UpdatedAt = now
+	// 唯一垂直主责：声明了 owner 用声明值；否则首个垂直派发者成为主责。
+	if a.OwnerAgentID != "" && rec.OwnerAgentID == "" {
+		rec.OwnerAgentID = a.OwnerAgentID
+	}
+	if a.Kind == tool.ResponsibilityVerticalModule && rec.OwnerAgentID == "" {
+		rec.OwnerAgentID = subAgentID
+	}
+	rec.DispatchedAgentIDs = append(rec.DispatchedAgentIDs, subAgentID)
+	reg.mu.Unlock()
+	log.Printf("[module-gate] assignment session=%s module=%s kind=%s owner=%s integrator=%s agent=%s role=%s",
+		dec.SessionID, a.ModuleID, a.Kind, rec.OwnerAgentID, rec.IntegrationOwnerAgentID, subAgentID, roleID)
+}
+
+// moduleGateWarnText 把门禁警告合并进 call_sub_agent 的警告串。
+func moduleGateWarnText(dec moduleGateDecision) string {
+	if len(dec.Warn) == 0 {
+		return ""
+	}
+	return strings.Join(dec.Warn, "；")
+}
+
+// ---------------------------------------------------------------------------
+// 契约问答持久化（2026-11-24 WP2 §4.3）
+// ---------------------------------------------------------------------------
+
+// contractMsgMeta send_message 的契约元数据（嵌套 contract 对象或平铺参数）。
+type contractMsgMeta struct {
+	ContractID string
+	ModuleID   string
+	Topic      string
+	Revision   uint64
+	Blocking   bool
+	RequiredAt string
+}
+
+// parseContractMsgMeta 解析 send_message 的契约问答元数据。
+// 支持两种形态：args["contract"] = {contract_id, module_id, revision, topic, blocking,
+// required_at}，或平铺的 contract_id/resolves_revision 等键（兼容手写调用）。
+func parseContractMsgMeta(args map[string]any) contractMsgMeta {
+	getStr := func(v any) string {
+		s, _ := v.(string)
+		return strings.TrimSpace(s)
+	}
+	var meta contractMsgMeta
+	if m, ok := args["contract"].(map[string]any); ok {
+		meta.ContractID = getStr(m["contract_id"])
+		meta.ModuleID = getStr(m["module_id"])
+		meta.Topic = getStr(m["topic"])
+		meta.Revision = uint64(int64Arg(m, "revision"))
+		if b, ok := m["blocking"].(bool); ok {
+			meta.Blocking = b
+		}
+		meta.RequiredAt = getStr(m["required_at"])
+	} else if raw, ok := args["contract"].(string); ok && strings.TrimSpace(raw) != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			meta.ContractID = getStr(m["contract_id"])
+			meta.ModuleID = getStr(m["module_id"])
+			meta.Topic = getStr(m["topic"])
+			meta.Revision = uint64(int64Arg(m, "revision"))
+			if b, ok := m["blocking"].(bool); ok {
+				meta.Blocking = b
+			}
+			meta.RequiredAt = getStr(m["required_at"])
+		}
+	}
+	if meta.ContractID == "" {
+		meta.ContractID = getStr(args["contract_id"])
+	}
+	if meta.ModuleID == "" {
+		meta.ModuleID = getStr(args["module_id"])
+	}
+	if meta.Topic == "" {
+		meta.Topic = getStr(args["contract_topic"])
+	}
+	if meta.Revision == 0 {
+		meta.Revision = uint64(int64Arg(args, "resolves_revision"))
+	}
+	if meta.RequiredAt == "" {
+		meta.RequiredAt = getStr(args["required_at"])
+	}
+	if b, ok := args["blocking"].(bool); ok {
+		meta.Blocking = b
+	}
+	return meta
+}
+
+// persistContractQuestion 持久化契约问答状态并返回给发送方的说明（空串=零行为）。
+//
+//   - request/escalate + contract_id → 登记 open 问题（blocking 由参数声明）；
+//   - reply + contract_id + resolves_revision → 按 revision 解决；revision 不匹配/缺失
+//     → stale_archived / missing_revision（旧答复不得解决当前问题）；
+//   - 无 contract_id → 完全不介入（普通消息零行为变化）。
+func (d *Dispatcher) persistContractQuestion(ctx context.Context, fromID, toID, replyTo, msgID, threadID string,
+	msgType mailbox.MessageType, subject, body string, args map[string]any) string {
+	if d == nil || d.contracts == nil {
+		return ""
+	}
+	meta := parseContractMsgMeta(args)
+	if meta.ContractID == "" {
+		return ""
+	}
+	sid := sessionIDFromAgentID(fromID)
+	if sid == "" {
+		return ""
+	}
+	switch msgType {
+	case mailbox.MsgRequest, mailbox.MsgEscalate:
+		topic := meta.Topic
+		if topic == "" {
+			topic = subject
+		}
+		q := &team.ContractQuestion{
+			SessionID: sid, ContractID: meta.ContractID, ModuleID: meta.ModuleID,
+			Revision: meta.Revision, Topic: topic, Blocking: meta.Blocking,
+			RequiredAt: meta.RequiredAt, State: team.QuestionOpen,
+			AskedBy: fromID, AskedTo: toID, MessageID: msgID, ThreadID: threadID,
+		}
+		if _, err := d.contracts.AskQuestion(ctx, q); err != nil {
+			log.Printf("[contract] persist question failed: session=%s contract=%s err=%v", sid, meta.ContractID, err)
+			return ""
+		}
+		blockingWord := "非阻塞"
+		if meta.Blocking {
+			blockingWord = "阻塞"
+		}
+		return fmt.Sprintf("\n【契约问答】已登记%s问题（contract=%s r%d topic=%s）：未解决前依赖任务保持 blocked_contract，超时升级、不会自动通过。",
+			blockingWord, meta.ContractID, meta.Revision, textutil.TruncateRunes(topic, 60, "…"))
+	case mailbox.MsgReply:
+		if replyTo == "" {
+			return ""
+		}
+		q, state, err := d.contracts.AnswerQuestion(ctx, sid, replyTo, meta.Revision, body)
+		if err != nil {
+			log.Printf("[contract] answer question failed: session=%s msg=%s err=%v", sid, replyTo, err)
+			return ""
+		}
+		switch state {
+		case "missing_revision":
+			return "\n【契约问答】答复缺 resolves_revision（contract.revision）：旧版本/无版本回复不能解决当前问题，本条只作普通回复，问题仍为 open。"
+		case team.QuestionStaleReply:
+			return fmt.Sprintf("\n【契约问答】答复基于旧 revision（答复=%d，问题=%d）：只归档、不解决当前问题（契约已变更需按新版本重新对齐）。",
+				meta.Revision, q.Revision)
+		case team.QuestionAnswered:
+			return "\n【契约问答】已记录答复（问题进入 answered）：模块主责确认答复可用后再标记 resolved。"
+		case team.QuestionResolved:
+			return "\n【契约问答】非阻塞问题已解决。"
+		}
+	}
+	return ""
 }

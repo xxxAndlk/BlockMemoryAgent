@@ -16,17 +16,22 @@ import (
 	"github.com/gin-gonic/gin" // Gin Web 框架（测试路由）
 
 	"github.com/blockmemory/agent/backend/internal/agent"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // modelManagerStub 最小 ModelManager 桩：记录切换/新增调用，返回固定目录。
 type modelManagerStub struct {
-	switched  []string
-	switchErr error
-	added     []types.ModelEntry
-	addErr    error
-	models    []agent.ModelEntryView
-	roles     []agent.RoleModelStatus
+	switched     []string
+	switchErr    error
+	added        []types.ModelEntry
+	addErr       error
+	updated      []types.ModelEntry
+	applied      []string
+	applyErr     error
+	applyResults []model.RoleApplyResult
+	models       []agent.ModelEntryView
+	roles        []agent.RoleModelStatus
 }
 
 func (m *modelManagerStub) ListModels(ctx context.Context) (*agent.ModelCatalog, error) {
@@ -49,6 +54,22 @@ func (m *modelManagerStub) AddModelEntry(entry types.ModelEntry) error {
 	return nil
 }
 
+func (m *modelManagerStub) UpdateModelEntry(entry types.ModelEntry) error {
+	if m.addErr != nil {
+		return m.addErr
+	}
+	m.updated = append(m.updated, entry)
+	return nil
+}
+
+func (m *modelManagerStub) ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]model.RoleApplyResult, error) {
+	if m.applyErr != nil {
+		return nil, m.applyErr
+	}
+	m.applied = append(m.applied, modelID+"→"+thinking)
+	return m.applyResults, nil
+}
+
 func newModelTestRouter(h *APIHandler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -56,6 +77,8 @@ func newModelTestRouter(h *APIHandler) *gin.Engine {
 	r.GET("/api/models", h.ListModelsHandler)
 	r.POST("/api/models/switch", h.SwitchModelHandler)
 	r.POST("/api/models", h.AddModelHandler)
+	r.PUT("/api/models/:id", h.UpdateModelHandler)
+	r.POST("/api/models/apply-all", h.ApplyModelToAllHandler)
 	return r
 }
 
@@ -195,6 +218,107 @@ func TestModelAPIAddModel(t *testing.T) {
 type mockSwitchErr struct{}
 
 func (*mockSwitchErr) Error() string { return "probe failed" }
+
+// TestModelAPIUpdateModel 验证编辑条目：id 走路径、thinking_levels 过滤非法值、
+// 缺 provider/model 400、上游错误（如 id 不存在）透传 400。
+func TestModelAPIUpdateModel(t *testing.T) {
+	mgr := &modelManagerStub{}
+	api := NewAPIHandler(nil)
+	api.SetModelManager(mgr)
+	r := newModelTestRouter(api)
+
+	req := httptest.NewRequest(http.MethodPut, "/api/models/glm-flash",
+		strings.NewReader(`{"provider":"openai-chat","model":"glm-5.3","base_url":"http://b2","thinking_levels":["off","high","bogus","off"],"description":"d"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(mgr.updated) != 1 {
+		t.Fatalf("updated = %+v", mgr.updated)
+	}
+	e := mgr.updated[0]
+	if e.ID != "glm-flash" || e.Provider != "openai-chat" || e.Model != "glm-5.3" || e.BaseURL != "http://b2" || e.Description != "d" {
+		t.Fatalf("update 字段错误: %+v", e)
+	}
+	// 非法档位被过滤、重复去重，保持声明顺序。
+	if len(e.ThinkingLevels) != 2 || e.ThinkingLevels[0] != "off" || e.ThinkingLevels[1] != "high" {
+		t.Fatalf("thinking_levels 过滤错误: %v", e.ThinkingLevels)
+	}
+	// api_key 留空原样传给工厂（保留旧值的语义在 ModelFactory.UpdateModel 内）。
+	if e.APIKey != "" {
+		t.Fatalf("api_key 应原样空传: %+v", e.APIKey)
+	}
+
+	// 缺 provider → 400。
+	req = httptest.NewRequest(http.MethodPut, "/api/models/glm-flash", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing provider 应 400，got %d", rec.Code)
+	}
+	// 上游错误（id 不存在）→ 400。
+	mgr.addErr = &mockSwitchErr{}
+	req = httptest.NewRequest(http.MethodPut, "/api/models/none", strings.NewReader(`{"provider":"p","model":"m"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("update error 应 400，got %d", rec.Code)
+	}
+}
+
+// TestModelAPIApplyAll 验证一键全局应用：正常返回逐角色结果、非法思考档 400、
+// 缺 model_id 400、探测失败（上游错误）400。
+func TestModelAPIApplyAll(t *testing.T) {
+	mgr := &modelManagerStub{
+		applyResults: []model.RoleApplyResult{
+			{RoleID: "meta", Status: "ok"},
+			{RoleID: "domain", Status: "ok"},
+			{RoleID: "k3-only", Status: "skipped", Error: "不在该模型的可选角色白名单"},
+		},
+	}
+	api := NewAPIHandler(nil)
+	api.SetModelManager(mgr)
+	r := newModelTestRouter(api)
+
+	rec := postJSON(t, r, "/api/models/apply-all", `{"model_id":"glm-flash","thinking":"medium"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply-all: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(mgr.applied) != 1 || mgr.applied[0] != "glm-flash→medium" {
+		t.Fatalf("applied = %v", mgr.applied)
+	}
+	var resp struct {
+		Status  string                 `json:"status"`
+		Results []model.RoleApplyResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("apply-all json: %v", err)
+	}
+	if resp.Status != "ok" || len(resp.Results) != 3 || resp.Results[2].Status != "skipped" {
+		t.Fatalf("apply-all 结果错误: %+v", resp)
+	}
+
+	// 非法思考档 → 400。
+	rec = postJSON(t, r, "/api/models/apply-all", `{"model_id":"glm-flash","thinking":"extreme"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid thinking 应 400，got %d", rec.Code)
+	}
+	// 缺 model_id → 400。
+	rec = postJSON(t, r, "/api/models/apply-all", `{"thinking":"low"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing model_id 应 400，got %d", rec.Code)
+	}
+	// 探测失败（fail-closed）→ 400。
+	mgr.applyErr = &mockSwitchErr{}
+	rec = postJSON(t, r, "/api/models/apply-all", `{"model_id":"glm-flash"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("apply-all error 应 400，got %d", rec.Code)
+	}
+}
 
 // TestModelAPIWithoutManager 未注入能力时 503。
 func TestModelAPIWithoutManager(t *testing.T) {

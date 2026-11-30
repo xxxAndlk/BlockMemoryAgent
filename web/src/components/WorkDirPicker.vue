@@ -153,83 +153,113 @@ function onCommand(cmd: { kind: string; dir?: string }) {
 </script>
 
 <template>
-  <div class="workdir-picker flex items-center gap-2 min-w-0">
-    <span class="font-mono text-xs truncate min-w-0 flex-1 text-ink-2"
-          :class="hasValue ? '' : 'text-ink-3'"
-          :title="modelValue || display">{{ display }}</span>
-    <!-- 主入口：已有目录下拉（复用旧目录是常态），浏览/手输收在菜单里 -->
-    <el-dropdown trigger="click" class="shrink-0" @command="onCommand">
-      <el-button size="small" type="primary" plain :loading="picking" class="shrink-0">
-        {{ picking ? '选择中…' : '选择目录' }}<el-icon class="ml-1"><ArrowDown /></el-icon>
-      </el-button>
+  <div class="workdir-picker">
+    <!-- 单一大入口：名称与路径同属一个点击目标，避免“路径文本 + 小按钮”的拼搭感。 -->
+    <el-dropdown trigger="click" popper-class="workdir-popper" @command="onCommand">
+      <button type="button" class="workdir-trigger" :class="{ 'has-value': hasValue }" :disabled="picking">
+        <span class="trigger-icon">
+          <el-icon v-if="picking" class="animate-spin"><Loading /></el-icon>
+          <el-icon v-else><FolderOpened /></el-icon>
+        </span>
+        <span class="trigger-copy">
+          <span class="trigger-title">{{ picking ? '正在打开系统选择器…' : (hasValue ? dirBaseName(modelValue) : display) }}</span>
+          <span class="trigger-subtitle">{{ hasValue ? modelValue : '选择已有目录，或浏览本机文件夹' }}</span>
+        </span>
+        <el-icon class="trigger-arrow"><ArrowDown /></el-icon>
+      </button>
       <template #dropdown>
         <el-dropdown-menu class="workdir-menu">
+          <div v-if="existing?.length" class="menu-section-label">已有工作目录</div>
           <el-dropdown-item v-for="d in existing || []" :key="d"
                             :command="{ kind: 'dir', dir: d }" :title="d">
             <span class="dd-item">
-              <el-icon v-if="sameDir(d, modelValue)" class="text-primary shrink-0"><Check /></el-icon>
-              <span class="dd-name" :class="sameDir(d, modelValue) ? 'text-primary font-bold' : ''">{{ dirBaseName(d) }}</span>
-              <span class="dd-path">{{ d }}</span>
+              <span class="dd-folder"><el-icon><Folder /></el-icon></span>
+              <span class="dd-copy">
+                <span class="dd-name">{{ dirBaseName(d) }}</span>
+                <span class="dd-path">{{ d }}</span>
+              </span>
+              <el-icon v-if="sameDir(d, modelValue)" class="dd-check"><Check /></el-icon>
             </span>
           </el-dropdown-item>
           <el-dropdown-item :command="{ kind: 'browse' }" :divided="!!existing?.length">
-            <el-icon><FolderOpened /></el-icon>浏览其它目录…
+            <span class="menu-action"><el-icon><FolderOpened /></el-icon><span><b>浏览其它目录</b><small>使用系统目录选择器</small></span></span>
           </el-dropdown-item>
           <el-dropdown-item :command="{ kind: 'manual' }">
-            <el-icon><EditPen /></el-icon>手动输入路径…
+            <span class="menu-action"><el-icon><EditPen /></el-icon><span><b>手动输入路径</b><small>粘贴完整路径并逐级浏览</small></span></span>
           </el-dropdown-item>
           <el-dropdown-item v-if="hasValue" :command="{ kind: 'default' }">
-            <el-icon><Refresh /></el-icon>使用默认目录
+            <span class="menu-action"><el-icon><Refresh /></el-icon><span><b>使用默认目录</b><small>清除当前目录选择</small></span></span>
           </el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>
 
-    <el-dialog v-model="open" title="选择工作目录（网页版）" width="560px" append-to-body>
-      <!-- 面包屑：任意祖先层可点击直达 -->
-      <div class="crumbs" :title="current">
-        <template v-for="(c, i) in crumbs" :key="c.path">
-          <span v-if="i > 0" class="sep">›</span>
-          <button class="crumb" @click="load(c.path)">{{ c.label }}</button>
-        </template>
-        <span v-if="!crumbs.length" class="text-ink-3 text-xs">选择盘符 / 根目录</span>
-        <el-icon v-if="loading" class="ml-2 animate-spin text-ink-3"><Loading /></el-icon>
-      </div>
+    <el-dialog v-model="open" class="workdir-dialog" width="640px" top="8vh" append-to-body>
+      <template #header>
+        <div class="dialog-heading">
+          <span class="dialog-heading-icon"><el-icon><FolderOpened /></el-icon></span>
+          <div>
+            <div class="dialog-title">选择工作目录</div>
+            <div class="dialog-subtitle">选择已有目录，或浏览本机文件夹</div>
+          </div>
+        </div>
+      </template>
 
-      <!-- 手输 / 粘贴路径 -->
-      <div class="manual">
-        <el-input v-model="manual" size="small" placeholder="或直接输入/粘贴完整路径"
-                  @keyup.enter="goManual">
-          <template #append><el-button size="small" @click="goManual">转到</el-button></template>
+      <div class="picker-section">
+        <div class="section-label">完整路径</div>
+        <el-input v-model="manual" placeholder="输入或粘贴路径，例如 D:\data\project" clearable @keyup.enter="goManual">
+          <template #prefix><el-icon><EditPen /></el-icon></template>
+          <template #append><el-button @click="goManual">转到</el-button></template>
         </el-input>
       </div>
 
-      <!-- 已有工作目录：多会话共用同目录的主路径 -->
-      <div v-if="existing?.length" class="recent">
-        <div class="recent-title">已有工作目录</div>
-        <div class="recent-list">
-          <button v-for="d in existing" :key="d" class="recent-item font-mono" :title="d"
-                  @click="pickExisting(d)">{{ d }}</button>
+      <div class="picker-section">
+        <div class="section-label">当前位置</div>
+        <div class="crumbs" :title="current">
+          <template v-for="(c, i) in crumbs" :key="c.path">
+            <span v-if="i > 0" class="sep">›</span>
+            <button type="button" class="crumb" @click="load(c.path)">{{ c.label }}</button>
+          </template>
+          <span v-if="!crumbs.length" class="crumb-placeholder">选择盘符 / 根目录</span>
+          <el-icon v-if="loading" class="ml-2 animate-spin text-ink-3"><Loading /></el-icon>
         </div>
       </div>
 
-      <!-- 子目录列表：单击选中、双击进入 -->
-      <el-scrollbar max-height="300px">
-        <div v-for="d in dirs" :key="d.path" class="dir-item" :class="{ active: pick === d.path }"
-             :title="d.path" @dblclick="load(d.path)" @click="pick = d.path">{{ d.name }}</div>
-        <el-empty v-if="!dirs.length && !loading" description="无子目录" :image-size="40" />
-      </el-scrollbar>
+      <div v-if="existing?.length" class="picker-section">
+        <div class="section-label">快速选择</div>
+        <div class="recent-list">
+          <button v-for="d in existing" :key="d" type="button" class="recent-item" :title="d" @click="pickExisting(d)">
+            <el-icon><Folder /></el-icon>
+            <span class="recent-copy"><b>{{ dirBaseName(d) }}</b><small>{{ d }}</small></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="picker-section directory-browser">
+        <div class="section-label browser-label">
+          <span>子目录</span><span class="section-hint">单击选中，双击进入</span>
+        </div>
+        <el-scrollbar max-height="280px">
+          <button v-for="d in dirs" :key="d.path" type="button" class="dir-item" :class="{ active: pick === d.path }"
+                  :title="d.path" @dblclick="load(d.path)" @click="pick = d.path">
+            <el-icon><Folder /></el-icon>
+            <span class="dir-copy"><b>{{ d.name }}</b><small>{{ d.path }}</small></span>
+            <el-icon v-if="pick === d.path" class="dir-selected"><Check /></el-icon>
+          </button>
+          <el-empty v-if="!dirs.length && !loading" description="此目录没有子目录" :image-size="48" />
+        </el-scrollbar>
+      </div>
 
       <template #footer>
         <div class="footer">
-          <el-button v-if="hasValue" size="small" text class="!text-ink-3" @click="useDefault">
-            使用默认目录
-          </el-button>
-          <span class="flex-1"></span>
-          <el-button @click="open = false">取消</el-button>
-          <el-button type="primary" :disabled="!effective" :title="effective" @click="confirm">
-            选定{{ effective ? '：' + effective : '' }}
-          </el-button>
+          <div class="footer-target" :title="effective">
+            <span>将选择</span><b>{{ effective || '尚未选择目录' }}</b>
+          </div>
+          <div class="footer-actions">
+            <el-button v-if="hasValue" text @click="useDefault">使用默认目录</el-button>
+            <el-button @click="open = false">取消</el-button>
+            <el-button type="primary" :disabled="!effective" @click="confirm">选定目录</el-button>
+          </div>
         </div>
       </template>
     </el-dialog>
@@ -237,66 +267,133 @@ function onCommand(cmd: { kind: string; dir?: string }) {
 </template>
 
 <style scoped>
-.crumbs {
+.workdir-picker { min-width: 0; width: 100%; }
+.workdir-trigger {
+  width: 100%;
+  min-height: 58px;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--bma-border);
+  border-radius: 10px;
+  background: var(--bma-card);
+  color: var(--bma-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.workdir-trigger:hover { border-color: var(--bma-primary); box-shadow: 0 0 0 3px var(--bma-primary-soft); }
+.workdir-trigger:focus-visible,
+.recent-item:focus-visible,
+.dir-item:focus-visible,
+.crumb:focus-visible { outline: 2px solid var(--bma-primary); outline-offset: 2px; }
+.workdir-trigger:disabled { cursor: wait; opacity: .72; }
+.trigger-icon {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--bma-primary-soft);
+  color: var(--bma-primary);
+  font-size: 17px;
+}
+.trigger-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.trigger-title { font-size: 13px; line-height: 1.25; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trigger-subtitle { color: var(--bma-text-3); font-size: 11px; line-height: 1.25; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trigger-arrow { flex-shrink: 0; color: var(--bma-text-3); }
+.picker-section { margin-bottom: 18px; }
+.picker-section:last-child { margin-bottom: 0; }
+.section-label { margin-bottom: 8px; color: var(--bma-text-2); font-size: 12px; font-weight: 650; }
+.section-hint { color: var(--bma-text-3); font-size: 11px; font-weight: 400; }
+.browser-label { display: flex; align-items: center; justify-content: space-between; }
+.crumbs {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
   overflow-x: auto;
   white-space: nowrap;
-  margin-bottom: 8px;
-  padding-bottom: 2px;
+  padding: 6px 10px;
+  border: 1px solid var(--bma-border);
+  border-radius: 8px;
+  background: var(--bma-page);
   font-size: 12px;
 }
-.crumb {
-  color: var(--el-color-primary);
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 1px 3px;
-  border-radius: 3px;
-}
-.crumb:hover { background: var(--el-fill-color-light); }
-.sep { color: var(--el-text-color-placeholder); }
-.manual { margin-bottom: 8px; }
-.recent { margin-bottom: 8px; }
-.recent-title { font-size: 11px; color: var(--el-text-color-secondary); margin-bottom: 4px; }
-.recent-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.crumb { color: var(--bma-primary); background: none; border: none; cursor: pointer; padding: 3px 5px; border-radius: 4px; }
+.crumb:hover { background: var(--bma-primary-soft); }
+.crumb-placeholder, .sep { color: var(--bma-text-3); }
+.recent-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .recent-item {
-  font-size: 11px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 6px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 4px;
-  background: none;
-  cursor: pointer;
-}
-.recent-item:hover { border-color: var(--el-color-primary); color: var(--el-color-primary); }
-/* 下拉项：目录名 + 灰色全路径（同一目录名的不同盘符要能分辨） */
-.workdir-menu :deep(.el-dropdown-menu__item) {
-  padding: 0;
-}
-.dd-item {
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
+  padding: 10px;
+  border: 1px solid var(--bma-border);
+  border-radius: 9px;
+  background: var(--bma-card);
+  color: var(--bma-text-2);
+  text-align: left;
+  cursor: pointer;
+}
+.recent-item:hover { border-color: var(--bma-primary); color: var(--bma-primary); background: var(--bma-primary-soft); }
+.recent-copy, .dir-copy { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 3px; }
+.recent-copy b, .dir-copy b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bma-text); font-size: 12px; font-weight: 600; }
+.recent-copy small, .dir-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bma-text-3); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.directory-browser { padding: 12px; border: 1px solid var(--bma-border); border-radius: 10px; background: var(--bma-page); }
+.dir-item {
   width: 100%;
-  max-width: 380px;
-  padding: 5px 12px;
-  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--bma-text-2);
+  text-align: left;
+  cursor: pointer;
 }
-.dd-name { flex-shrink: 0; }
-.dd-path {
-  color: var(--el-text-color-placeholder);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.dir-item:hover { background: var(--bma-card); }
+.dir-item.active { border-color: var(--bma-primary); background: var(--bma-primary-soft); color: var(--bma-primary); }
+.dir-selected { flex-shrink: 0; color: var(--bma-primary); }
+.footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.footer-target { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.footer-target span { color: var(--bma-text-3); font-size: 10px; }
+.footer-target b { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bma-text-2); font-size: 11px; font-weight: 500; }
+.footer-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.dd-item { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 3px 0; }
+.dd-folder { width: 30px; height: 30px; display: grid; place-items: center; flex-shrink: 0; border-radius: 8px; background: var(--bma-primary-soft); color: var(--bma-primary); }
+.dd-copy { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 2px; }
+.dd-name { color: var(--bma-text); font-size: 12px; font-weight: 600; }
+.dd-path { color: var(--bma-text-3); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-check { flex-shrink: 0; color: var(--bma-primary); }
+.menu-action { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
+.menu-action > .el-icon { color: var(--bma-text-2); font-size: 16px; }
+.menu-action > span { display: flex; flex-direction: column; gap: 2px; }
+.menu-action b { color: var(--bma-text); font-size: 12px; font-weight: 600; }
+.menu-action small { color: var(--bma-text-3); font-size: 10px; }
+:global(.workdir-popper) { min-width: 360px; max-width: min(440px, calc(100vw - 24px)); border-radius: 12px; box-shadow: 0 12px 36px rgba(15, 23, 42, .14); }
+:global(.workdir-popper .el-dropdown-menu) { padding: 8px; }
+:global(.workdir-popper .el-dropdown-menu__item) { min-height: 48px; padding: 6px 10px; border-radius: 8px; line-height: 1.3; }
+:global(.workdir-popper .el-dropdown-menu__item:hover) { background: var(--bma-primary-soft); }
+:global(.workdir-popper .menu-section-label) { padding: 4px 10px 7px; color: var(--bma-text-3); font-size: 10px; font-weight: 600; }
+:global(.workdir-dialog) { max-width: calc(100vw - 32px); border-radius: 16px; overflow: hidden; box-shadow: 0 24px 64px rgba(15, 23, 42, .18); }
+:global(.workdir-dialog .el-dialog__header) { margin: 0; padding: 20px 24px; border-bottom: 1px solid var(--bma-border); }
+:global(.workdir-dialog .el-dialog__body) { max-height: calc(84vh - 150px); overflow-y: auto; padding: 22px 24px; color: var(--bma-text); }
+:global(.workdir-dialog .el-dialog__footer) { padding: 14px 24px; border-top: 1px solid var(--bma-border); background: var(--bma-page); }
+:global(.workdir-dialog .el-input__wrapper) { min-height: 40px; border-radius: 8px; }
+.dialog-heading { display: flex; align-items: center; gap: 12px; }
+.dialog-heading-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--bma-primary-soft); color: var(--bma-primary); font-size: 19px; }
+.dialog-title { color: var(--bma-text); font-size: 17px; font-weight: 700; }
+.dialog-subtitle { margin-top: 3px; color: var(--bma-text-3); font-size: 11px; }
+@media (max-width: 640px) {
+  .recent-list { grid-template-columns: 1fr; }
+  .footer { align-items: flex-end; }
+  .footer-target { display: none; }
+  .footer-actions { width: 100%; justify-content: flex-end; }
 }
-.dir-item { padding: 4px 8px; cursor: pointer; border-radius: 4px; }
-.dir-item:hover { background: var(--el-fill-color-light); }
-.dir-item.active { background: var(--el-color-primary-light-8); }
-.footer { display: flex; align-items: center; }
 </style>

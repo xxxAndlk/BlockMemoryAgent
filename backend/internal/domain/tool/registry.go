@@ -4,6 +4,7 @@ package tool
 import (
 	"context"       // context 用于传递上下文与取消信号
 	"encoding/json" // json 用于动态工具兜底的入参反序列化
+	"errors"        // errors 用于构造含相近工具建议的错误
 	"fmt"           // fmt 用于格式化错误信息
 	"log"           // log 用于记录拦截/失败等不影响主流程的可观测事件
 	"os"            // os 用于 stat 文件 mtime（读取状态追踪）
@@ -187,6 +188,8 @@ type Registry struct {
 	// resolve → authorize → checkpoint → execute → observe → verify → commit/rollback。
 	// nil（默认）= 未启用，零开销（off 模式等价）。bootstrap 按 agent.action_transaction_mode 注入。
 	actionPipeline *ActionPipeline
+	// gui 浏览器/桌面执行控制：路由、无进展熔断、人工接管与任务级上限。
+	gui *guiRunController
 }
 
 // NewBuiltinRegistry 创建一个已注册所有默认工具的 Registry 实例。
@@ -213,6 +216,7 @@ func NewBuiltinRegistry(workDir string, cfg *config.AgentConfig, progress Progre
 		fileMap:           newFileMapTracker(),
 		forgeScopes:       make(map[string]string),
 		productionWorkDir: "",
+		gui:               newGUIRunController(),
 	}
 	if cfg != nil {
 		r.productionWorkDir = cfg.ProductionWorkDir
@@ -710,7 +714,11 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 	t, ok := r.tools[name]
 	r.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("unknown tool: %s", name)
+		message := fmt.Sprintf("unknown tool: %s", name)
+		if suggestions := r.suggestVisibleTools(name, RoleIDFromContext(ctx)); len(suggestions) > 0 {
+			message += "；相近可用工具: " + strings.Join(suggestions, ", ")
+		}
+		return nil, errors.New(message)
 	}
 
 	// 将参数序列化为 JSON 字符串，忽略错误（参数可能为空）。
@@ -734,6 +742,17 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 				return result, nil
 			}
 		}
+	}
+
+	// GUI 确定性路由与执行上限：在真实副作用发生前拦截错误通道、重复导航和
+	// 人工接管期间的后续动作。拒绝作为普通工具结果回灌，模型可立即换正确工具。
+	if guiResult, guiErr := r.beforeGUI(ctx, name, args); guiResult != nil || guiErr != nil {
+		if guiResult == nil {
+			guiResult = &Result{Tool: name, Error: guiErr.Error(), Category: ResultCategoryExecutionFailed}
+		}
+		r.fillResult(ctx, guiResult, args)
+		r.emitResult(ctx, guiResult)
+		return guiResult, guiErr
 	}
 
 	// ReadFile 连读检测：重读不再拦截（每次直返磁盘最新内容，天然无脏数据，
@@ -831,6 +850,14 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 		})
 	} else {
 		result = t.Execute(ctx, args)
+	}
+
+	// 工具已返回后才判定真实界面进展。no_visible_change/unverified 不算产出；
+	// 登录/CAPTCHA/Cloudflare 等挑战复用 ask_user 等待用户接管，恢复后先重新观察。
+	if guiErr := r.afterGUI(ctx, name, args, result); guiErr != nil {
+		r.fillResult(ctx, result, args)
+		r.emitResult(ctx, result)
+		return result, guiErr
 	}
 
 	// ReadFile 成功读取后：连续第 2 次相同参数调用时附上翻页提醒（内容直返，不拦截）；
@@ -1237,10 +1264,15 @@ func (r *Registry) ResetReadHistory(sessionID string) {
 		return
 	}
 	r.readMu.Lock()
-	defer r.readMu.Unlock()
 	delete(r.lastReadKey, sessionID)
 	delete(r.sameReadCount, sessionID)
 	delete(r.fileReadMtime, sessionID)
+	r.readMu.Unlock()
+	// 新用户消息开启新任务回合：清理重复动作/导航/步数计数；ask_user 答复走
+	// 专门答复通道，不经过这里，因此人工接管后的“先重新观察”约束不会被误清。
+	if r.gui != nil {
+		r.gui.reset(sessionID)
+	}
 }
 
 // 供外部框架（如 blades）动态发现和调用工具。

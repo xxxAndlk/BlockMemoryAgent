@@ -11,6 +11,7 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -77,7 +78,20 @@ func (s Status) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + s.String() + `"`), nil
 }
 
+// 子 Agent 系统触限后的处置状态。ContinuationDecision 只描述当前 CheckpointID，
+// 新检查点会原子替换旧批准，避免一次“继续”被重复消费。
+const (
+	ContinuationPending   = "pending"
+	ContinuationApproved  = "approved"
+	ContinuationStarting  = "starting"
+	ContinuationDiscarded = "discarded"
+	ContinuationCompleted = "completed"
+	ContinuationObsolete  = "obsolete"
+)
+
 // Node 是 Agent 树中的一个节点快照（值类型，外部不可变）。
+// TaskID/AttemptID 标识逻辑任务，RunID 标识一次执行切片；热驻槽复用时三者共同防止
+// 把上一个任务的暂停、消息或续跑批准错误地带入下一个任务。
 type Node struct {
 	ID       string    `json:"id"`
 	ParentID string    `json:"parent_id,omitempty"`
@@ -86,9 +100,187 @@ type Node struct {
 	Task     string    `json:"task,omitempty"`
 	Status   Status    `json:"status"`
 	Started  time.Time `json:"started"`
-	Finished  time.Time `json:"finished,omitzero"`
+	Finished time.Time `json:"finished,omitzero"`
 	Summary  string    `json:"summary,omitempty"`
 	Err      string    `json:"err,omitempty"`
+
+	TaskID                  string `json:"task_id,omitempty"`
+	AttemptID               string `json:"attempt_id,omitempty"`
+	RunID                   string `json:"run_id,omitempty"`
+	SlotEpoch               int64  `json:"slot_epoch,omitempty"`
+	ContinuationSeq         int    `json:"continuation_seq,omitempty"`
+	PauseCause              string `json:"pause_cause,omitempty"`
+	CheckpointID            string `json:"checkpoint_id,omitempty"`
+	ContinuationSourceRunID string `json:"continuation_source_run_id,omitempty"`
+	ContinuationDecision    string `json:"continuation_decision,omitempty"`
+	ContinuationReason      string `json:"continuation_reason,omitempty"`
+	DecisionBy              string `json:"decision_by,omitempty"`
+}
+
+// SetExecutionIdentity 设置当前执行切片身份。空 RunID 不被接受：没有执行身份时
+// 控制面宁可拒绝续跑，也不能退回按 Agent 名称猜测的模式。
+func (t *Tree) SetExecutionIdentity(id, taskID, attemptID, runID string, slotEpoch int64) (Node, error) {
+	t.mu.Lock()
+	node, ok := t.nodes[id]
+	if !ok {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s not found", id)
+	}
+	if runID == "" {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s run_id is required", id)
+	}
+	node.TaskID, node.AttemptID, node.RunID, node.SlotEpoch = taskID, attemptID, runID, slotEpoch
+	// 新任务/新执行代际不得继承旧检查点或旧批准；续跑序号保留用于审计。
+	node.CheckpointID, node.PauseCause = "", ""
+	node.ContinuationSourceRunID = ""
+	node.ContinuationDecision, node.ContinuationReason, node.DecisionBy = "", "", ""
+	snapshot := *node
+	t.mu.Unlock()
+	t.persistNode(snapshot)
+	return snapshot, nil
+}
+
+// SetContinuationRequest 原子登记系统触限检查点并等待直接父 Agent 决策。
+// 同一检查点重复登记幂等；不同检查点会使旧 starting/approved 立即失效。
+func (t *Tree) SetContinuationRequest(id, taskID, attemptID, runID, checkpointID, cause string, seq int) (Node, error) {
+	t.mu.Lock()
+	node, ok := t.nodes[id]
+	if !ok || node.Status != StatusPaused {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s is not paused", id)
+	}
+	if checkpointID == "" || runID == "" {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s checkpoint_id and run_id are required", id)
+	}
+	if node.CheckpointID == checkpointID && node.ContinuationDecision != "" {
+		snapshot := *node
+		t.mu.Unlock()
+		return snapshot, nil
+	}
+	node.TaskID, node.AttemptID, node.RunID = taskID, attemptID, runID
+	node.CheckpointID, node.PauseCause, node.ContinuationSeq = checkpointID, cause, seq
+	node.ContinuationSourceRunID = ""
+	node.ContinuationDecision = ContinuationPending
+	node.ContinuationReason = "meta_decision_required"
+	node.DecisionBy = ""
+	snapshot := *node
+	t.mu.Unlock()
+	t.persistNode(snapshot)
+	return snapshot, nil
+}
+
+// BeginContinuation 是唯一允许系统触限节点进入启动态的原子授权门。
+// expectedRunID 必须仍是暂停时的 run，返回的新 RunID 只供本次续跑使用。
+// bool=false 且 err=nil 表示相同授权已启动，调用方不得再次投递执行指令。
+func (t *Tree) BeginContinuation(id, parentID, checkpointID, expectedRunID, nextRunID, decisionBy, reason string) (Node, bool, error) {
+	t.mu.Lock()
+	node, ok := t.nodes[id]
+	if !ok {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s not found", id)
+	}
+	// 幂等分支也不能绕过父级和检查点校验。重复原始请求可携带批准前 source run，
+	// 受理后的重试可携带当前 approved run；其他 run 一律是过期执行切片。
+	if node.Status != StatusPaused {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s status is %s, want paused", id, node.Status)
+	}
+	if parentID == "" || parentID != node.ParentID {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s belongs to %s, caller %s is not its direct parent", id, node.ParentID, parentID)
+	}
+	if checkpointID == "" || checkpointID != node.CheckpointID {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s checkpoint is stale", id)
+	}
+	if node.ContinuationDecision == ContinuationStarting || node.ContinuationDecision == ContinuationApproved {
+		// starting 的重复请求不能二次投递；approved 是启动失败后的可重试占位，
+		// 必须复用已分配的 run/seq，而不是每重试一次就再制造一个执行代际。
+		if expectedRunID == "" || (expectedRunID != node.RunID && expectedRunID != node.ContinuationSourceRunID) {
+			t.mu.Unlock()
+			return Node{}, false, fmt.Errorf("agent %s run is stale", id)
+		}
+		started := node.ContinuationDecision == ContinuationApproved
+		if started {
+			node.ContinuationDecision = ContinuationStarting
+			node.ContinuationReason = reason
+			node.DecisionBy = decisionBy
+		}
+		snapshot := *node
+		t.mu.Unlock()
+		if started {
+			t.persistNode(snapshot)
+		}
+		return snapshot, started, nil
+	}
+	if expectedRunID == "" || expectedRunID != node.RunID {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s run is stale", id)
+	}
+	if nextRunID == "" || nextRunID == expectedRunID {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s next run_id must be new", id)
+	}
+	if node.ContinuationDecision != ContinuationPending {
+		t.mu.Unlock()
+		return Node{}, false, fmt.Errorf("agent %s continuation decision is %q", id, node.ContinuationDecision)
+	}
+	node.ContinuationSourceRunID = node.RunID
+	node.RunID = nextRunID
+	node.ContinuationSeq++
+	node.ContinuationDecision = ContinuationStarting
+	node.ContinuationReason = reason
+	node.DecisionBy = decisionBy
+	snapshot := *node
+	t.mu.Unlock()
+	t.persistNode(snapshot)
+	return snapshot, true, nil
+}
+
+// FailContinuationStart 在实际执行指令投递失败时释放 starting 占位；只允许相同
+// checkpoint/run 回滚，旧执行切片的失败不得覆盖新检查点。
+func (t *Tree) FailContinuationStart(id, checkpointID, runID string) {
+	t.mu.Lock()
+	node, ok := t.nodes[id]
+	if ok && node.Status == StatusPaused && node.CheckpointID == checkpointID && node.RunID == runID && node.ContinuationDecision == ContinuationStarting {
+		node.ContinuationDecision = ContinuationApproved
+	}
+	if !ok {
+		t.mu.Unlock()
+		return
+	}
+	snapshot := *node
+	t.mu.Unlock()
+	t.persistNode(snapshot)
+}
+
+// DiscardContinuation 记录父 Agent 放弃当前检查点的决定。真正的树取消、计数与
+// attempt/claim 收尾仍复用 cancel_agent 的统一终态出口。
+func (t *Tree) DiscardContinuation(id, parentID, checkpointID, expectedRunID, decisionBy, reason string) (Node, error) {
+	t.mu.Lock()
+	node, ok := t.nodes[id]
+	if !ok {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s not found", id)
+	}
+	if node.Status != StatusPaused || parentID == "" || parentID != node.ParentID ||
+		checkpointID == "" || checkpointID != node.CheckpointID || expectedRunID == "" || expectedRunID != node.RunID {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s continuation identity or parent is stale", id)
+	}
+	if node.ContinuationDecision == ContinuationStarting {
+		t.mu.Unlock()
+		return Node{}, fmt.Errorf("agent %s continuation already starting", id)
+	}
+	node.ContinuationDecision = ContinuationDiscarded
+	node.ContinuationReason = reason
+	node.DecisionBy = decisionBy
+	snapshot := *node
+	t.mu.Unlock()
+	t.persistNode(snapshot)
+	return snapshot, nil
 }
 
 // Tree 维护单个会话的 Agent 树权威状态。
@@ -99,10 +291,10 @@ type Node struct {
 // best-effort 调 SaveNode 写入 PG;TreeFor lazy init 时调 LoadNodes 恢复节点。
 // store 为 nil 时纯内存,与原行为一致(测试场景)。
 type Tree struct {
-	mu       sync.RWMutex
-	nodes    map[string]*Node
-	cancels  map[string]context.CancelFunc
-	store    TreeStore
+	mu        sync.RWMutex
+	nodes     map[string]*Node
+	cancels   map[string]context.CancelFunc
+	store     TreeStore
 	sessionID string
 }
 
@@ -110,9 +302,9 @@ type Tree struct {
 // sessionID 用于持久化时标识会话归属;store 为 nil 时 sessionID 可为空。
 func NewTree(sessionID string, store TreeStore) *Tree {
 	return &Tree{
-		nodes:    make(map[string]*Node),
-		cancels:  make(map[string]context.CancelFunc),
-		store:    store,
+		nodes:     make(map[string]*Node),
+		cancels:   make(map[string]context.CancelFunc),
+		store:     store,
 		sessionID: sessionID,
 	}
 }

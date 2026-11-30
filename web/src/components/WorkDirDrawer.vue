@@ -87,11 +87,30 @@ async function loadTester() {
 async function saveTester() {
   testerSaving.value = true
   try {
-    await saveTesterConfig(
+    const res = await saveTesterConfig(
       { mode: testerMode.value, auto_prompt: testerPrompt.value, max_rounds: testerRounds.value },
       dir.value || undefined,
     )
-    ElMessage.success('测试助手配置已保存')
+    // 2026-11-24 WP0 §9.3：保存不能只看 PUT 200——后端会重读核验并回传持久化事实。
+    if (!res.ok) {
+      throw new Error(res.error || '配置未能生效（后端运行态取消失败）')
+    }
+    // 前端二次核验：再 GET 一次，界面显示必须与实际持久化 mode 一致（C08）。
+    const persisted = await getTesterConfig(dir.value || undefined)
+    if (persisted.mode !== testerMode.value) {
+      testerMode.value = persisted.mode
+      testerPrompt.value = persisted.auto_prompt || ''
+      testerRounds.value = persisted.max_rounds || 2
+      throw new Error(`实际生效 mode=${persisted.mode}，与刚保存的设置不一致；已回显实际值`)
+    }
+    const cancelled = res.acceptance_cancelled || 0
+    if (res.mode === 'off') {
+      ElMessage.success(cancelled > 0
+        ? `测试助手已关闭：运行中的 ${cancelled} 个验收已取消，后续终答不再派发`
+        : '测试助手已关闭：后续终答不再派发验收')
+    } else {
+      ElMessage.success(`测试助手配置已保存（mode=${res.mode}${res.config_hash ? `，hash=${res.config_hash}` : ''}）`)
+    }
   } catch (e) {
     ElMessage.error('保存失败：' + (e instanceof Error ? e.message : String(e)))
   } finally {

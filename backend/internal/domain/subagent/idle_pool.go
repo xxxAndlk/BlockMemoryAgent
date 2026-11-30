@@ -37,6 +37,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/logger"
 	"github.com/blockmemory/agent/backend/internal/mailbox"
+	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/pkg/textutil"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
@@ -68,12 +69,14 @@ const (
 
 // domainOp 是发给 supervisor goroutine 的单条指令。
 type domainOp struct {
-	kind      domainOpKind
-	task      string             // opNewTask：任务正文（已拼前缀）
-	wallClock time.Duration      // opNewTask：本次派发级墙钟
-	resumeMsg string             // opResume：续跑输入（默认"继续"）
-	images    []tool.ResultImage // opNewTask：本轮用户图片（Alt+V 粘贴，带外穿透；仅内存不持久化）
-	byTTL     bool               // opDestroy：TTL 到期触发（冷驻语义：destroySlot 跳过树 Finish，节点保 Idle）
+	kind         domainOpKind
+	task         string             // opNewTask：任务正文（已拼前缀）
+	wallClock    time.Duration      // opNewTask：本次派发级墙钟
+	resumeMsg    string             // opResume：续跑输入（默认"继续"）
+	images       []tool.ResultImage // opNewTask：本轮用户图片（Alt+V 粘贴，带外穿透；仅内存不持久化）
+	byTTL        bool               // opDestroy：TTL 到期触发（冷驻语义：destroySlot 跳过树 Finish，节点保 Idle）
+	checkpointID string             // opResume：已获父 Agent 批准的检查点；空=手动暂停恢复
+	runID        string             // opResume：本次执行切片身份
 }
 
 // queuedTask 是忙碌 domain 缓冲的新任务（PendingChildren 已挂账，销毁时须补偿递减）。
@@ -617,6 +620,7 @@ func (d *Dispatcher) runDomainSupervisor(s *domainSlot, firstTask string, firstW
 		}
 
 		// park：等下一条指令。TTL 到期也经 ops（AfterFunc 投 opDestroy）。
+	waitOp:
 		op := <-s.ops
 		switch op.kind {
 		case opDestroy:
@@ -628,6 +632,24 @@ func (d *Dispatcher) runDomainSupervisor(s *domainSlot, firstTask string, firstW
 			}
 			return
 		case opResume:
+			if op.checkpointID != "" {
+				authorized := false
+				if d.treeFn != nil {
+					if tr := d.treeFn(s.sessionID); tr != nil {
+						if n, ok := tr.Get(s.id); ok {
+							authorized = n.Status == orchestrator.StatusPaused && n.CheckpointID == op.checkpointID &&
+								n.RunID == op.runID && n.ContinuationDecision == orchestrator.ContinuationStarting
+						}
+					}
+				}
+				if !authorized {
+					s.mu.Lock()
+					s.suspended = true
+					s.mu.Unlock()
+					log.Printf("[subagent] STALE RESUME REJECTED: sub=%s checkpoint=%s run=%s", s.id, op.checkpointID, op.runID)
+					goto waitOp
+				}
+			}
 			// 挂起唤醒："继续"续跑当前任务（history 在内存，budget 由 Assemble 独立轮估）。
 			// 恢复轮不重复带图（不持久化语义）：历史里首条 user 消息已带过本任务的图。
 			task, wc, imgs = op.resumeMsg, s.resumeWallClock(), nil
@@ -670,7 +692,7 @@ func (s *domainSlot) resumeWallClock() time.Duration {
 
 // destroySlot 清理槽资源：树终态由调用路径决定（TTL 到期=冷驻，节点保 Idle 作可复活
 // 注册表条目；硬取消=已 Cancelled；失败=已 Failed）。队列中已挂账任务补偿递减
-//（PendingChildren 对称性）。
+// （PendingChildren 对称性）。
 func (d *Dispatcher) destroySlot(s *domainSlot, reason string) {
 	d.destroySlotGuarded(s, reason, nil)
 }
@@ -901,12 +923,12 @@ func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Du
 		// 挂起槽的 activity 残留被巡检判假死 -> killStuckSubAgent）。恢复执行时
 		// runDomainTask 入口重建。
 		d.activity.Delete(s.id)
-		// 挂起全树（叶子经 SuspendGate 在下个检查点 park；在飞的跑完或完成回灌）。
-		d.SuspendSession(s.sessionID)
-		// P0-2b：父会话若正处于挂起等子（awaiting_child），暂停事件无任何唤醒源
-		// （无 notify/无递减）——显式唤醒让父走 PausedChildChecker 转 paused_on_child。
+		// 系统触限只暂停当前子 Agent，不再挂起整棵树。记录与恢复工具相同的
+		// checkpoint/run 身份，并向直接父 Agent 请求续跑决策；用户消息无权直接恢复。
+		d.recordContinuationCheckpoint(taskCtx, s.id, s.parentID, s.sessionID, "domain", pauseCauseOf(result), result.History, "", "")
+		d.scheduleContinuation(taskCtx, s.sessionID, s.id)
 		d.pokeParent(s.parentID)
-		d.wakeSuspendedParent(s.parentID, "【系统】子 Agent "+s.id+" 触达 token 上限已暂停，请检测并处置（可换模型续跑或 cancel 放弃）。")
+		d.wakeSuspendedParent(s.parentID, "【系统】子 Agent "+s.id+" 触限，等待你评估后决定续跑、放弃或接管。")
 		return domainTaskSuspended
 	}
 	if errors.Is(err, context.Canceled) {
@@ -1042,15 +1064,13 @@ func (d *Dispatcher) wallClockWrapUp(s *domainSlot, taskCtx context.Context, res
 
 // runDomainEngine 构造/复用 ReActAgent 并驱动引擎。
 // ReActAgent 实例跨任务复用（存 s.agent）：systemPrompt 含冻结 responsibility 头；
-// 每次任务前重挂 running。实例新建（freshBuild）且槽内带 history 时（冷恢复重建槽：
-// dormant 唤醒/会话 resume，history 来自 agent_messages）以 RunWithHistory 携带种子
-// 续上下文（同 ResumePaused 的 msgs 续跑口径）；热驻复用与全新首派走原 runEngine 路径。
+// 每次任务前重挂 running。槽内带 history 时统一 RunWithHistory 携带完整种子，
+// 热驻新任务与冷恢复都保持 canonical history 和消息序号连续。
 func (d *Dispatcher) runDomainEngine(s *domainSlot, taskCtx context.Context, cancelTask context.CancelFunc, task string, wallClock time.Duration) (agent.ReactResult, error) {
 	s.mu.Lock()
 	agentInst := s.agent
 	s.mu.Unlock()
 
-	freshBuild := false
 	if agentInst == nil {
 		sub, err := d.buildDomainAgent(s)
 		if err != nil {
@@ -1060,8 +1080,28 @@ func (d *Dispatcher) runDomainEngine(s *domainSlot, taskCtx context.Context, can
 		s.agent = sub
 		s.mu.Unlock()
 		agentInst = sub
-		freshBuild = true
 	}
+	// 热驻复用必须逐任务刷新执行身份与完整历史序号。压缩只发生在模型请求视图，
+	// canonical history 持续追加，避免新任务从 seq=0 覆盖旧消息或与前一个 run 混排。
+	s.mu.Lock()
+	seed := append([]agent.ReactMessage(nil), s.history...)
+	s.mu.Unlock()
+	// 与非热驻续跑一致：系统 context_threshold 检查点只压缩模型读取视图，
+	// 手动暂停与新任务没有 checkpoint，不得误裁历史。Tree.Resume 保留 PauseCause，
+	// 新任务的 SetExecutionIdentity 会清空 checkpoint/cause，因此这里可可靠区分。
+	resumeCause := team.PauseCause("")
+	if d.treeFn != nil && s.sessionID != "" {
+		if tr := d.treeFn(s.sessionID); tr != nil {
+			if n, ok := tr.Get(s.id); ok && n.CheckpointID != "" {
+				resumeCause = team.PauseCause(n.PauseCause)
+			}
+		}
+	}
+	modelSeed := boundedResumeHistory(seed, resumeCause)
+	taskID, attemptID, runID := d.executionIdentityFor(taskCtx, s.id)
+	// appendLogged 的序号是 base+len(model history)。完整 seed 时偏移为 0；
+	// 压缩续跑时补回被省略的前缀，保证第一条新消息仍从 len(seed) 接续。
+	agentInst.WithExecutionIdentity(taskID, attemptID, runID).WithMessageLogSeqBase(len(seed) - len(modelSeed))
 	d.running.Store(s.id, agentInst)
 
 	// 并发池准入（P1）：热驻槽只在真正跑任务时占名额，park/idle 不占。
@@ -1086,15 +1126,10 @@ func (d *Dispatcher) runDomainEngine(s *domainSlot, taskCtx context.Context, can
 
 	var result agent.ReactResult
 	var err error
-	if freshBuild {
-		s.mu.Lock()
-		seed := s.history
-		s.mu.Unlock()
-		if len(seed) > 0 {
-			result, err = agentInst.RunWithHistory(runCtx, task, seed)
-		} else {
-			result, err = d.runEngine(runCtx, agentInst, s.id, "domain", "", "", task)
-		}
+	if len(seed) > 0 {
+		result, err = agentInst.RunWithHistory(runCtx, task, modelSeed)
+		// 所有出口都恢复 canonical history；再次触限或执行错误也不能只存压缩视图。
+		result.History = mergeContinuationHistory(seed, modelSeed, result.History)
 	} else {
 		result, err = d.runEngine(runCtx, agentInst, s.id, "domain", "", "", task)
 	}
@@ -1237,9 +1272,11 @@ func (d *Dispatcher) armWallClock(s *domainSlot, taskCtx context.Context, cancel
 		// 墙钟到期（走失败收口回告父）与外部硬取消（静默销毁）。
 		s.mu.Lock()
 		s.wallFired = true
+		// 标志与取消在同一临界区收口：观察者一旦看到 wallFired=true，任务 ctx
+		// 必然已取消，避免测试与运行态分类读到半完成的墙钟事件。
+		cancelTask()
 		s.mu.Unlock()
 		log.Printf("[subagent] WALL CLOCK exceeded: sub=%s domain=%s budget=%v", s.id, s.domain, wallClock)
-		cancelTask()
 	})
 	wallClockWarnLadder(d.mailbox, s.id, wallClock, taskCtx.Done())
 	return wallClock
@@ -1247,7 +1284,7 @@ func (d *Dispatcher) armWallClock(s *domainSlot, taskCtx context.Context, cancel
 
 // stopWallClock 停掉当前任务的墙钟 timer（任务终结时调用）。不停表则残留 timer 会在
 // 任务完结（含 DONE 转 Idle 热驻）后空放触发，误打 WALL CLOCK 日志并 cancel 已死 ctx
-//（2026-08-28 实证：01:20 DONE 的 domain-2 在 02:38 被残留 timer 触发）。
+// （2026-08-28 实证：01:20 DONE 的 domain-2 在 02:38 被残留 timer 触发）。
 func stopWallClock(s *domainSlot) {
 	s.mu.Lock()
 	if s.wallTimer != nil {
@@ -1447,20 +1484,35 @@ func (d *Dispatcher) restoreColdSlot(sessionID string, n orchestrator.Node) *dom
 // ResumeSessionAgents 唤醒 session 全部挂起 Agent：
 // close wake 广播 + Paused 树节点 Resume（绑槽任务 cancel）+ 恢复冻结的 idle TTL。
 func (d *Dispatcher) ResumeSessionAgents(sessionID string) {
+	// 改造前的全量广播语义：保留给“用户明确要求继续之前所有工作”与旧装配。
+	d.ResumeSessionAgentsTargeted(sessionID, nil, true)
+}
+
+// ResumeSessionAgentsTargeted 定向唤醒（2026-11-24 WP0 §9.6）：
+//   - 非终态的 test_assistant 节点一律取消：旧验收代际不得复活（事故场景：新消息把
+//     上一轮 tester 唤醒）；
+//   - 会话挂起解除（否则新派发的子 Agent 会卡在 SuspendGate 上），但只有
+//     resumeSuspended=true 或 targets 命中时才给挂起槽发 opResume；
+//   - idle 槽只重新武装 TTL（治理），不等于“唤醒干活”。
+//
+// 返回值：被取消的遗留 tester 节点数（回执/日志用）。
+func (d *Dispatcher) ResumeSessionAgentsTargeted(sessionID string, targets []string, resumeSuspended bool) int {
 	if sessionID == "" {
-		return
+		return 0
 	}
+	cancelled := d.cancelStaleTesterNodes(sessionID)
 	// 会话恢复中间层（TODO #21④）：进程重启后先重建未终态/终态不久 domain 槽，
 	// 再走既有唤醒广播——重建槽同样被下方 armTTL/opResume 扫到，零特判。
 	d.RestoreSessionDomains(sessionID)
 	st := d.suspendState(sessionID)
 	if st == nil {
-		return
+		return cancelled
 	}
+	// 解开会话级挂起：新工作必须能跑（旧槽是否续跑由 resumeSuspended/targets 决定）。
 	st.resume()
 
 	if !d.hotEnabled() {
-		return
+		return cancelled
 	}
 	for _, s := range d.pool.slots(sessionID) {
 		s.mu.Lock()
@@ -1471,20 +1523,65 @@ func (d *Dispatcher) ResumeSessionAgents(sessionID string) {
 			d.armTTL(s)
 		}
 	}
-	// 挂起中的 running 槽经 ops 发 opResume（"继续"续跑当前任务）。
+	want := map[string]bool{}
+	for _, id := range targets {
+		want[strings.TrimSpace(id)] = true
+	}
+	// 仅手动暂停允许被旧会话恢复入口唤醒。系统触限节点即使有 checkpoint，
+	// 也必须由直接父 Agent 经 resume_agent 完成原子授权；用户“继续”不能在此旁路。
 	for _, s := range d.pool.slots(sessionID) {
+		awaitingMeta := false
+		if d.treeFn != nil {
+			if tr := d.treeFn(sessionID); tr != nil {
+				if n, ok := tr.Get(s.id); ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != "" {
+					awaitingMeta = true
+				}
+			}
+		}
 		s.mu.Lock()
 		suspended := s.suspended
-		s.suspended = false
+		selected := suspended && !awaitingMeta && (resumeSuspended || want[s.id])
+		if selected {
+			s.suspended = false
+		}
 		s.mu.Unlock()
-		if suspended {
+		if selected {
 			select {
 			case s.ops <- domainOp{kind: opResume, resumeMsg: "继续"}:
 			default:
 			}
 		}
 	}
-	log.Printf("[subagent] SESSION RESUMED: session=%s (all agents waking)", sessionID)
+	log.Printf("[subagent] SESSION RESUME TARGETED: session=%s targets=%d resumeAll=%t stale_testers_cancelled=%d",
+		sessionID, len(targets), resumeSuspended, cancelled)
+	return cancelled
+}
+
+// cancelStaleTesterNodes 取消树中仍非终态的 test_assistant 节点（旧验收代际隔离）。
+// 返回被取消的节点数。验收管理器自己新派发的 tester 不在此路径（指派后才登记）。
+func (d *Dispatcher) cancelStaleTesterNodes(sessionID string) int {
+	if d.treeFn == nil {
+		return 0
+	}
+	t := d.treeFn(sessionID)
+	if t == nil {
+		return 0
+	}
+	n := 0
+	for _, node := range t.Snapshot() {
+		if node.Role != "test_assistant" {
+			continue
+		}
+		if node.Status == orchestrator.StatusDone || node.Status == orchestrator.StatusFailed ||
+			node.Status == orchestrator.StatusCancelled || node.Status == orchestrator.StatusUnverified {
+			continue
+		}
+		if t.Cancel(node.ID) {
+			n++
+			log.Printf("[subagent] CANCEL STALE TESTER: session=%s node=%s status=%s", sessionID, node.ID, node.Status)
+		}
+	}
+	return n
 }
 
 // DestroyAllIdle 销毁全部热驻槽（进程 Shutdown 优雅退出）。
@@ -1514,6 +1611,7 @@ func (d *Dispatcher) DestroyAllIdle() {
 //   - 槽不存在但树节点为冷驻（Role==domain && Status==Idle）：restoreColdSlot 从
 //     agent_messages 重建 dormant 槽，落入同一 idle 唤醒序列（惰性启动 supervisor）。
 //   - 槽不存在且不可冷恢复/已销毁：返回错误提示新建。
+//
 // 返回 subAgentID 与错误结果。
 func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgentID, task string, wallClock time.Duration, mode, verifyKind string) (string, *tool.Result) {
 	sessionID := sessionIDFromAgentID(parentID)
@@ -1550,7 +1648,15 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 
 	s.mu.Lock()
 	state := s.state
+	suspended := s.suspended
 	s.mu.Unlock()
+	if suspended && d.treeFn != nil {
+		if tr := d.treeFn(sessionID); tr != nil {
+			if n, ok := tr.Get(reuseAgentID); ok && n.Status == orchestrator.StatusPaused && n.CheckpointID != "" {
+				return "", &tool.Result{Error: fmt.Sprintf("reuse_agent_id %s 正在等待父 Agent 对 checkpoint_id=%s 作出续跑或放弃决定，不能混入新任务", reuseAgentID, n.CheckpointID), Category: tool.ResultCategoryValidationRejected}
+			}
+		}
+	}
 
 	// 本轮用户图片（Alt+V 粘贴）：从父 ctx 带外取出，随任务捎带给该 domain
 	//（本任务首条 user 消息挂图；忙碌入队则随 queuedTask 缓冲）。
@@ -1618,11 +1724,14 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 		// Idle"不变量成立）：Wake 失败=状态失步，拒绝并回滚 reuseCount，不投递 op。
 		if d.treeFn != nil {
 			if t := d.treeFn(s.sessionID); t != nil {
+				previous, _ := t.Get(s.id)
 				if !t.Wake(s.id, cancelRef) {
 					s.reuseCount--
 					s.mu.Unlock()
 					return "", &tool.Result{Error: fmt.Sprintf("reuse_agent_id %s 树节点非空闲（状态失步），请用 role_id=domain 新建", reuseAgentID), Category: tool.ResultCategoryValidationRejected}
 				}
+				taskID, attemptID, runID := initialExecutionIdentity(ctx, s.id)
+				_, _ = t.SetExecutionIdentity(s.id, taskID, attemptID, runID, previous.SlotEpoch+1)
 			}
 		}
 		// P0-2d：未决计数与 opNewTask 投递必须同事务（同持 s.mu 先计数后投递）——
@@ -1686,6 +1795,7 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 //   - 任务文本 = "【用户直连消息】"+用户原文（对齐 ReviveWithMessage 种子口径）——
 //     这是用户对该 Agent 的对话而非主 Agent 派发的新任务，不拼 buildReuseTask 前缀；
 //   - 邮箱通知父 Agent（MsgInfo，对齐 ReviveWithMessage 的父感知口径）并 pokeParent。
+//
 // 槽不存在/已销毁 → ErrAgentNotDirectable；槽 running → ErrAgentBusy。
 func (d *Dispatcher) WakeIdleWithMessage(agentID, content string) error {
 	taskText := "【用户直连消息】\n" + content
@@ -1747,11 +1857,14 @@ func (d *Dispatcher) wakeIdleWithTask(agentID, taskText, ledgerVerb, parentNote 
 	cancelRef := s.cancelTask
 	if d.treeFn != nil {
 		if t := d.treeFn(s.sessionID); t != nil {
+			previous, _ := t.Get(s.id)
 			if !t.Wake(s.id, cancelRef) {
 				s.reuseCount--
 				s.mu.Unlock()
 				return fmt.Errorf("%w: 热驻槽 %s 树节点非空闲（状态失步）", agent.ErrAgentNotDirectable, agentID)
 			}
+			taskID, attemptID, runID := initialExecutionIdentity(context.Background(), s.id)
+			_, _ = t.SetExecutionIdentity(s.id, taskID, attemptID, runID, previous.SlotEpoch+1)
 		}
 	}
 	// P0-2d：未决计数与 opNewTask 投递同事务（口径同 dispatchToIdleSlot idle 分支）；
@@ -1872,14 +1985,18 @@ func (d *Dispatcher) dispatchHotDomain(ctx context.Context, parentID, subAgentID
 	// 树 Register + 绑定槽销毁句柄（首任务 cancel 由 runDomainTask 内 SetCancel 换绑）。
 	if d.treeFn != nil && sid != "" {
 		if t := d.treeFn(sid); t != nil {
+			taskID, attemptID, runID := initialExecutionIdentity(ctx, subAgentID)
 			t.Register(orchestrator.Node{
-				ID:       subAgentID,
-				ParentID: parentID,
-				Role:     "domain",
-				Domain:   domain,
-				Task:     taskBrief,
-				Started:  started,
-				Status:   orchestrator.StatusRunning,
+				ID:        subAgentID,
+				ParentID:  parentID,
+				Role:      "domain",
+				Domain:    domain,
+				Task:      taskBrief,
+				Started:   started,
+				Status:    orchestrator.StatusRunning,
+				TaskID:    taskID,
+				AttemptID: attemptID,
+				RunID:     runID,
 			})
 			t.SetCancel(subAgentID, s.destroyFnLocked())
 		}

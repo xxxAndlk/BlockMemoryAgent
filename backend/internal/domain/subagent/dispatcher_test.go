@@ -1978,3 +1978,170 @@ func TestDispatch_TeamBudgetGate(t *testing.T) {
 		t.Fatalf("budget exceeded should reject dispatch, got success=%v err=%q", res.Success, res.Error)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 2026-11-24 WP1：模块主责/横向拆分门禁（shadow 记录、enforce 拒派）
+// ---------------------------------------------------------------------------
+
+func newModuleGateTestDispatcher(t *testing.T, mode string) (*Dispatcher, *tool.Registry) {
+	t.Helper()
+	cfg := &config.RoleConfigFile{
+		MetaAgent: config.MetaAgentConfig{
+			SystemPrompt: "meta",
+			ModelConfig:  types.AgentModelConfig{Provider: "mock"},
+		},
+		FixedRoles: []types.RoleDefinition{
+			{ID: "layer_stub", Type: enums.RoleTypeFixed, CanBeCalled: true, SystemPrompt: "layer", SpecExempt: true},
+		},
+	}
+	reg := role.NewRegistry(cfg)
+	toolsReg := tool.NewBuiltinRegistry(t.TempDir(), nil, nil)
+	d := NewDispatcher(reg, &mockModelFactory{provider: &mockProvider{text: "done"}}, toolsReg, mailbox.New(), agent.NopMemoryPipeline{})
+	d.RegisterCallTool(toolsReg)
+	d.WithModuleResponsibilityGate(mode)
+	return d, toolsReg
+}
+
+func dispatchWithModule(t *testing.T, toolsReg *tool.Registry, args map[string]any) *tool.Result {
+	t.Helper()
+	ctx := agent.WithAgentID(context.Background(), "sess-mod/meta")
+	ctx = tool.WithSessionID(ctx, "sess-mod")
+	base := map[string]any{"role_id": "layer_stub", "task": "做模块的一部分", "verify_kind": "none"}
+	for k, v := range args {
+		base[k] = v
+	}
+	res, err := toolsReg.Dispatch(ctx, "call_sub_agent", base)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	return res
+}
+
+// TestModuleGate_ShadowRecordsHorizontalSplit 横向层拆分缺集成主责：
+// shadow 放行但记录本应拒绝（含警告回给父 Agent）。
+func TestModuleGate_ShadowRecordsHorizontalSplit(t *testing.T) {
+	d, toolsReg := newModuleGateTestDispatcher(t, ModuleGateShadow)
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":           "order-list",
+		"responsibility_kind": "horizontal_layer",
+	})
+	if !res.Success {
+		t.Fatalf("shadow 必须放行, got error=%s", res.Error)
+	}
+	if !strings.Contains(res.Output, "模块主责门禁") || !strings.Contains(res.Output, "integration_owner_agent_id") {
+		t.Fatalf("shadow 应回结构化警告, got %q", res.Output)
+	}
+	rej := d.ModuleRejections("sess-mod")
+	if len(rej) == 0 || rej[len(rej)-1].Enforced {
+		t.Fatalf("shadow 应记录未强制的拒绝: %+v", rej)
+	}
+}
+
+// TestModuleGate_EnforceRejectsHorizontalSplit enforce 下同样输入直接拒派。
+func TestModuleGate_EnforceRejectsHorizontalSplit(t *testing.T) {
+	_, toolsReg := newModuleGateTestDispatcher(t, ModuleGateEnforce)
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":           "order-list",
+		"responsibility_kind": "horizontal_layer",
+	})
+	if res.Success {
+		t.Fatalf("enforce 必须拒派, got %q", res.Output)
+	}
+	if res.Category != tool.ResultCategoryValidationRejected || !strings.Contains(res.Error, "模块主责门禁拒绝派发") {
+		t.Fatalf("拒绝原因不符: %+v", res)
+	}
+}
+
+// TestModuleGate_EnforceRejectsSecondVerticalOwner 同模块第二个垂直主责被拒：
+// 责任分裂的机器门禁依据是 module_id + 职责字段，不是名字里有没有"前端/后端"。
+func TestModuleGate_EnforceRejectsSecondVerticalOwner(t *testing.T) {
+	d, toolsReg := newModuleGateTestDispatcher(t, ModuleGateEnforce)
+	if res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id": "order-list", "responsibility_kind": "vertical_module",
+	}); !res.Success {
+		t.Fatalf("首个垂直主责应放行: %s", res.Error)
+	}
+	if recs := d.ModuleAssignments("sess-mod"); len(recs) != 1 || recs[0].OwnerAgentID == "" {
+		t.Fatalf("首个垂直派发必须登记为模块主责: %+v", recs)
+	}
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id": "order-list", "responsibility_kind": "vertical_module",
+	})
+	if res.Success {
+		t.Fatalf("第二个垂直主责必须被拒, got %q", res.Output)
+	}
+	if !strings.Contains(res.Error, "已有垂直主责") {
+		t.Fatalf("拒绝原因应指出已有垂直主责: %s", res.Error)
+	}
+}
+
+// TestModuleGate_EnforceDependencyNeedsContract 依赖模块既无契约也无豁免 → 拒派。
+func TestModuleGate_EnforceDependencyNeedsContract(t *testing.T) {
+	_, toolsReg := newModuleGateTestDispatcher(t, ModuleGateEnforce)
+	// 依赖模块未登记：无法确认契约状态 → 拒绝。
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":          "order-list",
+		"depends_on_modules": []any{"auth"},
+	})
+	if res.Success || !strings.Contains(res.Error, "依赖模块 auth") {
+		t.Fatalf("未声明依赖模块应拒派: %+v", res)
+	}
+	// 先登记 auth（无契约、无豁免），再派发依赖它的模块 → 仍拒绝。
+	if r := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id": "auth", "responsibility_kind": "vertical_module",
+	}); !r.Success {
+		t.Fatalf("auth 模块本身应可派发: %s", r.Error)
+	}
+	res = dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":          "order-list",
+		"depends_on_modules": []any{"auth"},
+	})
+	if res.Success || !strings.Contains(res.Error, "contract_id") {
+		t.Fatalf("依赖无契约模块必须拒派: %+v", res)
+	}
+}
+
+// TestModuleGate_HorizontalExceptionAllowed 横向例外（理由+集成主责齐备）放行，
+// 且不抢走模块主责（主责仍由垂直派发者持有）。
+func TestModuleGate_HorizontalExceptionAllowed(t *testing.T) {
+	d, toolsReg := newModuleGateTestDispatcher(t, ModuleGateEnforce)
+	if r := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id": "order-list", "responsibility_kind": "vertical_module",
+	}); !r.Success {
+		t.Fatalf("垂直主责应放行: %s", r.Error)
+	}
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":                  "order-list",
+		"responsibility_kind":        "horizontal_layer",
+		"split_reason":               "后端接口需独立并行实现",
+		"integration_owner_agent_id": "sess-mod/order-list-owner",
+	})
+	if !res.Success {
+		t.Fatalf("横��例外应放行: %s", res.Error)
+	}
+	recs := d.ModuleAssignments("sess-mod")
+	if len(recs) != 1 || recs[0].OwnerAgentID == "" {
+		t.Fatalf("横向例外不得剥夺模块主责: %+v", recs)
+	}
+	if len(recs[0].DispatchedAgentIDs) != 2 {
+		t.Fatalf("横向例外的派发应登记参与关系: %+v", recs[0])
+	}
+}
+
+// TestModuleGate_OffZeroBehavior 门禁关闭：不记录、不改行为。
+func TestModuleGate_OffZeroBehavior(t *testing.T) {
+	d, toolsReg := newModuleGateTestDispatcher(t, ModuleGateOff)
+	res := dispatchWithModule(t, toolsReg, map[string]any{
+		"module_id":           "order-list",
+		"responsibility_kind": "horizontal_layer",
+	})
+	if !res.Success {
+		t.Fatalf("off 必须放行: %s", res.Error)
+	}
+	if strings.Contains(res.Output, "模块主责门禁") {
+		t.Fatalf("off 不应回门禁警告: %q", res.Output)
+	}
+	if len(d.ModuleRejections("sess-mod")) != 0 {
+		t.Fatalf("off 不应记录拒绝: %+v", d.ModuleRejections("sess-mod"))
+	}
+}

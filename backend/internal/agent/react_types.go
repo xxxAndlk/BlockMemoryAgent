@@ -25,6 +25,11 @@ type ReactMessage struct {
 	Role      string     `json:"role"`                 // Role 表示消息角色，例如 user/assistant/tool/system
 	Content   string     `json:"content"`              // Content 是消息的文本内容
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"` // ToolCalls 是 assistant 消息附带的工具调用请求列表
+	// 执行身份用于区分同一 Agent 的新任务、Meta 批准续跑和再次触限后的新执行切片。
+	// 不进模型提示词，仅随持久化与查询线型传递；旧消息为空时前端按 legacy 兼容。
+	TaskID    string `json:"task_id,omitempty"`
+	AttemptID string `json:"attempt_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
 	// ToolCallID 仅 role="tool" 使用：标记该工具结果对应的工具调用 ID。
 	// Anthropic/OpenAI 原生工具协议要求 tool_result 必须引用存在的 tool_use id，
 	// 缺失会导致下一轮请求被 API 拒绝（400 tool_call_id is not found）。

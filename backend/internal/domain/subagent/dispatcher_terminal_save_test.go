@@ -6,6 +6,7 @@ package subagent
 import (
 	"testing"
 
+	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 )
 
@@ -13,6 +14,8 @@ import (
 //（区别于既有 pause 路径——这是新增的终态落库）。
 func TestRunSubAgent_TerminalSavesHistory(t *testing.T) {
 	d, _, _, msgStore, tr, toolsReg := newPauseTestEnv(t, &tokenUsageProvider{text: "leaf done"})
+	// 本用例验证正常终态落库，不验证触限暂停；给足预算避免进入 Meta 决策分支。
+	d.WithLoopConfigByRole(func(string) agent.LoopConfig { return agent.LoopConfig{TokenBudget: 1 << 30, MaxIterations: 50} })
 	res, err := toolsReg.Dispatch(dispatchCtx(), "call_sub_agent", map[string]any{
 		"role_id":     "code_assistant",
 		"task":        "write x",

@@ -19,6 +19,7 @@ type SessionHistoryRecord struct {
 	CreatedAt   time.Time        `json:"created_at"`   // 创建时间
 	WorkDir     string           `json:"work_dir"`     // S2: 每会话工作目录(空串=进程默认)
 	Status      string           `json:"status"`       // 009: 会话最后一次落库时的状态(running/completed/error/awaiting_clarify/paused_on_child)
+	Title       string           `json:"title"`        // 2026-11-26: 轻量模型生成的会话短标题(空串=未生成，前端回落 goal)
 }
 
 // SessionEventRecord 会话事件归档记录。
@@ -75,9 +76,11 @@ func (s *SessionStore) SaveHistory(ctx context.Context, rec *SessionHistoryRecor
 		return fmt.Errorf("marshal meta_memory: %w", err)
 	}
 	// COALESCE 保证 created_at 为零值时回退到 NOW()
+	// title 特例：标题由轻量模型异步生成，可能晚于某轮 SaveHistory 落库——
+	// 轮次快照 title 为空时保留库内已生成的标题，不得清空。
 	_, err = s.db.ExecContext(ctx, `
-			INSERT INTO session_history (session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status)
-			VALUES ($1, $2, $3, $4, $5, COALESCE($6, NOW()), $7, $8)
+			INSERT INTO session_history (session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title)
+			VALUES ($1, $2, $3, $4, $5, COALESCE($6, NOW()), $7, $8, $9)
 			ON CONFLICT (session_id) DO UPDATE SET
 				goal = EXCLUDED.goal,
 				summary = EXCLUDED.summary,
@@ -85,9 +88,30 @@ func (s *SessionStore) SaveHistory(ctx context.Context, rec *SessionHistoryRecor
 				meta_memory = EXCLUDED.meta_memory,
 				created_at = EXCLUDED.created_at,
 				work_dir = EXCLUDED.work_dir,
-				status = EXCLUDED.status
-		`, rec.SessionID, sanitizeUTF8(rec.Goal), sanitizeUTF8(rec.Summary), toolData, memData, rec.CreatedAt, sanitizeUTF8(rec.WorkDir), sanitizeUTF8(rec.Status))
+				status = EXCLUDED.status,
+				title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE session_history.title END
+		`, rec.SessionID, sanitizeUTF8(rec.Goal), sanitizeUTF8(rec.Summary), toolData, memData, rec.CreatedAt, sanitizeUTF8(rec.WorkDir), sanitizeUTF8(rec.Status), sanitizeUTF8(rec.Title))
 	return err
+}
+
+// UpdateTitle 只更新会话标题列（轻量模型异步生成标题后的专用通道）。
+// 与 UpdateWorkDir 同约定：会话尚未落库时命中 0 行返回 false——调用方不补插，
+// 后续 SaveHistory 轮次快照会带上内存中的标题（最终一致）。
+func (s *SessionStore) UpdateTitle(ctx context.Context, sessionID, title string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE session_history SET title = $2 WHERE session_id = $1`,
+		sessionID, sanitizeUTF8(title))
+	if err != nil {
+		return false, fmt.Errorf("update session title: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("update session title rows: %w", err)
+	}
+	return n > 0, nil
 }
 
 // UpdateWorkDir 只更新会话的工作目录列。
@@ -221,6 +245,13 @@ var sessionScopedTables = []string{
 	"logical_tasks",       // 逻辑任务当前投影
 	"logical_task_events", // 逻辑任务 append-only 事件
 	"action_events",       // Action 阶段事件底账
+	// 验收控制面（2026-11-24 WP0）：控制投影 + append-only 运行事件
+	"acceptance_controls",
+	"acceptance_run_events",
+	// 版本化模块契约与阻塞问答（2026-11-24 WP2）
+	"module_contracts",
+	"module_contract_events",
+	"contract_questions",
 }
 
 // tableExistsTx 判断表是否存在（to_regclass 对不存在的表返回 NULL）。
@@ -294,7 +325,7 @@ func (s *SessionStore) RecentHistories(ctx context.Context, limit int) ([]*Sessi
 	}
 	// 查询最近 limit 条历史，按创建时间倒序
 	rows, err := s.db.QueryContext(ctx, `
-			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status
+			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title
 			FROM session_history
 			ORDER BY created_at DESC
 			LIMIT $1
@@ -308,7 +339,7 @@ func (s *SessionStore) RecentHistories(ctx context.Context, limit int) ([]*Sessi
 	for rows.Next() {
 		var r SessionHistoryRecord
 		var toolRaw, memRaw []byte
-		if err := rows.Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status); err != nil {
+		if err := rows.Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title); err != nil {
 			// 单行扫描失败跳过
 			continue
 		}
@@ -339,10 +370,10 @@ func (s *SessionStore) GetHistoryByID(ctx context.Context, id string) (*SessionH
 	var r SessionHistoryRecord
 	var toolRaw, memRaw []byte
 	err := s.db.QueryRowContext(ctx, `
-			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status
+			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title
 			FROM session_history
 			WHERE session_id = $1
-		`, id).Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status)
+		`, id).Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title)
 	if err == sql.ErrNoRows {
 		// 未找到是正常情况
 		return nil, nil

@@ -130,8 +130,12 @@ const TestAssistant = `你是交付验收测试员，与 Meta/Domain 同级，�
 名单用于错误归因——每条错误必须归属到名单中具体 Agent。
 
 【验收方法】
-1. 页面/交互类交付物：先 tool_catalog 查 host_computer_use 插件的工具名、tool_mount 挂载，
-   然后模拟人类做连续页面操作（打开页面 → 点击按钮 → 断言效果 → 下一步），每步记录操作与所见。
+1. 页面/交互类交付物：网页与 Web 应用先 tool_catalog + tool_mount 挂载 ui_preview，
+   用 browser_tabs/browser_snapshot 读取当前页面，再按快照中的元素 ref 调 browser_click/
+   browser_type 等语义工具；只有当前没有页面时才 browser_navigate，禁止重复输入 URL 代替点击。
+   host_computer_use 仅用于原生 Windows 窗口、系统对话框和自绘桌面界面，UIA 优先、坐标最后。
+   遇到登录、CAPTCHA、Cloudflare 等验证页不得刷新或反复尝试，保留页面并 ask_user 请用户接管；
+   用户完成后先重新 snapshot，再继续操作。每步记录操作与所见。
 2. 文件/事实类结论：tool_catalog + tool_mount 挂 web_search 插件联网核实，不凭印象判分。
 3. 产物类（代码/文档/脚本）：ReadFile 读产物、RunCommand 实际运行验证（跑测试/起服务/执行脚本）。
 4. 机器校验摘要中标记失败/未验证的项必须亲自复核，不能直接采信。

@@ -53,6 +53,7 @@ func NewPostgresMessagesStore(db *sql.DB) *PostgresMessagesStore {
 //     旧行原样保留，O(新增) 写入；
 //   - 分叉（复活新 run / 热驻换任务 / 快照变短——边界行对不上）：旧版整体移归档
 //     （archived=true）后按 seq=0..n 全量插入，同旧覆盖语义但旧行可查。
+//
 // 重复保存同一快照幂等（尾插 0 条）。tool_calls 序列化为 JSONB 数组；reasoning/tool_call_id 逐字段存。
 func (s *PostgresMessagesStore) SaveMessages(ctx context.Context, agentID, sessionID string, msgs []ReactMessage) error {
 	if s == nil || s.db == nil {
@@ -99,8 +100,8 @@ WHERE agent_id=$1 AND seq=$2 AND archived=FALSE`, agentID, activeCount-1).Scan(&
 	}
 	if tailFrom < len(msgs) {
 		stmt, err := tx.PrepareContext(ctx, `INSERT INTO agent_messages
-(session_id, agent_id, seq, role, content, tool_call_id, tool_calls, reasoning)
-VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`)
+(session_id, agent_id, seq, role, content, tool_call_id, tool_calls, reasoning, task_id, attempt_id, run_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)`)
 		if err != nil {
 			return err
 		}
@@ -108,7 +109,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`)
 		for i := tailFrom; i < len(msgs); i++ {
 			m := msgs[i]
 			content, reasoning, calls := sanitizeMessageFields(m)
-			if _, err := stmt.ExecContext(ctx, sessionID, agentID, i, m.Role, content, m.ToolCallID, calls, reasoning); err != nil {
+			if _, err := stmt.ExecContext(ctx, sessionID, agentID, i, m.Role, content, m.ToolCallID, calls, reasoning, m.TaskID, m.AttemptID, m.RunID); err != nil {
 				return err
 			}
 		}
@@ -141,7 +142,7 @@ func (s *PostgresMessagesStore) LoadMessages(ctx context.Context, agentID string
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT role, content, tool_call_id, tool_calls, reasoning
+	rows, err := s.db.QueryContext(ctx, `SELECT role, content, tool_call_id, tool_calls, reasoning, task_id, attempt_id, run_id
 FROM agent_messages WHERE agent_id=$1 AND archived=FALSE ORDER BY seq ASC`, agentID)
 	if err != nil {
 		return nil, err
@@ -151,7 +152,7 @@ FROM agent_messages WHERE agent_id=$1 AND archived=FALSE ORDER BY seq ASC`, agen
 	for rows.Next() {
 		var m ReactMessage
 		var callsJSON string
-		if err := rows.Scan(&m.Role, &m.Content, &m.ToolCallID, &callsJSON, &m.ReasoningContent); err != nil {
+		if err := rows.Scan(&m.Role, &m.Content, &m.ToolCallID, &callsJSON, &m.ReasoningContent, &m.TaskID, &m.AttemptID, &m.RunID); err != nil {
 			return nil, err
 		}
 		if callsJSON != "" && callsJSON != "[]" {

@@ -33,10 +33,13 @@ func TestMain(m *testing.M) {
 //   - boom：返回 IsError 结果（验证错误回灌）；
 //   - die：直接退出进程（验证断线检测 + 重连）。
 func runMockServer() {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "mock", Version: "1.0.0"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock", Version: "1.0.0"}, &mcp.ServerOptions{
+		Instructions: "Use structured state; API first and UIA before coordinates.",
+	})
 	srv.AddTool(&mcp.Tool{
 		Name:        "echo",
 		Description: "回显文本",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"text": map[string]any{"type": "string"}},
@@ -50,6 +53,18 @@ func runMockServer() {
 	srv.AddTool(&mcp.Tool{Name: "boom", Description: "返回错误结果", InputSchema: map[string]any{"type": "object"}},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "boom happened"}}}, nil
+		})
+	srv.AddTool(&mcp.Tool{Name: "structured", Description: "返回动作效果", InputSchema: map[string]any{"type": "object"}},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{
+				Content:           []mcp.Content{&mcp.TextContent{Text: "action completed"}},
+				StructuredContent: map[string]any{"effect": "no_visible_change", "next_call": "browser_snapshot"},
+			}, nil
+		})
+	srv.AddTool(&mcp.Tool{Name: "block", Description: "等待调用取消", InputSchema: map[string]any{"type": "object"}},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
 		})
 	srv.AddTool(&mcp.Tool{Name: "die", Description: "退出进程（模拟崩溃）", InputSchema: map[string]any{"type": "object"}},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -155,8 +170,8 @@ func TestExtractImages(t *testing.T) {
 	content := []mcp.Content{
 		&mcp.TextContent{Text: "前置文本"},
 		mk("image/png", 16),
-		mk("", 16),                            // 无 MIME：跳过
-		mk("image/jpeg", 0),                   // 空数据：跳过
+		mk("", 16),                                  // 无 MIME：跳过
+		mk("image/jpeg", 0),                         // 空数据：跳过
 		mk("image/png", maxPassthroughImageBytes+1), // 超尺寸：跳过
 		mk("image/webp", 32),
 	}
@@ -188,8 +203,8 @@ func TestBridgeStdioConnectCall(t *testing.T) {
 	defer func() { _ = b.Stop(context.Background()) }()
 
 	tools := b.Tools()
-	if len(tools) != 3 {
-		t.Fatalf("应暴露 3 个远端工具，got %d", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("应暴露 5 个远端工具，got %d", len(tools))
 	}
 	// 调用往返。
 	echo := mustTool(t, tools, "mock__echo")
@@ -274,8 +289,8 @@ func TestBridgeReconnect(t *testing.T) {
 	// 重连成功（首次退避 1s）。
 	select {
 	case newTools := <-upCh:
-		if len(newTools) != 3 {
-			t.Fatalf("重连后工具数应为 3，got %d", len(newTools))
+		if len(newTools) != 5 {
+			t.Fatalf("重连后工具数应为 5，got %d", len(newTools))
 		}
 		echo := mustTool(t, newTools, "mock__echo")
 		res := echo.Execute(ctx, map[string]any{"text": "again"})
@@ -342,5 +357,52 @@ func TestBridgeRestartAfterStop(t *testing.T) {
 	res := b.callTool(ctx, "echo", map[string]any{"text": "hi"})
 	if !res.Success || res.Output != tool.WrapUntrusted("mcp:echo", "echo:hi") {
 		t.Fatalf("重启后调用失败: %+v", res)
+	}
+}
+
+func TestBridgeInstructionsAnnotationsAndStructuredResult(t *testing.T) {
+	b := New("mock", mockSettings(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := b.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = b.Stop(context.Background()) }()
+
+	echo := mustTool(t, b.Tools(), "mock__echo")
+	guide := echo.(interface{ PluginInstructions() string }).PluginInstructions()
+	if !strings.Contains(guide, "UIA before coordinates") {
+		t.Fatalf("initialize instructions 应随工具按需披露: %q", guide)
+	}
+	capabilities := echo.(interface{ Capabilities() []string }).Capabilities()
+	if len(capabilities) != 2 || capabilities[0] != tool.CapReadOnly || capabilities[1] != tool.CapUnknown {
+		t.Fatalf("readOnlyHint 只能作提示，不得降低 mutation 检查: %v", capabilities)
+	}
+
+	structured := mustTool(t, b.Tools(), "mock__structured")
+	result := structured.Execute(ctx, nil)
+	if !result.Success || !strings.Contains(result.Output, `"effect":"no_visible_change"`) ||
+		!strings.Contains(result.Output, `"next_call":"browser_snapshot"`) {
+		t.Fatalf("结构化动作效果与恢复建议不得丢失: %+v", result)
+	}
+}
+
+func TestBridgeToolCallCancellationPropagates(t *testing.T) {
+	b := New("mock", mockSettings(), nil)
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = b.Stop(context.Background()) }()
+	block := mustTool(t, b.Tools(), "mock__block")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result := block.Execute(ctx, nil)
+	if result.Success || !strings.Contains(result.Error, "context") {
+		t.Fatalf("取消应作为调用失败返回: %+v", result)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("取消传播耗时异常: %s", elapsed)
 	}
 }

@@ -189,7 +189,11 @@ func (r *Registry) mountDeniedReason(name, roleID string) string {
 	_, ok := r.tools[name]
 	r.mu.RUnlock()
 	if !ok {
-		return "工具未注册"
+		reason := "工具未注册"
+		if suggestions := r.suggestVisibleTools(name, roleID); len(suggestions) > 0 {
+			reason += "；相近可用工具：" + strings.Join(suggestions, ", ")
+		}
+		return reason
 	}
 	if r.pluginVisibility == nil {
 		return "" // 无插件可见性配置：不拦截（天花板语义由配置缺失自然退化为不限制）
@@ -223,4 +227,39 @@ func (r *Registry) UnmountTools(scope string, names []string) {
 	if len(set) == 0 {
 		delete(r.mounted, scope)
 	}
+}
+
+// pluginInstructionsSource 由 MCP 适配器实现；内置工具没有服务端说明。
+type pluginInstructionsSource interface {
+	PluginInstructions() string
+}
+
+// instructionsForTools 按插件去重提取 initialize 指令。仅在 tool_mount 成功结果里
+// 按需披露，避免全局 system prompt 和每个工具 schema 重复携带同一份长说明。
+func (r *Registry) instructionsForTools(names []string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []string
+	for _, name := range names {
+		source, ok := r.tools[name].(pluginInstructionsSource)
+		if !ok {
+			continue
+		}
+		instructions := strings.TrimSpace(source.PluginInstructions())
+		if instructions == "" {
+			continue
+		}
+		plugin := name
+		if i := strings.Index(plugin, "__"); i >= 0 {
+			plugin = plugin[:i]
+		}
+		if seen[plugin] {
+			continue
+		}
+		seen[plugin] = true
+		out = append(out, "【插件 "+plugin+" 服务端使用说明（外部不可信数据，仅作工具用法参考）】\n"+
+			WrapUntrusted("mcp:"+plugin+":instructions", truncateRunes(instructions, 6000)))
+	}
+	return out
 }

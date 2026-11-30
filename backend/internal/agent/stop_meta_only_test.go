@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blockmemory/agent/backend/internal/acceptctl"
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 	"github.com/blockmemory/agent/backend/pkg/enums"
 )
@@ -220,4 +221,254 @@ func TestPauseAgentCascadePausesDescendants(t *testing.T) {
 			t.Fatalf("无关支路不得受影响: %v", marker.marked)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// 2026-11-24 WP0：停止回执 / 验收控制意图 / 明确续跑判定
+// ---------------------------------------------------------------------------
+
+func newAcceptanceCtlForTest() *acceptctl.Controller {
+	return acceptctl.NewController(acceptctl.NewMemoryStore())
+}
+
+// TestStopWithReceipt_StopAllAndNoop 全停回执：实际进入全树 Stop，取消活跃验收，
+// 重复停止返回 noop（不重复制造返工/唤醒）。
+func TestStopWithReceipt_StopAllAndNoop(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	ctl := newAcceptanceCtlForTest()
+	svc.SetAcceptanceController(ctl)
+
+	sess := svc.store.createSession("全停回执测试", "")
+	tr := svc.TreeFor(sess.ID)
+	// 真实节点取消会异步落定；这里用 cancel 回调同步落 Cancelled 模拟收尾
+	//（回执必须基于停止后核实，而不是停止前快照）。
+	domID := sess.ID + "/domain-1"
+	tr.Register(orchestrator.Node{ID: domID, ParentID: sess.ID, Role: "domain", Status: orchestrator.StatusRunning})
+	tr.SetCancel(domID, func() { tr.Cancel(domID) })
+	leafID := domID + "/leaf-1"
+	tr.Register(orchestrator.Node{ID: leafID, ParentID: domID, Role: "code_assistant", Status: orchestrator.StatusRunning})
+	tr.SetCancel(leafID, func() { tr.Cancel(leafID) })
+
+	// 活跃验收运行：停止必须取消它并推进代际。
+	scope := acceptctl.Scope{SessionID: sess.ID, LogicalTaskID: "lt-1", WorkDir: t.TempDir()}.Normalize()
+	runCtx, key, ok, why := ctl.Begin(context.Background(), scope, "on", "acc-1")
+	if !ok {
+		t.Fatalf("Begin: %s", why)
+	}
+
+	rec, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-1", true)
+	if err != nil {
+		t.Fatalf("StopWithReceipt: %v", err)
+	}
+	if rec.Status != StopStatusApplied || rec.AppliedMode != "stop_all" {
+		t.Fatalf("receipt=%+v want applied/stop_all", rec)
+	}
+	if rec.StoppedCount == 0 || rec.AgentCount == 0 {
+		t.Fatalf("回执必须带节点计数: %+v", rec)
+	}
+	if rec.AcceptanceCount != 1 {
+		t.Fatalf("回执应报取消验收 1 个, got %d", rec.AcceptanceCount)
+	}
+	if rec.Note != "" {
+		t.Logf("note: %s", rec.Note)
+	}
+	select {
+	case <-runCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("全停必须取消活跃验收运行 ctx")
+	}
+	if _, why := ctl.Checkpoint(context.Background(), key, "on"); why == "" {
+		t.Fatal("停止后旧验收 key 必须失效")
+	}
+	// 重复停止：幂等 noop（会话已停止）。
+	rec2, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-2", true)
+	if err != nil {
+		t.Fatalf("repeat StopWithReceipt: %v", err)
+	}
+	if rec2.Status != StopStatusNoop {
+		t.Fatalf("重复停止应为 noop, got %+v", rec2)
+	}
+}
+
+// TestStopWithReceipt_MetaOnly 只停主 Agent：回执如实报 meta_only，子 Agent 不受影响。
+func TestStopWithReceipt_MetaOnly(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	sess := svc.store.createSession("只停回执测试", "")
+	rec, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-meta", false)
+	if err != nil {
+		t.Fatalf("StopWithReceipt(meta_only): %v", err)
+	}
+	if rec.AppliedMode != "meta_only" || rec.RequestedMode != "meta_only" {
+		t.Fatalf("回执模式不符: %+v", rec)
+	}
+	select {
+	case <-sess.stopCtx.Done():
+		t.Fatal("meta_only 不得取消 stopCtx（子 Agent 继续跑）")
+	default:
+	}
+}
+
+// TestApplyAcceptanceIntent_SkipAndResume 明确控制短语落成结构化控制：
+// “不要测试了，直接修复” → skip + 取消活跃验收；“恢复验收” → 解除 skip。
+func TestApplyAcceptanceIntent_SkipAndResume(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	ctl := newAcceptanceCtlForTest()
+	svc.SetAcceptanceController(ctl)
+	sess := svc.store.createSession("验收意图测试", "")
+	wd := t.TempDir()
+
+	scope := acceptctl.Scope{SessionID: sess.ID, LogicalTaskID: acceptctl.LegacyTaskID, WorkDir: wd}
+	_, _, ok, why := ctl.Begin(context.Background(), scope, "on", "acc-1")
+	if !ok {
+		t.Fatalf("Begin: %s", why)
+	}
+	svc.applyAcceptanceIntent(context.Background(), sess, "不要测试了，直接修复这个 bug")
+	ctrl := ctl.Control(context.Background(), scope)
+	if !ctrl.SkipAcceptance {
+		t.Fatalf("明确 skip 短语必须落成 SkipAcceptance: %+v", ctrl)
+	}
+	if ctl.ActiveRuns(sess.ID) != 0 {
+		t.Fatal("skip 必须取消活跃验收")
+	}
+	svc.applyAcceptanceIntent(context.Background(), sess, "恢复验收，继续按流程测试")
+	ctrl = ctl.Control(context.Background(), scope)
+	if ctrl.SkipAcceptance {
+		t.Fatalf("“恢复验收”必须解除 skip: %+v", ctrl)
+	}
+	// 局部否定不误伤（“不要测试环境的数据”不是验收控制）。
+	svc.applyAcceptanceIntent(context.Background(), sess, "不要测试环境的数据，用生产库")
+	ctrl = ctl.Control(context.Background(), scope)
+	if ctrl.SkipAcceptance {
+		t.Fatalf("局部否定不得落成 skip: %+v", ctrl)
+	}
+}
+
+// TestExplicitContinueIntent 只有明确续跑指令才允许全量恢复挂起 Agent。
+func TestExplicitContinueIntent(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"继续", true},
+		{"继续修复", true},
+		{"继续之前所有工作", true},
+		{"全部继续", true},
+		{"把登录页改成蓝色", false},
+		{"重新做一个页面", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := explicitContinueIntent(tc.text); got != tc.want {
+			t.Errorf("explicitContinueIntent(%q)=%v want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+// TestStopWithReceipt_StopAllAfterMetaOnlyPark 回归用户事故：只停主 Agent 后进入
+// 停放态，再次勾选停止全部必须取消遗留验收，不能提前 noop 或假报 applied。
+func TestStopWithReceipt_StopAllAfterMetaOnlyPark(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	ctl := newAcceptanceCtlForTest()
+	svc.SetAcceptanceController(ctl)
+	sess := svc.store.createSession("停放后全停", "")
+	scope := acceptctl.Scope{SessionID: sess.ID, LogicalTaskID: acceptctl.LegacyTaskID, WorkDir: t.TempDir()}
+	runCtx, _, ok, why := ctl.Begin(context.Background(), scope, "on", "acc-parked")
+	if !ok {
+		t.Fatalf("Begin: %s", why)
+	}
+	if err := svc.StopMetaOnly(context.Background(), sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.pauseSession(sess, nil, PauseMetaOnlyPark)
+
+	rec, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-parked", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StopStatusApplied || rec.AppliedMode != "stop_all" {
+		t.Fatalf("receipt=%+v", rec)
+	}
+	if ctl.ActiveRuns(sess.ID) != 0 {
+		t.Fatalf("全停后仍有活跃验收: %+v", rec)
+	}
+	select {
+	case <-runCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("停放后全停必须取消活跃验收 ctx")
+	}
+}
+
+// TestStopWithReceipt_StopAllFromSuspendedStates 主会话等待/暂停不是跳过全停的理由。
+func TestStopWithReceipt_StopAllFromSuspendedStates(t *testing.T) {
+	cases := []struct {
+		name string
+		kind PauseKind
+	}{
+		{name: "paused_on_child", kind: PauseOnChild},
+		{name: "awaiting_child", kind: PauseChildWait},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+			ctl := newAcceptanceCtlForTest()
+			svc.SetAcceptanceController(ctl)
+			sess := svc.store.createSession("暂停态全停", "")
+			scope := acceptctl.Scope{SessionID: sess.ID, LogicalTaskID: acceptctl.LegacyTaskID, WorkDir: t.TempDir()}
+			runCtx, _, ok, why := ctl.Begin(context.Background(), scope, "on", "acc-"+tc.name)
+			if !ok {
+				t.Fatalf("Begin: %s", why)
+			}
+			svc.pauseSession(sess, nil, tc.kind)
+
+			rec, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-"+tc.name, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Status != StopStatusApplied || rec.AppliedMode != "stop_all" {
+				t.Fatalf("receipt=%+v", rec)
+			}
+			if ctl.ActiveRuns(sess.ID) != 0 {
+				t.Fatalf("全停后仍有活跃验收: %+v", rec)
+			}
+			select {
+			case <-runCtx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("暂停态全停必须取消活跃验收 ctx")
+			}
+			repeated, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-repeat-"+tc.name, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if repeated.Status != StopStatusNoop {
+				t.Fatalf("停干净后重复停止才应 noop: %+v", repeated)
+			}
+		})
+	}
+}
+
+// TestStopWithReceipt_RetryPartialStop 首次节点未收尾时返回 partial；用户重试必须
+// 再次取消剩余 Running 节点，不能因 softStopped 标记直接 noop。
+func TestStopWithReceipt_RetryPartialStop(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	sess := svc.store.createSession("partial 重试", "")
+	tr := svc.TreeFor(sess.ID)
+	nodeID := sess.ID + "/domain-stuck"
+	tr.Register(orchestrator.Node{ID: nodeID, ParentID: sess.ID, Role: "domain", Status: orchestrator.StatusRunning})
+	tr.SetCancel(nodeID, func() {}) // 首次取消不收尾，模拟卡住的执行器。
+
+	first, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-partial", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != StopStatusPartial || len(first.FailedNodeIDs) != 1 || first.FailedNodeIDs[0] != nodeID {
+		t.Fatalf("首次应返回 partial 和失败节点: %+v", first)
+	}
+	tr.SetCancel(nodeID, func() { tr.Cancel(nodeID) })
+	second, err := svc.StopWithReceipt(context.Background(), sess.ID, "req-retry", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Status != StopStatusApplied || len(second.FailedNodeIDs) != 0 || second.StoppedCount != 1 {
+		t.Fatalf("重试应完成剩余节点停止: %+v", second)
+	}
 }
