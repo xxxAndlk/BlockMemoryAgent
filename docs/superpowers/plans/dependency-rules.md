@@ -101,6 +101,45 @@ GOTOOLCHAIN=local go list -deps ./internal/store/... | grep internal/dag
 Both must produce no output. If a command ever prints a path, move the shared
 (type or interface) to `pkg/types` or invert the dependency with an interface.
 
+## SuperAgent / Bot 重构的新包（2026-12-01 起）
+
+计划见 `doc/计划_SuperAgent与Bot模式重构.md`。三个新包的层级与依赖方向：
+
+```
+internal/bot          BotSpec / Roster / Store 接口        ← 中立层
+internal/ticket       Ticket 聚合 / 状态机 / Store 接口     ← 中立层
+internal/superagent   router / core / gate / outbox / executor / threads / memory / ask
+```
+
+规则：
+
+1. **`internal/bot`、`internal/ticket` 是中立层**（对照 `internal/team` 的既有做法）：
+   - 可依赖 `pkg/*`、`internal/store`、`internal/logger`。
+   - **不得** import `internal/agent`、`internal/domain/*`、`internal/server`、`internal/bootstrap`。
+   - 需要 agent 层能力时，在本包内定义小接口，由 `internal/superagent` 或 `bootstrap` 注入实现。
+
+2. **`internal/superagent` 是控制面**：
+   - 可依赖 `internal/agent`、`internal/team`、`internal/bot`、`internal/ticket`、`internal/mailbox`、`internal/store`。
+   - **不得** import `internal/server`、`internal/bootstrap`。
+   - 它是唯一允许同时看见 "Bot 规格" 与 "Dispatcher 受控入口" 的地方；Dispatcher 内核本身不得反向 import 它。
+
+3. **`internal/server` 只经 `agent.Agent` + `bootstrap` 消费**：新增的 `/api/bots`、`/api/tickets` 等端点同样只能拿到装配好的服务句柄，不直接 import `internal/superagent` 的内部类型。
+
+4. **`subagent.Dispatcher` 不得新增对 `internal/superagent` 的依赖**：工单是控制面的概念，执行内核不应知道它。反向通过受控入口的参数（`team.AutoTaskSpec` 扩展字段）传递。
+
+验证命令（各包落地后加入，必须无输出）：
+
+```bash
+cd backend
+# 中立层不得反向依赖
+GOTOOLCHAIN=local go list -deps ./internal/bot/... | grep -E 'internal/(agent|domain|server|bootstrap)'
+GOTOOLCHAIN=local go list -deps ./internal/ticket/... | grep -E 'internal/(agent|domain|server|bootstrap)'
+# 控制面不得依赖适配层
+GOTOOLCHAIN=local go list -deps ./internal/superagent/... | grep -E 'internal/(server|bootstrap)'
+# 执行内核不得知道工单
+GOTOOLCHAIN=local go list -deps ./internal/domain/subagent/... | grep internal/superagent
+```
+
 ## Practical Guidance
 
 - When two infrastructure packages need to share a type, prefer placing it in

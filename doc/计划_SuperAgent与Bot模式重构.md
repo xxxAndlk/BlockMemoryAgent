@@ -1,6 +1,8 @@
 # 计划：AgentTeam 模式 → Bot 模式 + SuperAgent（Router/Worker 双层）
 
-> **状态：方案稿 v0.5（2026-12-01，第五轮，待确认项已清零）。本文是计划，不代表任何一项已实施。**
+> **状态：方案稿 v0.6（2026-12-01，第六轮，已开始执行）。TUI 已剔除（commit `d711a20`）；Phase 0 预研 S1/S3/S6 已出结论（附录 C）。**
+>
+> v0.6 相对 v0.5 的变化：新增**附录 C 预研结论**（S1 发现硬阻塞：`CanCall` 只认 meta/domain 类型、`Registry.Register` 只收 Dynamic；S3 已验证硬门可用；S6 已验证 git 根归并方案可行）。§8 Phase 0 与 Phase 1 的相应工作项已按预研结论修正。
 >
 > v0.5 相对 v0.4 的变化：三个待确认项已关闭——私聊里的活**走工单**（结果不刷大群）；存量会话**直接清除、不导出旧决定**；**不预置杂事助手**，改由"自定义 Bot（可带自定义岗位）"满足，到时候自定义即可（§2.6、§2.10、§3）。
 >
@@ -28,6 +30,7 @@
 - [13. 待确认问题](#13-待确认问题)
 - [附录 A：核对边界](#附录-a核对边界)
 - [附录 B：参考资料](#附录-b参考资料)
+- [附录 C：Phase 0 预研结论](#附录-cphase-0-预研结论)
 
 ---
 
@@ -701,8 +704,8 @@ bots:
 |---|---|---|
 | 0.1 冻结任务集 | 选 6–8 个真实任务：S（5 分钟级小活）/ M（单模块中等）/ L（跨仓库或跨模块、可并行）各 2–3 个；其中至少 2 个是"边讨论边执行"型 | `doc/eval/superagent-baseline.md` + 可重放输入与验收脚本 |
 | 0.2 跑基线 | 用现役模式各跑 ≥3 次：墙钟、LLM 轮次、Token（含缓存命中）、人工接管次数、**提问 / 审批次数**、返工次数、首次正确交付时间、Agent 间问答次数。**必须在删除旧路径和清存量会话之前做完** | 同上 |
-| 0.3 预研（各 1–2 天，代码不合并） | S1 由 Bot 规格合成角色并作为**顶层**角色起会话；S2 工单 ↔ `team.LogicalTask` / `DispatchBoundTask` 映射；S3 `role_tool_gate` 对"只有只读工具的角色"是否零改动成立，自定义岗位（动态角色）的工具硬门与插件可见性是否同样成立；S4 大群会话在压缩 + 索引注入下的稳态 Token；S5 决策账本按项目注入（两个项目路线相反的用例）；S6 项目键改 git 根：linked worktree 归并、存量键迁移的唯一键冲突；S7 Bot 对话上下文用热驻槽机制做挂起 / 唤醒 / 冷启动 | 预研结论写进详设 |
-| 0.4 详设 | `doc/设计文档_SuperAgent与Bot模式.md`：概念、状态机、表结构、API、记忆装配与结算清单、提问机制、问答面寻址、提示词全文；并逐条写明 §2.9 甲乙丙三表各项的落点 | 设计文档 |
+| 0.3 预研（各 1–2 天，代码不合并）**S1/S3/S6 已完成，见附录 C** | S1 由 Bot 规格合成角色并作为**顶层**角色起会话；S2 工单 ↔ `team.LogicalTask` / `DispatchBoundTask` 映射；S3 `role_tool_gate` 对"只有只读工具的角色"是否零改动成立，自定义岗位（动态角色）的工具硬门与插件可见性是否同样成立；S4 大群会话在压缩 + 索引注入下的稳态 Token；S5 决策账本按项目注入（两个项目路线相反的用例）；S6 项目键改 git 根：linked worktree 归并、存量键迁移的唯一键冲突；S7 Bot 对话上下文用热驻槽机制做挂起 / 唤醒 / 冷启动 | 预研结论写进详设 |
+| 0.4 详设 | `doc/设计文档_SuperAgent与Bot模式.md`：概念、状态机、表结构、API、记忆装配与结算清单、提问机制、问答面寻址、提示词全文；并逐条写明 §2.9 甲乙丙三表各项的落点。**S2 已静态确认 `team.AutoTaskSpec` 缺 `WorkDir`/`ProjectKey`/`BotID`/`ParentTicketID` 四个字段，详设要给扩展方案（扩结构体还是并列传参）** | 设计文档 |
 | 0.5 护栏 | 新包依赖规则写进 `docs/superpowers/plans/dependency-rules.md`：`internal/bot`、`internal/ticket` 中立（不 import agent）；`internal/superagent` 可依赖 agent / team / bot / ticket / mailbox；server 只经 `agent.Agent` + bootstrap | 规则更新 |
 
 **建议的包划分**：
@@ -731,6 +734,7 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 后端：
 
+- **先做 S1 结论的两处改动**（附录 C.1/C.4）：① `Registry.Register` 放开 `RoleTypeDomain`（仍拒 Meta）；② 把 11 处 `roleID == "domain"` 硬编码改为按 `RoleDefinition.Type` 判断。不先做，Bot 换 ID 会静默丢掉 domain 语义。
 - 新包 `internal/bot`：`BotSpec`、`Roster`（内存索引 + 文件热重载）、`Store` 接口。
 - `migrations/020_bots.sql` + `store.EnsureBotSchema`：`bots` 表、`session_history` 增 `owner / kind / bot_id`。
 - `config/bots.yaml` 种子 8 个内置 Bot；自定义岗位随 Bot 记录存库，启动时重注册。
@@ -747,6 +751,7 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 2. 私聊里让它改文件 → 它答不了并说明需要开工单（此阶段工单未建）→ 说明"只读"硬门生效。
 3. 删除 Bot = 归档；消息底账不物理删。
 4. 新建一个带自定义岗位的 Bot（勾上写文件与命令）→ 杀进程重启 → 岗位与工具面仍在。
+5. **总管角色的 ID 不叫 `domain` 时，domain 语义不丢**：软停、中止门、中文领域名校验、worktree 互斥全部照常生效（针对附录 C.4 的 11 处硬编码各有一条断言）。
 5. `GOTOOLCHAIN=local go test ./internal/agent/ ./internal/domain/role/ ./internal/server/ ./internal/store/` 全绿；`cd web && npx vue-tsc -b` 通过。
 
 ### Phase 2 — 大群 + 总管 + 工单 + 问答面（约 4–5 周）
@@ -983,3 +988,82 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 - AgentConnect《Always-on agent 如何拆分路由、执行与权限》—— <https://www.agentconnect.md/zh/blog/always-on-agents-router-worker/>。
 - Claude Code Agent Teams 文档 —— <https://code.claude.com/docs/zh-CN/agent-teams>（Agent Team 模式对照）。
 - 本仓库：技术逻辑 21 / 22 / 23 / 24；《项目模块全景》；`docs/superpowers/plans/2026-08-22-two-layer-orchestration.md`（2026-08 的"三层拍平为两层"，本次是把"Lead 自己干活的两层"改为"总管不干活的双层"）。
+
+---
+
+## 附录 C：Phase 0 预研结论
+
+**方法**：在 `internal/domain/role` 包内写临时用例驱动真实代码（预研后已删除，不并入仓库），配合静态核对。
+
+### C.1 S1 —— Bot 规格能否合成为顶层派发角色：**不能直接成立，需改两处**
+
+| 检查 | 结论 | 证据 |
+|---|---|---|
+| `Registry.Register` 接受哪些类型 | **只接受 `RoleTypeDynamic`**；传 Domain / Meta 直接报错 `only dynamic type can be registered` | `domain/role/registry.go` `Register`；预研实测 |
+| Dynamic 角色能否派发 | **不能**。`CanCall` 要求 `caller.Type ∈ {Meta, Domain}`，Dynamic 顶层角色调用叶子返回 `false` | `registry.go` `CanCall` 规则 1；预研实测 `CanCall(bot_router[Dynamic] -> bot_chore) = false`，对照 `CanCall(meta -> bot_chore) = true` |
+| 换条路：yaml 固定角色声明 `type: domain` | **可行**。绕开 `Register` 的类型限制，`Get` 能取到、`CanCall` 返回 `true` | 预研实测 `CanCall(bot_router_yaml[Domain] -> bot_chore_yaml[Fixed]) = true` |
+| 但 yaml 路径的代价 | 角色写在 `roles.yaml` 里，不能由用户在界面上新建 Bot 时动态生成 | 与「自定义 Bot 是一等功能」（D18）冲突 |
+
+**结论**：S1 给 Phase 1 定了两个必做改动：
+
+1. **`Registry.Register` 放开 `RoleTypeDomain`**（保留拒 Meta）：允许总管角色作为动态 domain 类型注册，从而具备派发权。改动点集中在 `Register` 的类型校验与 `reservedRoleIDs`。
+2. **把 `roleID == "domain"` 的 11 处硬编码改成按类型判断**（`RoleDefinition.Type == RoleTypeDomain`）。清单见 C.4。否则总管换个 ID 就丢掉全部 domain 语义（墙钟时钟、中文领域名校验、热驻、软停、中止门等）。
+
+第 2 条是本次预研最重要的发现：**不修它，Bot 改名就会静默降级**，且不会报错。
+
+### C.2 S3 —— 只读角色的工具硬门：**零改动成立**
+
+实测 `role_tool_gate` 对白名单外的 `WriteFile` / `RunCommand` 均返回明确拒绝（`角色 bot_router 的白名单不含工具 WriteFile，执行被硬门拒绝`），白名单内的 `ReadFile` 正常执行。`role_tool_gate_enabled: true` 已是默认值。
+
+→ 「聊天上下文只读」（D14）不需要新机制，**配一个只读工具面的角色即可**。自定义岗位的工具面同样走这条路径，无需额外开发。
+
+### C.3 S6 —— 项目键改 git 根：**方案可行，需加规范化**
+
+实测（临时建仓 + 子目录 + linked worktree）：
+
+| 项 | 实测结果 |
+|---|---|
+| 现状：同一仓库的两个子目录 | 项目键**不同**（`.../repo/svc/a` ≠ `.../repo/svc/b`）——正是要修的问题 |
+| 提案：`git rev-parse --show-toplevel` | 两个子目录都返回 `.../repo`，**项目键相同** ✓ |
+| linked worktree | `rev-parse --show-toplevel` 返回副本路径（`.../wt-copy`），**不等于**主仓库；但 `rev-parse --git-common-dir` 返回 `.../repo/.git`，取父目录即主仓库根 ✓ |
+| 非 git 目录 | 回退为目录本身，与现状一致，**无需迁移** |
+
+**结论**：`ProjectKeyFor` 的实现要点：
+
+1. 优先 `git rev-parse --git-common-dir`，取其父目录（能同时覆盖主仓库与 linked worktree）；失败再退 `--show-toplevel`；
+2. 两者都失败 → 回退目录本身；
+3. **必须做平台规范化**：实测 Windows 下 git 返回 `C:/Users/...`（正斜杠），而 `NormalizeProjectKey` 返回 `c:/users/...`（小写）。直接比较会不等（预研实测 `strings.EqualFold` 为 false 的原因正是反斜杠与正斜杠混用）——落库前统一 `filepath.ToSlash` + 小写 + 去尾斜杠；
+4. 结果带缓存（进程内 map + 目录 mtime 失效）。
+
+### C.4 `roleID == "domain"` 硬编码清单（Phase 1 必改）
+
+| 文件:位置 | 语义 | 改成 |
+|---|---|---|
+| `dispatcher.go` 786 | domain 墙钟 reconcile 时钟 | `roleDef.Type == RoleTypeDomain` |
+| `dispatcher.go` 3433 | domain 必须给 responsibility | 同上 |
+| `dispatcher.go` 3441 | domain 名必须是中文 | 同上 |
+| `dispatcher.go` 3557 / 3566 | 热驻只对 domain 生效 | 同上 |
+| `dispatcher.go` 3968 / 4535 / 4605 / 4645 / 5014 | domain 特判（worktree 互斥等） | 同上 |
+| `dispatcher.go` 6450 | domain 软停语义 | 同上 |
+| `gate_abort.go` 39 | domain 中止门 | 同上 |
+| `service_react.go` 895 / 3694 | 失败节点按 domain 兜底 / 手动暂停仅 domain | 同上 |
+| `query_react.go` 361–363 / 393 | 效率表与支路归类的 meta/domain 判定 | 同上 |
+| `continuation.go` 56 / 86 | `DispatchBoundTask`/`DispatchClaimed` 拒 meta/domain | 改成拒 `Type ∈ {Meta, Domain}` 之外是否派发方，语义要重定义（见下） |
+
+**另需注意**：`DispatchBoundTask` 现在硬拒 `roleID == "meta" || roleID == "domain"`，注释写的是「fixed leaf roles only」。这与「总管不干活」正好同向（总管不该是执行者），但实现方式要改成按类型判定，并在 Phase 2 明确：总管角色不进入可派发目标集合。
+
+### C.5 已确认无需改动
+
+- `Dispatcher.roleIDForAgent` 对顶层会话角色走 `sessionRoleFn`（=`ReactService.TopLevelRoleID`），**不硬编码 meta**——这是 A-01 修复留下的正确接缝，Bot 改 ID 后派发方识别正常。
+- `agent.NewToolRegistryAdapterForRole(..., roleID, ...)` 把角色 ID 透传给硬门，无 ID 白名单。
+- `Registry.CallableFixedRoles` 会把 `CanBeCalled` 的动态角色一并列出，Bot 作为可派发目标无需额外登记。
+
+### C.6 仍未预研（Phase 0 剩余）
+
+| 编号 | 内容 | 为什么没做 |
+|---|---|---|
+| S2 | 工单 ↔ `team.LogicalTask` / `DispatchBoundTask` 字段是否够用 | 需要跑起 PG 才能验完整生命周期；静态核对已确认 `AutoTaskSpec` 缺 `WorkDir`/`ProjectKey`/`BotID`/`ParentTicketID` 四个字段（要扩） |
+| S4 | 大群会话稳态 Token | 需要真实 LLM 与长会话 |
+| S5 | 决策账本按项目注入 | `session_decisions` 现有 `session_id/owner/axis/content/status/superseded_by`，**无 `project_key`**；预研需要两条相反路线用例，宜与 S2 一起做 |
+| S7 | Bot 对话上下文复用热驻槽 | 热驻槽现绑 `agentID` 且要求 `domain_hot_resident_enabled`；静态看可行但需实跑 |
+
