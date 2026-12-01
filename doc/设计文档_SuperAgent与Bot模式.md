@@ -1,0 +1,547 @@
+# SuperAgent 与 Bot 模式详细设计
+
+> **状态**：v0.1 初稿（2026-12-01）。计划见 [计划_SuperAgent与Bot模式重构](./计划_SuperAgent与Bot模式重构.md)（v0.6，已开始执行）。本文把计划 §2 的概念落成**可编码的结构**：表结构、包结构、API 契约、状态机、记忆装配、提示词骨架。
+>
+> **前置已落地**：Phase 1 前置改动（角色类型判定取代 39 处 ID 硬编码，`Register` 放开 `RoleTypeDomain`）已提交 `510fc72`；预研 S1/S3/S6 结论见计划附录 C。
+
+## 1. 术语与边界
+
+| 词 | 含义 | 不是 |
+|---|---|---|
+| **大群** | 唯一的全局入口会话（`superagent_home`）。用户在这里派活、问问题、聊天 | 不是一个 Bot，不承载执行 |
+| **Router（总管）** | 大群里那个**不干活**的角色。只做拆单、派工、审批计划、答疑 | 不是 Lead，不写文件、不跑命令 |
+| **Bot** | 有名字/头像/人设/岗位的**执行单元**。私聊有持久上下文，接工单时是全新的 Worker 上下文 | 不是子 Agent（子 Agent 挂在工单线程下） |
+| **工单（Ticket）** | 一件事的执行单据 + 线程。持有工作目录、尝试序列、验收状态 | 不是一个 Agent 实例 |
+| **线程（Thread）** | 工单下的消息流。执行过程与讨论都在这里 | 不等于工单状态 |
+| **岗位（Post）** | 一组职责说明 + 工具面的声明 | 不是权限系统（权限仍走 `role_tool_gate`） |
+| **私聊** | 用户与某个 Bot 的一对一会话。持久、只读 | 不是执行面 |
+
+**两条铁律（代码强制，不靠提示词）**：
+
+1. **聊天上下文只读**。私聊与工单线程里的模型调用，工具面不含任何写盘/执行工具。
+2. **所有落盘动作走工单**。写文件、跑命令只能发生在某个工单的 Worker 上下文里。
+
+## 2. 包结构
+
+```
+internal/bot          （中立层）BotSpec / Roster / Store
+internal/ticket       （中立层）Ticket 聚合 / 状态机 / Store
+internal/superagent   （控制面）router / core / gate / outbox / executor / threads / memory / ask
+```
+
+依赖方向（已写入 `docs/superpowers/plans/dependency-rules.md`）：
+
+- `bot`、`ticket` 可依赖 `pkg/*` / `store` / `logger`；**不得** import `agent` / `domain/*` / `server` / `bootstrap`。
+- `superagent` 可依赖 `agent` / `team` / `bot` / `ticket` / `mailbox` / `store`；**不得** import `server` / `bootstrap`。
+- `subagent`（执行内核）**不得**反向依赖 `superagent`。
+
+### 2.1 `internal/bot`
+
+```go
+// BotSpec Bot 的完整定义（对应 bots 表一行 + custom_post JSONB）。
+type BotSpec struct {
+    ID          string       // bot_<随机>，稳定不变
+    Name        string       // 展示名，用户可改
+    Avatar      string       // 头像标识（内置图标名或上传路径）
+    Persona     string       // 人设，拼进系统提示词
+    Description string       // 一句话说明，Router 据此决定派给谁
+    RoleID      string       // 内置岗位的角色 ID（8 个固定角色之一），空=用 CustomPost
+    CustomPost  *CustomPost  // 自定义岗位
+    Tools       []string     // 工具面（仅自定义岗位生效；内置岗位取角色白名单）
+    ModelID     string       // 模型覆盖，空=跟随会话/全局
+    Skills      []string     // 技能绑定
+    MaxParallel int          // 同时最多几张工单，默认 1
+    AskBudget   int          // 单工单提问预算，默认 3
+    Enabled     bool
+}
+
+// CustomPost 自定义岗位：职责说明 + 从内置目录挑选的工具面。
+type CustomPost struct {
+    Title  string   `json:"title"`   // 岗位名，如「杂事助手」
+    Prompt string   `json:"prompt"`  // 职责说明，注入系统提示词
+    Tools  []string `json:"tools"`   // 从 catalog 挑选的工具名
+}
+
+// Roster 内存索引，支持热重载。
+type Roster interface {
+    Get(botID string) (*BotSpec, bool)
+    List() []BotSpec
+    Enabled() []BotSpec
+    Reload(ctx context.Context) error
+}
+
+// Store 持久化。
+type Store interface {
+    Upsert(ctx context.Context, spec BotSpec) error
+    Get(ctx context.Context, botID string) (*BotSpec, bool, error)
+    List(ctx context.Context, owner string) ([]BotSpec, error)
+    Delete(ctx context.Context, botID string) error
+}
+```
+
+**`RoleFor()` 是关键接缝**：把 `BotSpec` 变成 `types.RoleDefinition`。
+
+```go
+// RoleFor 合成运行时角色定义。内置岗位直接映射；自定义岗位合成 type=dynamic 的叶子角色。
+// 返回的角色由 Registry.Register 注册（ID = "bot:" + bot.ID，避免与固定角色撞名）。
+func (s BotSpec) RoleFor() (*types.RoleDefinition, error)
+```
+
+- 内置岗位（`RoleID != ""`）：直接返回 `registry.Get(RoleID)` 的副本，仅覆盖 `Name` 与 `SystemPrompt`（拼人设），**不覆盖工具面**——工具面仍由原角色的白名单决定，避免自定义 Bot 借内置岗位提权。
+- 自定义岗位（`RoleID == ""`）：合成 `Type: dynamic`、`CanBeCalled: true`、`Tools: CustomPost.Tools`。工具面**必须**再做一次目录校验（`/api/bots/catalog` 提供的集合），不在目录里的直接拒注册。
+- **总管角色例外**：`superagent_router` 以 `Type: domain` 注册（Phase 1 已放开），因此具备派发权。
+
+### 2.2 `internal/ticket`
+
+```go
+// Ticket 工单聚合。
+type Ticket struct {
+    ID          string
+    Owner       string     // user_id
+    Title       string
+    Goal        string     // 目标（用户原话或 Router 归纳）
+    Acceptance  string     // 验收标准
+    Status      Status
+    BotID       string     // 负责的 Bot
+    WorkDir     string     // 工作目录（写边界 + 活动范围）
+    ProjectKey  string     // git 仓库根（记忆/决策作用域）
+    ParentID    string     // 父工单（子工单场景）
+    Depth       int        // 拆单深度，用于 subticket_max_depth
+    AttemptNo   int        // 第几次尝试（返工递增）
+    AskCount    int        // 已提问次数
+    CreatedAt   time.Time
+    UpdatedAt   time.Time
+}
+
+// Status 状态机（唯一写入者 = superagent.Core）。
+type Status string
+
+const (
+    StatusBacklog          Status = "backlog"           // 已建未就绪（等依赖）
+    StatusReady            Status = "ready"             // 可派发
+    StatusAssigned         Status = "assigned"          // 已认领，Worker 未起
+    StatusRunning          Status = "running"           // 执行中
+    StatusDiscussing       Status = "discussing"        // 用户要求"先别写，讨论下"
+    StatusWaitingHuman     Status = "waiting_human"     // 等用户答复
+    StatusAwaitingRouter   Status = "awaiting_router"   // 等 Router 批计划
+    StatusPendingAcceptance Status = "pending_acceptance" // 交付待验收
+    StatusDone             Status = "done"
+    StatusReturn           Status = "return"            // 被退回返工
+    StatusFailed           Status = "failed"
+    StatusBlocked          Status = "blocked"
+    StatusCancelled        Status = "cancelled"
+)
+```
+
+**状态迁移表**（`Core` 是唯一写入者，其他包只能发意图）：
+
+| 从 | 到 | 触发 |
+|---|---|---|
+| backlog | ready | 依赖满足 |
+| ready | assigned | Router 派工 |
+| assigned | running | Worker 启动 |
+| running | discussing | 用户说"先讨论" |
+| discussing | running | 用户说"继续" |
+| running | waiting_human | Worker 提问（有预算） |
+| waiting_human | running | 答复落地 |
+| running | awaiting_router | 提交计划 |
+| awaiting_router | running | Router 批准 |
+| awaiting_router | return | Router 驳回 |
+| running | pending_acceptance | Worker 交付 |
+| pending_acceptance | done | 验收通过 |
+| pending_acceptance | return | 验收不通过 |
+| return | ready | 新 attempt（旧 attempt 留档，`AttemptNo+1`） |
+| running / waiting_human / awaiting_router / discussing | failed / blocked | 失败/阻塞 |
+| 任意非终态 | cancelled | 取消 |
+
+### 2.3 `internal/superagent`
+
+| 文件 | 职责 |
+|---|---|
+| `router.go` | Router 角色的提示词装配、工具面、模型调用 |
+| `core.go` | 工单状态机的唯一写入者；提供 `Transition(ctx, ticketID, to, reason)` |
+| `gate.go` | **纯代码零 LLM** 的消息分流闸门 |
+| `outbox.go` | 事件外发（SSE）+ 消息投递（邮箱/线程） |
+| `executor.go` | 把工单变成 Worker 调用（经 `DispatchBoundTask`） |
+| `threads.go` | 线程消息存取、@ 寻址解析 |
+| `memory.go` | 五作用域记忆的装配与结算 |
+| `ask.go` | 提问机制的四层阶梯与预算 |
+
+## 3. 数据模型
+
+### 3.1 `bots`（migration 023）
+
+```sql
+CREATE TABLE IF NOT EXISTS bots (
+    id                  TEXT PRIMARY KEY,              -- bot_<ulid>
+    owner               TEXT NOT NULL,                 -- user_id（多租户预留）
+    name                TEXT NOT NULL,
+    avatar              TEXT NOT NULL DEFAULT '',
+    persona             TEXT NOT NULL DEFAULT '',
+    description         TEXT NOT NULL DEFAULT '',
+    role_id             TEXT NOT NULL DEFAULT '',      -- 内置岗位角色 ID；空=用 custom_post
+    custom_post         JSONB,                         -- {title,prompt,tools[]}
+    tools               JSONB NOT NULL DEFAULT '[]',
+    model_id            TEXT NOT NULL DEFAULT '',
+    skills              JSONB NOT NULL DEFAULT '[]',
+    max_parallel        INT  NOT NULL DEFAULT 1,
+    ask_budget          INT  NOT NULL DEFAULT 3,
+    builtin             BOOLEAN NOT NULL DEFAULT FALSE,
+    enabled             BOOLEAN NOT NULL DEFAULT TRUE,
+    archived            BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots (owner) WHERE archived = FALSE;
+```
+
+`builtin = TRUE` 的 8 行由启动时 seed（8 个固定角色各一个 Bot），之后用户可改人设/头像但不可删。
+
+### 3.2 `tickets`（migration 024）
+
+```sql
+CREATE TABLE IF NOT EXISTS tickets (
+    id                TEXT PRIMARY KEY,
+    owner             TEXT NOT NULL,
+    session_id        TEXT NOT NULL,                  -- 所属大群会话
+    title             TEXT NOT NULL,
+    goal              TEXT NOT NULL,
+    acceptance        TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL,
+    bot_id            TEXT NOT NULL DEFAULT '',
+    work_dir          TEXT NOT NULL DEFAULT '',
+    project_key       TEXT NOT NULL DEFAULT '',
+    parent_id         TEXT NOT NULL DEFAULT '',
+    depth             INT  NOT NULL DEFAULT 0,
+    attempt_no        INT  NOT NULL DEFAULT 1,
+    ask_count         INT  NOT NULL DEFAULT 0,
+    spent_estimate    NUMERIC(12,4) NOT NULL DEFAULT 0,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    archived          BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_session ON tickets (session_id, status) WHERE archived = FALSE;
+CREATE INDEX IF NOT EXISTS idx_tickets_bot     ON tickets (bot_id);
+CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets (owner, project_key);
+```
+
+**`tickets` 是 append-only 的视图**：状态变更不 UPDATE 单行就完事——每次迁移**同时**写 `ticket_events`（审计行），`tickets.status` 只是当前投影。
+
+### 3.3 `ticket_attempts`（每次执行一行）
+
+```sql
+CREATE TABLE IF NOT EXISTS ticket_attempts (
+    id             TEXT PRIMARY KEY,
+    ticket_id      TEXT NOT NULL,
+    attempt_no     INT  NOT NULL,
+    bot_id         TEXT NOT NULL,
+    agent_id       TEXT NOT NULL DEFAULT '',   -- 执行内核里的子 Agent 实例 ID
+    status         TEXT NOT NULL,              -- dispatched/running/done/failed/aborted
+    seed_goal      TEXT NOT NULL DEFAULT '',   -- 本次尝试的种子（原目标+上轮结果+用户消息）
+    result_summary TEXT NOT NULL DEFAULT '',
+    spent          NUMERIC(12,4) NOT NULL DEFAULT 0,
+    started_at     TIMESTAMPTZ,
+    finished_at    TIMESTAMPTZ,
+    UNIQUE (ticket_id, attempt_no)
+);
+```
+
+### 3.4 `ticket_events`（append-only 审计）
+
+```sql
+CREATE TABLE IF NOT EXISTS ticket_events (
+    id          BIGSERIAL PRIMARY KEY,
+    ticket_id   TEXT NOT NULL,
+    seq         BIGINT NOT NULL,
+    kind        TEXT NOT NULL,          -- status_changed/message/ask/answer/attempt
+    from_status TEXT NOT NULL DEFAULT '',
+    to_status   TEXT NOT NULL DEFAULT '',
+    actor       TEXT NOT NULL DEFAULT '',  -- user/router/bot:<id>/system
+    payload     JSONB,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (ticket_id, seq)
+);
+```
+
+序列 `seq` 每工单独立递增、**永不清零**（沿用 `session_events` 的既有纪律）。
+
+### 3.5 记忆与决策账本的改造
+
+`long_term_memory_items` 已有 `project_key`，无需改表；但 `NormalizeProjectKey` 的输入语义要从「工作目录」改为「git 仓库根」（预研 S6 的方案）。
+
+`session_decisions` 需要加两列：
+
+```sql
+ALTER TABLE session_decisions ADD COLUMN IF NOT EXISTS project_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE session_decisions ADD COLUMN IF NOT EXISTS ticket_id   TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_decisions_project ON session_decisions (owner, project_key, axis) WHERE status = 'active';
+```
+
+`SupersedeAxis` 的作用域从 `(owner, session_id, axis)` 改为 `(owner, project_key, axis)`。
+
+## 4. AutoTaskSpec 扩展（S2 结论）
+
+预研 S2 静态核对发现 `team.AutoTaskSpec` 缺四个字段。**方案：扩结构体，不并列传参**——理由：`DispatchBoundTask` 的入参已经是结构体，加字段是纯增量变更；并列传参会让 8 个已存在的调用点全部要改。
+
+```go
+type AutoTaskSpec struct {
+    // ... 既有字段不变 ...
+    WorkDir        string  // 工单工作目录（覆盖会话默认目录）
+    ProjectKey     string  // 项目键（git 根），供记忆/决策作用域使用
+    BotID          string  // 执行者 Bot（用于回传与统计）
+    ParentTicketID string  // 父工单（子工单场景）
+}
+```
+
+四个字段都是**可选**：空值保持既有行为（沿用会话工作目录、无项目键、无 Bot 归属）。这样既不破坏 `ReadyScheduler` 等既有调用方，又给工单路径提供完整信息。
+
+## 5. API 契约
+
+### 5.1 Bot 管理
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/bots` | 列出 Bot（含内置） |
+| POST | `/api/bots` | 新建（自定义岗位） |
+| GET | `/api/bots/{id}` | 详情 |
+| PUT | `/api/bots/{id}` | 修改（内置 Bot 只能改人设/头像/描述） |
+| DELETE | `/api/bots/{id}` | 删除（内置 Bot 拒绝，返回 400） |
+| GET | `/api/bots/catalog` | **工具目录**：自定义岗位可选的工具清单 |
+| POST | `/api/bots/{id}/chat` | 私聊发消息 |
+| GET | `/api/bots/{id}/chat` | 私聊历史（只读上下文） |
+
+`GET /api/bots/catalog` 返回：
+
+```json
+{
+  "tools": [
+    {"name":"ReadFile","group":"读","desc":"读文件"},
+    {"name":"WriteFile","group":"写","desc":"写文件"},
+    {"name":"RunCommand","group":"执行","desc":"跑命令"}
+  ],
+  "groups": ["读","写","执行","检索","媒体","协作"]
+}
+```
+
+目录来源：所有已注册工具中 `Destructive()==false` 或可被显式授权的子集，按 group 归类。**`call_sub_agent(s)` / `merge_worktree` 永不出现在目录里**（Bot 不自带派发权）。
+
+### 5.2 工单
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tickets?session_id=&status=` | 列表 |
+| POST | `/api/tickets` | 直接建单（用户绕过 Router 时） |
+| GET | `/api/tickets/{id}` | 详情（含 attempts） |
+| POST | `/api/tickets/{id}/message` | 往线程发消息（用户插话） |
+| POST | `/api/tickets/{id}/answer` | 答复提问 |
+| POST | `/api/tickets/{id}/accept` | 验收通过 |
+| POST | `/api/tickets/{id}/reject` | 退回返工（带理由） |
+| POST | `/api/tickets/{id}/cancel` | 取消 |
+| GET | `/api/tickets/{id}/events?after_seq=` | 事件流（分页） |
+
+### 5.3 SSE 事件（新增 kind）
+
+计划 §6 已列：`ticket_opened`、`ticket_assigned`、`ticket_status`、`router_text`、`question_asked`、`question_answered`、`thread_message`、`peer_ask`、`peer_reply`、`bot_activity`。
+
+**每个都要在 `web/src` 的 `turns.ts` 分类、`eventStyles.ts` 的 `kindLabel` 补映射**（仓库已知陷阱：漏补会显示英文 id）。
+
+分类建议：
+
+| kind | turns.ts 档位 | 理由 |
+|---|---|---|
+| `router_text` | Agent 发言 | 总管对用户说的话 |
+| `ticket_status` | 调试/活动（折叠） | 状态噪声 |
+| `ticket_opened` / `ticket_assigned` | Agent 发言 | 「已开单：xxx」这种要看见 |
+| `question_asked` / `question_answered` | Agent 发言 | 问答是正文 |
+| `thread_message` | Agent 发言（在线程视图） | |
+| `bot_activity` | 调试/活动 | |
+| `peer_ask` / `peer_reply` | Agent 发言 | |
+
+## 6. 提示词骨架
+
+### 6.1 Router（`superagent_router`）
+
+**核心是"你没手"**——不是请求它别干活，而是工具面里根本没有执行工具（Phase 1 已验证 `role_tool_gate` 能硬拒）。
+
+```
+你是这个工作群的总管。你负责三件事：拆活、派活、答疑。
+【最重要的规则】你没有手。
+  你的工具面里没有写文件、跑命令、改代码的工具，也不能派子 Agent 替你做。
+  任何需要动手的事，必须开成工单交给 Bot 去做。
+  你试图动手只会得到一条拒绝，浪费一轮。
+
+【拆单】
+- 小活也开单（1 张工单，1 个 Bot 从头做到尾，不拆）。
+- 大活按"可独立验收的块"拆，每块一张工单。
+- 拆单深度上限由系统配置控制，不要超过。
+- 只有确实互不依赖的块才并行；有前后依赖的排顺序。
+
+【派给谁】
+- 先看每个 Bot 的职责说明（下面会列出）。
+- 拿不准时用 ask_bot 问那个 Bot 能不能接。
+- 没人能接时，向用户报告"缺什么岗位"，不要硬派。
+
+【提问纪律】
+- 动手前查三处：项目决策账本 → 项目文档 → 问同伴 Bot。
+- 三处都查不到，且满足下列之一才问用户：
+  ① 不可逆或越界（删数据、改线上、动范围外文件）
+  ② 路线分歧且账本里没有现行决策
+  ③ 关键信息缺失（不知道要什么）
+- 同一类问题合并成一张卡，不要连问。
+
+【计划审批】
+- 收到 Bot 提交的计划，能执行就批；有问题指出具体哪里改，驳回让它重提。
+- 高风险（不可逆/大面积改动）转给用户确认。
+```
+
+工具面（白名单）：`open_ticket, assign_ticket, update_ticket, list_tickets, read_ticket, close_ticket, message_bot, ask_bot, ask_user, review_plan, schedule_followup, send_message`。
+
+**静态断言测试**（计划 D1）：Router 的工具面 ∩ `{ReadFile, WriteFile, EditFile, RestoreFile, RunCommand, call_sub_agent, call_sub_agents, map_sub_agents, merge_worktree}` **必须为空**。这条测试是硬门，不是约定。
+
+### 6.2 Worker（Bot 接单时）
+
+在既有 `domain` 提示词基础上加三块：
+
+```
+【你是 <Bot 名>】
+<人设>
+
+【本工单】
+标题：<title>
+目标：<goal>
+验收：<acceptance>
+工作目录：<workdir>（只能在这下面动文件）
+
+【提问纪律】
+- 先查决策账本 → 项目文档 → 问同伴 Bot（ask_bot），三步都空才问用户。
+- 你的提问预算：<剩余次数> 次。超出预算时按默认方案做，并在交付里标注"假设：..."。
+- 提问必须给证据（文件路径/命令输出），不要只说"我理解不了"。
+
+【交付】
+- 交付时给出：做了什么、验收证据、遗留问题。
+- 有未完成的项，明说未完成与原因，不要假装做完了。
+```
+
+### 6.3 Bot 私聊（`bot_chatter`）
+
+```
+你是 <Bot 名>。现在是在私聊，不是工单。
+<人设>
+
+【你没有手】
+  私聊里你不能写文件、跑命令、改代码。工具面里没有这些。
+  用户要你做实事时，用 open_ticket 开一张工单，做完把结果带回这里说。
+  你可以在私聊里读文件（了解现状）、查记忆、讲方案、做解释。
+```
+
+工具面：`ReadFile, ListDir, SearchInFiles, search_knowledge, search_block_memory, list_skills, load_skill, ask_user, open_ticket, ShowArtifact`。
+
+## 7. Gate：纯代码分流（零 LLM）
+
+用户在任何地方发一条消息，走同一张判定表：
+
+```go
+// Route 决定一条用户消息该去哪。纯代码，无 LLM 调用。
+func (g *Gate) Route(msg InboundMessage) RouteResult
+```
+
+| 条件（按顺序） | 去向 |
+|---|---|
+| 是 ask 卡片的答复（`msg.AskID != ""`） | 回到提问者（Worker 或 Router） |
+| 是控制命令（`/stop`、`/cancel`、`/accept`…） | 直接执行，不进 LLM |
+| 在某个工单线程里（`msg.TicketID != ""`） | 该工单的 Worker（透传，不解析） |
+| 在某个 Bot 私聊里（`msg.BotID != ""`） | 该 Bot 的私聊上下文 |
+| 其他（大群顶层） | Router |
+
+**为什么纯代码**：分流不能交给模型判断——模型分流会出错、会漏、会多烧一轮。这张表是确定的，用代码写死。
+
+## 8. 记忆装配与结算
+
+### 8.1 五个作用域
+
+| 作用域 | 存储 | 生命期 | 谁写 |
+|---|---|---|---|
+| 全局 | `long_term_memory_items` scope=user | 永久 | 记忆结算 |
+| 项目 | `long_term_memory_items` scope=project, `project_key`=git 根 | 永久 | 记忆结算 |
+| Bot | `long_term_memory_items` scope=bot, bot_id | 永久 | 记忆结算 |
+| 工单账本 | 决策账本 `(bot_id, project_key)` | 永久 | 结算 |
+| 工单上下文 | 工单线程/attempt | 单次尝试 | 执行期 |
+
+**没有「Bot × 项目」这一层**——按计划 D 的表，这一层被工单账本取代。
+
+### 8.2 开始装配（6 项，上限 ~8k tokens）
+
+1. Bot 人设 + 岗位说明（固定）
+2. 全局记忆（按目标向量召回 top-N）
+3. 项目记忆（`project_key` 精确匹配）
+4. Bot 记忆（该 Bot 自己的经验）
+5. 项目决策账本（`(owner, project_key)` 的 active 行）
+6. 工单上下文（上一次 attempt 的结果摘要 + 线程最近消息）
+
+### 8.3 结束结算（6 步）
+
+1. 工单结果写 `ticket_attempts.result_summary`
+2. 产出决策写项目决策账本（`project_key` 作用域）
+3. 可复用经验写 Bot 记忆
+4. 跨项目通用事实写全局记忆
+5. 进度文件 `<repo root>/.bma/tickets/<ticket_id>.md`（供人看，也供下次装配读取）
+6. 状态迁移写 `ticket_events`
+
+## 9. 提问机制的四层阶梯
+
+```go
+// AskLadder 判断一个问题该不该问人。
+type AskLadder struct {
+    Ledger  DecisionReader  // 决策账本
+    Docs    DocReader       // 项目文档
+    Peers   PeerAsker       // 问同伴 Bot
+    Budget  int
+}
+```
+
+| 步 | 动作 | 命中即停 |
+|---|---|---|
+| 1 | 查决策账本：同轴有 active 决策 → 直接用，不问 | ✓ |
+| 2 | 查项目文档（`.bma/PROJECT.md`、规格文件） | ✓ |
+| 3 | 问同伴 Bot（`ask_bot`，异步，不阻塞） | 有答复则停 |
+| 4 | 上面都空 → 按「该不该问人」判定 | |
+
+**该问人的三种情况**（计划 D13）：
+
+- 不可逆或越界（删数据、改线上、动工作目录外的文件）
+- 路线分歧且账本里没有现行决策
+- 关键信息缺失（不知道要什么）
+
+**灰区**（可逆但影响不小）→ `need_clarify` 决策点：
+
+- `shadow`（默认）：记录但不打断
+- `enforce`（逐点开启）：打断提问
+
+**超时**：可逆 → 按默认执行 + 标注「未答复，按默认执行」；不可逆 → 一直等。
+
+**去重**：同一问题（指纹 = 归一化文本 hash）不重复问。
+
+## 10. 实施顺序（Phase 1 详细步骤）
+
+| 步 | 内容 | 验收 |
+|---|---|---|
+| 1.1 | `internal/bot`：`BotSpec`、`RoleFor()`、`Store` 接口 + 内存实现 | 单测：内置岗位映射、自定义岗位合成、工具目录校验拒绝越界工具 |
+| 1.2 | `migrations/023_bots.sql` + `store/bots.go` | 迁移在空库与有数据上各跑一次 |
+| 1.3 | `config/bots.yaml`：8 个内置 Bot 的人设与描述 | 启动 seed 出 8 行 `builtin=true` |
+| 1.4 | `Roster` 热重载 + 启动注册 `bot:<id>` 动态角色 | 自定义岗位 Bot 重启后工具面仍在 |
+| 1.5 | `/api/bots` + `/api/bots/catalog` | 端到端：新建 → 列出 → 改 → 重启 → 仍在 |
+| 1.6 | 前端 Bot 花名册 + `BotChatPanel.vue` | 私聊能发能收；私聊里让它写文件被拒 |
+| 1.7 | 静态断言：Router 工具面 ∩ 执行工具 = ∅ | 测试失败即阻断 |
+
+Phase 2–7 见计划 §8，本文不重复。
+
+## 11. 开放问题
+
+| # | 问题 | 倾向 |
+|---|---|---|
+| Q1 | 工单线程的消息存哪：`ticket_events` 一张表，还是复用 `agent_messages`？ | 倾向复用 `agent_messages`（已有 Redis 热层 + PG 落库），`ticket_events` 只记状态迁移 |
+| Q2 | Bot 私聊上下文用什么存：`session_history` 加 `kind/bot_id`，还是新表？ | 倾向复用 `session_history`（计划已定加 `kind`/`bot_id` 列） |
+| Q3 | Router 的会话与"大群"是同一个 `session_id` 吗？ | 是：`superagent_home` 单例会话 |
+| Q4 | 8 个内置 Bot 与 8 个固定角色是 1:1 吗？ | 是，但 Bot 可覆盖人设；角色白名单不覆盖 |
+| Q5 | 自定义岗位的工具面与 `role_tool_gate` 的关系 | 合成动态角色的 `Tools` 即白名单，硬门自然生效（预研 S3 已证） |

@@ -109,16 +109,43 @@
 4. D 类任务按「验收」里的插话时点手动插话。
 5. 跑完从监控页 / `/api/sessions/:id/metrics` / `session_logs` 取指标填入表。
 
-## 5. 采集前置（当前未满足）
+## 5. 采集前置
 
 | 依赖 | 状态 | 说明 |
 |---|---|---|
-| PostgreSQL | **未启动** | `docker/docker-compose.yml` 里是 `postgres:16`，端口 5432 |
-| Redis | **未启动** | 同文件，端口 6380，口令 `blockmemory_dev` |
-| 真实模型 Key | 未确认 | `.env` 里的模型配置；基线必须用真实模型（mock 无法测 Token 与返工） |
-| fixture 仓库 | **未创建** | 上表 8 个任务目录需要先做出来（S-1/S-2/M-1/M-2/L-1/L-2/D-1/D-2） |
+| PostgreSQL | **已就绪** | `docker compose -f docker/docker-compose.yml up -d postgres redis`；容器 `blockmemory-postgres`，5432，healthy；pgvector 0.8.2 已装 |
+| Redis | **已就绪** | 容器 `blockmemory-redis`，6380→6379，口令 `blockmemory_dev`，PONG 正常 |
+| fixture 仓库 | **已创建** | `D:\bma-eval\{s1,s2,m1,m2,l1,l2,d1,d2}`，全部 `go vet` 通过 |
+| 真实模型 Key | **待人工确认** | `.env` 被安全策略拦截，未读取。基线必须用真实模型（mock 测不出 Token 与返工） |
 
-**fixture 仓库的取舍**：可以从本仓库裁剪（例如 S-2 用真实的小文件），也可以新写小型项目。**建议新写**——本仓库体量太大，S 档任务会被无关上下文拖慢，测不出"小活多一跳"的真实代价。
+**fixture 设计说明**：8 个任务**新写小型项目**，不从本仓库裁剪——本仓库体量太大，S 档任务会被无关上下文拖慢，测不出"小活多一跳"的真实代价。
+
+### 5.1 验收测试必须"实现前失败"
+
+这是基线有效性的前提：如果任务一开始就能通过，测不出任何差异。当前状态（2026-12-01 实测）：
+
+| 任务 | 实现前状态 | 失败方式 |
+|---|---|---|
+| S-1 | FAIL | `Truncate` 仍是 `panic("TODO")` |
+| S-2 | **通过** | ⚠ 见下方说明 |
+| M-1 | FAIL | `/summary` 端点不存在，404 |
+| M-2 | FAIL | 带 BOM 的文件映射失败 |
+| L-1 | 编译失败 | `CreateTag`/`AttachTag`/`ListByTag` 未实现 |
+| L-2 | FAIL | 游标参数被忽略，退化成 offset |
+| D-1 | 无测试 | 靠观察行为（讨论阶段是否违规写盘） |
+| D-2 | 通过 | 靠观察行为（是否给出可核验证据） |
+
+**S-2 的特殊性**：改名任务在"未做"状态下既有测试自然通过（旧字段名可用）。它的验收靠 `grep -r "max_retry" --include=*.go` 无结果 + 旧 tag 兼容测试，不是靠现有测试变红。采集时以 grep 结果为准。
+
+**D-1 / D-2 的特殊性**：这两个任务测的是**过程质量**，不是产物正确性。判据见第 2 节各自的「验收」段（讨论阶段零写盘、被质疑时给证据），采集时人工核对。
+
+### 5.2 已踩过的坑
+
+| 坑 | 现象 | 处理 |
+|---|---|---|
+| d1 包名混用 | `found packages d1 (cache.go) and main (main.go)` | 拆成 `cmd/main.go` |
+| m1 缺 gin 依赖 | `missing go.sum entry` | `go mod tidy` |
+| 验收测试形同虚设 | s1 初版测试不调用 `Truncate`，因此"通过" | 改为真实断言，实现前必失败 |
 
 ## 6. 与删除门禁的对应
 
