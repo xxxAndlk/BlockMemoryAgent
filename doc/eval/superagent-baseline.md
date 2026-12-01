@@ -116,7 +116,8 @@
 | PostgreSQL | **已就绪** | `docker compose -f docker/docker-compose.yml up -d postgres redis`；容器 `blockmemory-postgres`，5432，healthy；pgvector 0.8.2 已装 |
 | Redis | **已就绪** | 容器 `blockmemory-redis`，6380→6379，口令 `blockmemory_dev`，PONG 正常 |
 | fixture 仓库 | **已创建** | `D:\bma-eval\{s1,s2,m1,m2,l1,l2,d1,d2}`，全部 `go vet` 通过 |
-| 真实模型 Key | **待人工确认** | `.env` 被安全策略拦截，未读取。基线必须用真实模型（mock 测不出 Token 与返工） |
+| 后端可启动 | **已验证** | 用临时配置（避开 `.env`）起在 `127.0.0.1:10011`，`/api/health` 返回 postgres connected (3ms) / redis connected (2ms)；从 PG 恢复 19 个历史会话。见 §5.3 |
+| 真实模型 Key | **待人工确认** | `.env` 被安全策略拦截，未读取。日志显示各角色 `api_key=missing`——**基线必须先配好模型**，mock 测不出 Token 与返工 |
 
 **fixture 设计说明**：8 个任务**新写小型项目**，不从本仓库裁剪——本仓库体量太大，S 档任务会被无关上下文拖慢，测不出"小活多一跳"的真实代价。
 
@@ -138,6 +139,33 @@
 **S-2 的特殊性**：改名任务在"未做"状态下既有测试自然通过（旧字段名可用）。它的验收靠 `grep -r "max_retry" --include=*.go` 无结果 + 旧 tag 兼容测试，不是靠现有测试变红。采集时以 grep 结果为准。
 
 **D-1 / D-2 的特殊性**：这两个任务测的是**过程质量**，不是产物正确性。判据见第 2 节各自的「验收」段（讨论阶段零写盘、被质疑时给证据），采集时人工核对。
+
+### 5.3 后端启动验证（2026-12-01 实测）
+
+不读 `.env` 也能验证后端可运行：用临时配置 + `BMA_HOME`。
+
+```bat
+set BMA_HOME=D:\data\project\BlockMemoryAgent
+cd /d D:\data\project\BlockMemoryAgent\backend
+go build -o zz-bma-verify.exe .
+zz-bma-verify.exe -config D:\tmp\bmav\config.yaml -env D:\tmp\bmav\empty.env ^
+  -roles config\roles.yaml -soul config\soul.md -skills config\skills.yaml
+```
+
+临时配置只需覆盖三处（其余沿用 `config/config.yaml`）：`postgres.dsn`、`redis.password`、`http.addr`（用 10011 避开开发实例的 10010）。
+
+实测输出要点：
+
+- `[bootstrap] prompts version: 20261107-1 (built-in roles=8)`
+- `model role=... api_key=missing` × 11 —— **这是采集基线的真实阻塞点**
+- `[agent] restore matrix: restored=19` → `从历史恢复了 19 个会话`
+- `BlockMemoryAgent 服务启动: http://localhost127.0.0.1:10011`（地址拼接有个既有小瑕疵，不影响监听）
+- `docker 依赖自检通过: docker 29.6.1；bma 容器 running=2 stopped=0`
+
+**两个必须注意的点**：
+
+1. `BMA_HOME` 必须指向仓库根，否则 `agent.default_workdir=workspace` 解析失败、装配中断。
+2. `-config` 等参数在 Windows 下必须用 **Windows 路径**（`D:\tmp\...`）；WSL 的 `/tmp/...` 传进去会变成 `\tmp\...` 找不到。
 
 ### 5.2 已踩过的坑
 
