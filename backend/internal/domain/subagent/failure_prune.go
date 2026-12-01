@@ -201,7 +201,7 @@ func (d *Dispatcher) ReviveFork(ctx context.Context, node orchestrator.Node, use
 	meta := &subAgentMeta{cancel: baseCancel, parentID: parentID, sessionID: sid, wallClock: effectiveTimeout}
 	d.subMeta.Store(newID, meta)
 	ev := newEvidence()
-	if roleDef.ID != "meta" {
+	if !d.registry.IsMetaRole(roleDef.ID) {
 		d.activity.Store(newID, ev)
 	}
 	d.ensurePatrol()

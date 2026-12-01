@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/blockmemory/agent/backend/internal/domain/role"
+
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 )
 
@@ -71,14 +73,33 @@ type TaskLedger struct {
 	bySess map[string][]*ledgerEntry
 	seq    map[string]int
 	seeded map[string]bool // 每会话只从树播种一次（重启恢复场景）
+
+	// registry 角色注册表，用于按类型判定"父是否顶层编排者"（2026-12-01）：
+	// 台账只记顶层直派的活，Bot 模式顶层角色 ID 不再恒为 meta，按 ID 比较会漏记。
+	// nil 时回退 ID 语义（包内测试构造零值台账的历史用法）。
+	registry *role.Registry
+}
+
+// isTopLevelParent 判断 parentID 对应的是否为顶层元编排者。
+func (l *TaskLedger) isTopLevelParent(parentID string) bool {
+	roleID := roleIDFromAgentID(parentID)
+	if l != nil && l.registry != nil {
+		return l.registry.IsMetaRole(roleID)
+	}
+	return roleID == "meta" // rolid-ok: nil registry 时的兜底，正常装配走上面的类型判定
 }
 
 // newTaskLedger 构造空台账。
-func newTaskLedger() *TaskLedger {
+func newTaskLedger() *TaskLedger { return newTaskLedgerWithRegistry(nil) }
+
+// newTaskLedgerWithRegistry 构造带角色注册表的台账（2026-12-01）：
+// 用于按角色类型判断"父是否顶层编排者"，Bot 模式顶层 ID 不再恒为 meta。
+func newTaskLedgerWithRegistry(reg *role.Registry) *TaskLedger {
 	return &TaskLedger{
-		bySess: make(map[string][]*ledgerEntry),
-		seq:    make(map[string]int),
-		seeded: make(map[string]bool),
+		bySess:   make(map[string][]*ledgerEntry),
+		seq:      make(map[string]int),
+		seeded:   make(map[string]bool),
+		registry: reg,
 	}
 }
 
@@ -102,7 +123,7 @@ func (l *TaskLedger) Purge(sessionID string) {
 // 助手属领域内部实现细节，不进入 Meta 面向的台账（防噪声）。sessionID 空或
 // 父非 meta 时 no-op。
 func (l *TaskLedger) RecordDispatch(sessionID, parentID, childID, domain, brief, note string) {
-	if l == nil || sessionID == "" || roleIDFromAgentID(parentID) != "meta" {
+	if l == nil || sessionID == "" || !l.isTopLevelParent(parentID) {
 		return
 	}
 	l.mu.Lock()
@@ -152,7 +173,7 @@ func (l *TaskLedger) LastEntryByChild(sessionID, childID string) (ledgerEntry, b
 // 记录终态摘要与修改文件。匹配该 childID 最后一条进行中条目就地收口；找不到
 //（条目被容量淘汰或台账晚于派发启用）则补记一条终态记录。过滤规则同 RecordDispatch。
 func (l *TaskLedger) RecordTerminal(sessionID, parentID, childID, summary string, files []string) {
-	if l == nil || sessionID == "" || roleIDFromAgentID(parentID) != "meta" {
+	if l == nil || sessionID == "" || !l.isTopLevelParent(parentID) {
 		return
 	}
 	status := ledgerDone
@@ -263,7 +284,7 @@ func (l *TaskLedger) Render(sessionID string, tree ledgerTreeView) string {
 func (l *TaskLedger) seedLocked(sessionID string, nodes []orchestrator.Node) {
 	l.seeded[sessionID] = true
 	for _, n := range nodes {
-		if roleIDFromAgentID(n.ParentID) != "meta" {
+		if !l.isTopLevelParent(n.ParentID) {
 			continue // 只记 Meta 直派任务（与 RecordDispatch 过滤一致）
 		}
 		l.seq[sessionID]++

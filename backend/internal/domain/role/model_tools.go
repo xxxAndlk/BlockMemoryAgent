@@ -43,14 +43,20 @@ type ModelSwitcher interface {
 	SwitchModel(ctx context.Context, roleID, modelID, thinking string) (types.AgentModelConfig, error)
 }
 
+// lightweightRoleID 是轻量模型的伪角色 ID：全局基础设施工（历史总结/query 改写/检索），
+// 不是 roles.yaml 里的可派发角色。
+const lightweightRoleID = "lightweight"
+
 // modelToolTargets 返回 set_role_model 允许的目标角色集：
-// 可切换角色去掉 meta 与 lightweight。meta 是决策者本身（自换模型会移动后续所有
-// 判断的基线）；lightweight 是全局基础设施工（总结/改写/检索），换档属用户侧决策。
-// 二者仍可经 TUI /model 或 Web 选择器手动切换。
+// 可切换角色去掉顶层元编排者与 lightweight。顶层编排者是决策者本身（自换模型会移动
+// 后续所有判断的基线）；lightweight 是全局基础设施工，换档属用户侧决策。
+// 二者仍可经 Web 选择器手动切换。
+// 2026-12-01：顶层判定由 `r == "meta"` 改为按角色类型——Bot 模式顶层角色 ID 任意命名，
+// 按 ID 比较会让 Bot 用模型工具把自己换掉（移动判断基线）。
 func modelToolTargets(switcher ModelSwitcher) []string {
 	var out []string
 	for _, r := range switcher.SwitchableRoles() {
-		if r == "meta" || r == "lightweight" {
+		if r == lightweightRoleID || isMetaRoleID(r) {
 			continue
 		}
 		out = append(out, r)
@@ -59,6 +65,10 @@ func modelToolTargets(switcher ModelSwitcher) []string {
 	return out
 }
 
+// isMetaRoleID 判断角色 ID 是否指向顶层元编排者。
+// 只有 meta 一个：它的类型由配置合成，ID 固定；Bot 模式的顶层编排者类型是 Domain，
+// 不在本函数的排除范围内（Domain 可被模型工具换档）。
+func isMetaRoleID(roleID string) bool { return roleID == "meta" } // rolid-ok
 // listModelsTool 实现 list_models 工具：列出注册表条目与各可切换角色的当前绑定。
 type listModelsTool struct {
 	switcher ModelSwitcher

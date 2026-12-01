@@ -892,7 +892,7 @@ func (s *ReactService) enhanceUserInput(ctx context.Context, sessionID, content 
 			boardFailed[ft.Domain] = true
 		}
 		for _, n := range t.Snapshot() {
-			if n.Role != "domain" || (n.Status != orchestrator.StatusFailed && n.Status != orchestrator.StatusCancelled) {
+			if !s.roleRegistry.IsDomainRole(n.Role) || (n.Status != orchestrator.StatusFailed && n.Status != orchestrator.StatusCancelled) {
 				continue
 			}
 			if boardFailed[n.Domain] {
@@ -1331,7 +1331,11 @@ func (s *ReactService) MessageAgent(ctx context.Context, sessionID, instID, cont
 		return false, fmt.Errorf("%w: 消息内容不能为空", ErrInvalidSessionState)
 	}
 	// 主 Agent 走主对话通道，不经此端点（设计 §4 明确 meta 不开放直连）。
-	if instID == "" || instID == "meta" {
+	// 顶层 Agent 有两种可寻址形态，两者都要拒：
+	//   1. 字面量 "meta"（历史写法，meta 档会话顶层的句柄）；
+	//   2. 会话 ID 本身（MetaAgent 的 agentID 恒等于 sessionID；Bot 模式下顶层
+	//      编排者的句柄同样是会话 ID，只比 "meta" 会把它误判成可直连子 Agent）。
+	if instID == "" || instID == sessionID || s.roleRegistry.IsMetaRole(instID) {
 		return false, fmt.Errorf("%w: 主 Agent 请用主对话页", ErrAgentNotDirectable)
 	}
 	if s.messenger == nil {
@@ -3691,8 +3695,8 @@ func (s *ReactService) PauseAgent(ctx context.Context, sessionID, instID string,
 	if !ok {
 		return ErrAgentNotFound
 	}
-	if node.Role != "domain" {
-		return fmt.Errorf("%w: 仅 domain 支路支持手动暂停（叶子用 cancel，全树用 stop）", ErrInvalidSessionState)
+	if !s.roleRegistry.IsDomainRole(node.Role) {
+		return fmt.Errorf("%w: 仅领域编排支路支持手动暂停（叶子用 cancel，全树用 stop）", ErrInvalidSessionState)
 	}
 	if node.Status != orchestrator.StatusRunning {
 		return fmt.Errorf("%w: 支路 %s 状态 %s 不可暂停", ErrInvalidSessionState, instID, node.Status)
@@ -4260,7 +4264,7 @@ func (s *ReactService) resolveGearMetaRole(session *reactInternalSession) (*type
 	if r := s.roleRegistry.Get(roleID); r != nil {
 		return r, roleID
 	}
-	if roleID != "meta" {
+	if !s.roleRegistry.IsMetaRole(roleID) {
 		if r := s.roleRegistry.Get("meta"); r != nil {
 			return r, "meta"
 		}
@@ -5211,7 +5215,7 @@ func (s *ReactService) softStopPauseKind(session *reactInternalSession) PauseKin
 	}
 	if t := s.TreeFor(session.ID); t != nil {
 		for _, n := range t.Snapshot() {
-			if n.Role == "domain" && (n.Status == orchestrator.StatusRunning || n.Status == orchestrator.StatusPaused) {
+			if s.roleRegistry.IsDomainRole(n.Role) && (n.Status == orchestrator.StatusRunning || n.Status == orchestrator.StatusPaused) {
 				return PauseOnChild
 			}
 		}
@@ -5870,7 +5874,7 @@ func (s *ReactService) findEarliestPausedDomain(sessionID string) string {
 	var earliest string
 	var earliestTime time.Time
 	for _, n := range t.Snapshot() {
-		if n.Role != "domain" || n.Status != orchestrator.StatusPaused {
+		if !s.roleRegistry.IsDomainRole(n.Role) || n.Status != orchestrator.StatusPaused {
 			continue
 		}
 		if earliest == "" || n.Started.Before(earliestTime) {

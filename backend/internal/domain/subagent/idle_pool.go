@@ -539,7 +539,7 @@ func (d *Dispatcher) IdleRoster(sessionID string) []agent.IdleDomainInfo {
 	if d.treeFn != nil {
 		if t := d.treeFn(sessionID); t != nil {
 			for _, n := range t.Snapshot() {
-				if n.Role != "domain" || n.Status != orchestrator.StatusIdle {
+				if !d.registry.IsDomainRole(n.Role) || n.Status != orchestrator.StatusIdle {
 					continue
 				}
 				if d.pool.slot(sessionID, n.ID) != nil {
@@ -1398,7 +1398,7 @@ func (d *Dispatcher) RestoreSessionDomains(sessionID string) int {
 	now := time.Now()
 	restored := 0
 	for _, n := range t.Snapshot() {
-		if n.Role != "domain" {
+		if !d.registry.IsDomainRole(n.Role) {
 			continue
 		}
 		switch n.Status {
@@ -1438,7 +1438,7 @@ func (d *Dispatcher) restoreColdSlot(sessionID string, n orchestrator.Node) *dom
 	if sessionID == "" || n.ID == "" || !d.hotEnabled() || d.msgStore == nil {
 		return nil
 	}
-	if n.Role != "domain" {
+	if !d.registry.IsDomainRole(n.Role) {
 		return nil
 	}
 	if d.pool.slot(sessionID, n.ID) != nil {
@@ -1621,7 +1621,7 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 		// 查树节点，Role==domain && Status==Idle 且有 history 则重建槽。
 		// 重建在持锁外完成，下方 idle 唤醒序列持锁复核状态，竞态安全。
 		if t := d.treeFn(sessionID); t != nil {
-			if n, ok := t.Get(reuseAgentID); ok && n.Role == "domain" && n.Status == orchestrator.StatusIdle {
+			if n, ok := t.Get(reuseAgentID); ok && d.registry.IsDomainRole(n.Role) && n.Status == orchestrator.StatusIdle {
 				s = d.restoreColdSlot(sessionID, n)
 				if s != nil {
 					log.Printf("[subagent] COLD RESTORE: sub=%s domain=%s (reuse dispatch)", n.ID, n.Domain)

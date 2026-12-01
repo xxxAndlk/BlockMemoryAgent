@@ -53,8 +53,11 @@ func (d *Dispatcher) WithAutoDispatchRoles(roles []string) *Dispatcher {
 // 不走调用方临时提权；沿用 dispatchOne 的权限/预算/并发/树/台账。
 func (d *Dispatcher) DispatchBoundTask(ctx context.Context, spec team.AutoTaskSpec) (string, error) {
 	roleID := strings.TrimSpace(spec.RoleID)
-	if roleID == "" || roleID == "meta" || roleID == "domain" {
-		return "", fmt.Errorf("auto dispatch: role %q not allowed (fixed leaf roles only)", roleID)
+	// 只允许执行型角色：编排者（Meta/Domain 类型）不参与受控自动派发。
+	// 2026-12-01：从 ID 白名单改为按类型判定——Bot 模式的顶层编排角色 ID 任意命名，
+	// 旧的 ID 比较会让它绕过本门禁被自动派发成终端执行者。
+	if roleID == "" || d.registry.IsOrchestratorRole(roleID) {
+		return "", fmt.Errorf("auto dispatch: role %q not allowed (executor roles only)", roleID)
 	}
 	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
 		return "", fmt.Errorf("auto dispatch: role %q not in allowed set", roleID)
@@ -83,8 +86,9 @@ func (d *Dispatcher) WithClaimFinisher(fn func(ctx context.Context, b team.Claim
 // 权限/工具/预算/并发/树/台账全部沿用；claim 不绕过任何既有门。
 func (d *Dispatcher) DispatchClaimed(ctx context.Context, claim team.Claim) (string, error) {
 	roleID := strings.TrimSpace(claim.Task.RoleID)
-	if roleID == "" || roleID == "meta" || roleID == "domain" {
-		return "", fmt.Errorf("self claim: role %q not allowed (fixed leaf roles only)", roleID)
+	// 口径同 DispatchBoundTask：按角色类型判定，编排者不参与自认领执行。
+	if roleID == "" || d.registry.IsOrchestratorRole(roleID) {
+		return "", fmt.Errorf("self claim: role %q not allowed (executor roles only)", roleID)
 	}
 	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
 		return "", fmt.Errorf("self claim: role %q not in allowed set", roleID)

@@ -36,7 +36,7 @@ func (d *Dispatcher) settleGateAbort(ctx context.Context, parentID, subAgentID, 
 	if sid == "" || !d.isSoftStop(sid) {
 		return false
 	}
-	if roleID == "domain" {
+	if d.registry.IsDomainRole(roleID) {
 		if d.treeFn != nil {
 			if t := d.treeFn(sid); t != nil {
 				t.Pause(subAgentID, "user stop")

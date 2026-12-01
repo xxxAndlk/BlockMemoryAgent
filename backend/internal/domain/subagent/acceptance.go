@@ -678,7 +678,7 @@ func (m *AcceptanceManager) reworkFailures(ctx context.Context, sessionID string
 	}
 	var names []string
 	for _, id := range order {
-		if id == "" || id == "meta" || id == sessionID {
+		if id == "" || id == sessionID || (m.d != nil && m.d.registry.IsMetaRole(id)) {
 			// Meta 无法自修复：不复活，记未验证项。
 			for _, desc := range byAgent[id] {
 				left = append(left, acceptanceError{AgentID: "meta", Desc: desc})

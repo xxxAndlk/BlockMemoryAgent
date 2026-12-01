@@ -113,7 +113,9 @@ func TestSetAgentModelTool_Gates(t *testing.T) {
 	}
 	// meta 拒绝（无 caller 语义的调用 ctx，跳过授权门）。
 	tr.Register(orchestrator.Node{ID: "s1/meta-x", ParentID: "", Role: "meta", Status: orchestrator.StatusRunning, Started: time.Now()})
-	if res := impl.Execute(tool.WithSessionID(context.Background(), "s1"), map[string]any{"agent_id": "s1/meta-x", "model_id": "m"}); res.Success || !strings.Contains(res.Error, "meta") {
+	// 2026-12-01：错误文案改为"顶层编排 Agent"（不再点名 meta）——Bot 模式下顶层
+	// 编排者的 ID 不一定是 meta，文案要按类型描述。
+	if res := impl.Execute(tool.WithSessionID(context.Background(), "s1"), map[string]any{"agent_id": "s1/meta-x", "model_id": "m"}); res.Success || !strings.Contains(res.Error, "顶层编排") {
 		t.Errorf("meta 应拒绝: %+v", res)
 	}
 	// 终态拒绝。

@@ -783,7 +783,7 @@ func (d *Dispatcher) effectiveTimeout(subAgentID string) time.Duration {
 // 显式 wallClock>0 时取 min。此前三处逐字重复，改一处漏两处即口径漂移。
 func (d *Dispatcher) effectiveWallClock(roleID string, wallClock time.Duration) time.Duration {
 	effective := d.timeout
-	if wallClock <= 0 && roleID == "domain" && d.domainReconClock > 0 &&
+	if wallClock <= 0 && d.registry.IsDomainRole(roleID) && d.domainReconClock > 0 &&
 		(effective <= 0 || d.domainReconClock < effective) {
 		effective = d.domainReconClock
 	}
@@ -1113,7 +1113,7 @@ func (d *Dispatcher) scanStuck() {
 	d.activity.Range(func(k, v any) bool {
 		e := v.(*activityEvidence)
 		threshold := d.heartbeatTimeout
-		if d.roleIDForAgent(k.(string)) == "domain" {
+		if d.registry.IsDomainRole(d.roleIDForAgent(k.(string))) {
 			threshold = domainThreshold
 		}
 		// 0. 并发池排队中：豁免（未开始执行，无"静默"可言）。
@@ -1151,9 +1151,9 @@ func (d *Dispatcher) killStuckSubAgent(subAgentID, evidence string) {
 	// 展示用真实阈值：domain 按 domainHeartbeatTimeout（默认 2× 叶子），
 	// 与 scanStuck 判定口径一致——旧文案恒用叶子阈值，domain 被杀时报"超过 5m0s"与实际不符。
 	threshold := d.heartbeatTimeout
-	if d.roleIDForAgent(subAgentID) == "domain" && d.domainHeartbeatTimeout > 0 {
+	if d.registry.IsDomainRole(d.roleIDForAgent(subAgentID)) && d.domainHeartbeatTimeout > 0 {
 		threshold = d.domainHeartbeatTimeout
-	} else if d.roleIDForAgent(subAgentID) == "domain" {
+	} else if d.registry.IsDomainRole(d.roleIDForAgent(subAgentID)) {
 		threshold = 2 * d.heartbeatTimeout
 	}
 	log.Printf("[subagent] STALL KILL: sub=%s parent=%s threshold>%s evidence=[%s] - cancel+notify",
@@ -1452,7 +1452,7 @@ func (d *Dispatcher) ReviveWithMessage(ctx context.Context, node orchestrator.No
 	meta := &subAgentMeta{cancel: baseCancel, parentID: parentID, sessionID: tool.SessionIDFromContext(subAgentCtx), wallClock: effectiveTimeout}
 	d.subMeta.Store(subAgentID, meta)
 	ev := newEvidence()
-	if roleDef.ID != "meta" {
+	if !d.registry.IsMetaRole(roleDef.ID) {
 		d.activity.Store(subAgentID, ev)
 	}
 	d.ensurePatrol()
@@ -1530,7 +1530,7 @@ func (d *Dispatcher) HasPausedChild(parentID string) bool {
 		return false
 	}
 	for _, n := range t.Snapshot() {
-		if n.ParentID == parentID && n.Status == orchestrator.StatusPaused && n.Role == "domain" {
+		if n.ParentID == parentID && n.Status == orchestrator.StatusPaused && d.registry.IsDomainRole(n.Role) {
 			// B-11：已安排系统自动续跑的节点不算“需要人工处理”，父保持等待。
 			if d.continuationPending(n.ID) {
 				continue
@@ -1557,7 +1557,7 @@ func NewDispatcher(
 		tools:                     tools,
 		mailbox:                   mailbox,
 		memory:                    memory,
-		ledger:                    newTaskLedger(),
+		ledger:                    newTaskLedgerWithRegistry(registry),
 		timeout:                   30 * time.Minute, // 默认 30 分钟，可用 WithTimeout 覆盖；<=0 表示不限制
 		salvageTimeout:            30 * time.Second, // 默认 30s，可用 WithSalvageTimeout 覆盖（TODO #33）
 		taskRuneSoftLimit:         3000,             // task 文本软上限（TODO #35），WithTaskRuneLimits 覆盖
@@ -1828,7 +1828,7 @@ func (d *Dispatcher) assignableSkills(agentID string) map[string]string {
 	if d.skillPool == nil {
 		return out
 	}
-	if d.roleIDForAgent(agentID) == "meta" {
+	if d.registry.IsMetaRole(d.roleIDForAgent(agentID)) {
 		for _, s := range d.skillPool.All() {
 			name := s.Name
 			if name == "" {
@@ -2673,7 +2673,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, args map[string]any) *too
 	// 返回 nil）。越界即拒（消息不进对方邮箱），错误文案给出发送方自己的允许范围。
 	if targets := d.visibleTargets(sessionIDFromAgentID(fromID), fromID); targets != nil && !targets[toID] {
 		scope := "你的上级 domain 与同 domain 同级叶子"
-		if t.dispatcher.roleIDForAgent(fromID) == "domain" {
+		if t.dispatcher.registry.IsDomainRole(t.dispatcher.roleIDForAgent(fromID)) {
 			scope = "你的上级、同级 domain 与你的下级叶子"
 		}
 		return &tool.Result{
@@ -3046,8 +3046,8 @@ func (t *resumeAgentTool) Execute(ctx context.Context, args map[string]any) *too
 			"agent %s 由 %s 派发，不能由 %s 越级恢复（只能管理自己直派的子 Agent）", agentID, node.ParentID, callerID),
 			Category: tool.ResultCategoryValidationRejected}
 	}
-	if node.Role == "meta" {
-		return &tool.Result{Tool: "resume_agent", Error: "meta 主 Agent 不支持恢复", Category: tool.ResultCategoryValidationRejected}
+	if d.registry.IsMetaRole(node.Role) {
+		return &tool.Result{Tool: "resume_agent", Error: "顶层编排 Agent 不支持恢复", Category: tool.ResultCategoryValidationRejected}
 	}
 	if node.Status != orchestrator.StatusPaused {
 		return &tool.Result{Tool: "resume_agent", Error: fmt.Sprintf("agent %s 未处于暂停态（状态为 %s），仅已暂停的 Agent 可恢复", agentID, node.Status)}
@@ -3203,8 +3203,8 @@ func (t *setAgentModelTool) Execute(ctx context.Context, args map[string]any) *t
 			"agent %s 由 %s 派发，不能由 %s 越级换档（只能管理自己直派的子 Agent）", agentID, node.ParentID, callerID),
 			Category: tool.ResultCategoryValidationRejected}
 	}
-	if node.Role == "meta" {
-		return &tool.Result{Tool: "set_agent_model", Error: "meta 主 Agent 不支持实例级换档",
+	if d.registry.IsMetaRole(node.Role) {
+		return &tool.Result{Tool: "set_agent_model", Error: "顶层编排 Agent 不支持实例级换档",
 			Category: tool.ResultCategoryValidationRejected}
 	}
 	switch node.Status {
@@ -3430,7 +3430,7 @@ func (d *Dispatcher) validateDispatchArgs(roleID, task, responsibility, mode, ve
 	// role_id="domain" 时 responsibility 必填：dispatcher 把它注入子 Agent 系统提示词头部，
 	// 防止长 ReAct 循环中 task 被历史压缩后领域身份丢失（实证：领域 Agent 越界实现他域文件）。
 	// LLM 经常省略该字段，导致 DomainAgent 拿到的是通用 prompt 无职责边界——此处硬拒绝强制回填。
-	if roleID == "domain" && strings.TrimSpace(responsibility) == "" {
+	if d.registry.IsDomainRole(roleID) && strings.TrimSpace(responsibility) == "" {
 		return "responsibility is required when role_id=domain: 填该领域 Agent 的职责边界（<=200 字，负责哪些文件/模块、不碰哪些），会注入子 Agent 系统提示词", ""
 	}
 	// domain 中文展示名（2026-09-12 用户实证）：domain 就是子 Agent 对用户可见的展示名，
@@ -3438,7 +3438,7 @@ func (d *Dispatcher) validateDispatchArgs(roleID, task, responsibility, mode, ve
 	// 编号，用户完全读不懂。这里**软着陆**（放行 + 警告进工具结果，模型下一次派发即改口）
 	// 而非硬拒：与"一波 9 个领域批量派发"叠加时硬拒会把整轮打成拒绝循环，而同日实证
 	// WriteSpec 连续 6 次拒绝已触发 loop guard 强退（改参数的成本远高于读一条警告）。
-	if roleID == "domain" && strings.TrimSpace(domain) != "" && !hasHanRunes(domain) {
+	if d.registry.IsDomainRole(roleID) && strings.TrimSpace(domain) != "" && !hasHanRunes(domain) {
 		warning = fmt.Sprintf("domain=%q 建议改用中文领域名（如「文档修订-第3章」「UI 渲染领域」）：它是子 Agent 对用户可见的展示名，英文编号用户读不懂", domain)
 	}
 	// task 长度双档上限（TODO #35 放开）：强制 MetaAgent 把规格写入 WriteSharedMemory，task 只写目标+验收。
@@ -3554,7 +3554,7 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 
 	// 同名热驻 Idle 槽隐式复用（先于参数校验：空 responsibility 会被 validateDispatchArgs
 	// 先拒，永远到不了复用分流，见 resolveIdleSiblingReuse 注释）。
-	if reuseAgentID == "" && roleID == "domain" {
+	if reuseAgentID == "" && d.registry.IsDomainRole(roleID) {
 		if id := d.resolveIdleSiblingReuse(ctx, parentID, domain); id != "" {
 			reuseAgentID = id
 		}
@@ -3563,7 +3563,7 @@ func (t *callSubAgentTool) Execute(ctx context.Context, args map[string]any) *to
 	// 领域档案冷复活（TODO #17 T24）：热驻/同名复用未命中才走——档案只管跨会话冷复活。
 	// 名字（精确/别名）或路径（任务文本+spec 文件 ∩ 档案清单）命中 → domain 归一化到
 	// 档案正名 + 种子段（摘要/存活文件/既有结论链）拼进 task；未命中零改动自由命名。
-	if reuseAgentID == "" && roleID == "domain" {
+	if reuseAgentID == "" && d.registry.IsDomainRole(roleID) {
 		task, domain = d.applyDomainProfileSeed(ctx, parentID, domain, task)
 	}
 
@@ -3655,7 +3655,7 @@ func (d *Dispatcher) checkActiveSiblingDomain(ctx context.Context, parentID, dom
 		return ""
 	}
 	for _, n := range t.Snapshot() {
-		if n.ParentID != parentID || n.Role != "domain" || strings.TrimSpace(n.Domain) != domainKey {
+		if n.ParentID != parentID || !d.registry.IsDomainRole(n.Role) || strings.TrimSpace(n.Domain) != domainKey {
 			continue
 		}
 		switch n.Status {
@@ -3693,7 +3693,7 @@ func (d *Dispatcher) resolveIdleSiblingReuse(ctx context.Context, parentID, doma
 		return ""
 	}
 	for _, n := range t.Snapshot() {
-		if n.ParentID != parentID || n.Role != "domain" || strings.TrimSpace(n.Domain) != domain {
+		if n.ParentID != parentID || !d.registry.IsDomainRole(n.Role) || strings.TrimSpace(n.Domain) != domain {
 			continue
 		}
 		if n.Status == orchestrator.StatusIdle {
@@ -3924,7 +3924,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 		if !d.worktreeEnabled {
 			return "", &tool.Result{Error: "worktree 派发未启用（agent.worktree_enabled=false）", Category: tool.ResultCategoryValidationRejected}
 		}
-		if d.hotEnabled() && roleDef.ID == "domain" {
+		if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) {
 			return "", &tool.Result{Error: "worktree 不支持热驻 domain 派发（热驻槽沿主目录上下文续作）；请关闭热驻或取消 worktree 参数", Category: tool.ResultCategoryValidationRejected}
 		}
 	}
@@ -3965,7 +3965,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// 派发依赖门（TODO #22 Phase 1）：计划中该领域子任务的 depends_on 未全部完成时拒绝，
 	// 提示等谁（实证：MetaAgent 未等回传重复派发渲染引擎×3 互相覆盖——依赖门治本）。
 	// 无计划（board nil/领域未覆盖）零行为变化；拒绝不烧派发配额。
-	if roleID == "domain" {
+	if d.registry.IsDomainRole(roleID) {
 		if gate := d.checkDepGate(ctx, parentID, domain); gate != "" {
 			d.registerDepWaiter(parentID, domain, gate)
 			return "", &tool.Result{Error: gate + "；依赖完成时会自动通知你，勿重复尝试派发", Category: tool.ResultCategoryValidationRejected}
@@ -4093,7 +4093,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 
 	// 热驻模式 domain 派发：走 supervisor 常驻 goroutine（idle_pool.go）。
 	// ctx 不带 deadline（墙钟由 slot timer 管理，挂起可停表）。
-	if d.hotEnabled() && roleDef.ID == "domain" {
+	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) {
 		id, res := d.dispatchHotDomain(ctx, parentID, subAgentID, *roleDef, domain, task, responsibility, effectiveTimeout, taskBrief, started)
 		if res != nil {
 			return id, res
@@ -4184,7 +4184,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// activity：所有非 meta 子 Agent 注册（TODO #25-3 domain 防误杀版）——叶子活动沿
 	// parentID 链向上冒泡刷新祖先时间戳，domain 等子/等回信期间靠后代活动保持存活；
 	// 自身无 LLM/工具活动且无活跃后代超阈值才判假死。meta 不注册（会话级由用户/墙钟控制）。
-	isMeta := roleDef.ID == "meta"
+	isMeta := d.registry.IsMetaRole(roleDef.ID)
 	meta := &subAgentMeta{cancel: baseCancel, parentID: parentID, sessionID: tool.SessionIDFromContext(ctx), wallClock: effectiveTimeout}
 	d.subMeta.Store(subAgentID, meta)
 	ev := newEvidence()
@@ -4274,7 +4274,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// 过半投递"停止侦察开始产出"。实证领域 Agent 把全部预算花在契约反推侦察
 	// （读消费点文件 15+ 轮慢思考），到墙钟仍零派发零写入；中点预警在仍余半预算时
 	// 把模型推入产出阶段，比终点收口警告多留一半执行时间。ctx 结束即退出，零泄漏。
-	if wallClock <= 0 && roleDef.ID == "domain" && d.domainReconClock > 0 && d.mailbox != nil {
+	if wallClock <= 0 && d.registry.IsDomainRole(roleDef.ID) && d.domainReconClock > 0 && d.mailbox != nil {
 		half := effectiveTimeout / 2
 		if half >= time.Minute {
 			go func() {
@@ -4532,7 +4532,7 @@ func (t *callSubAgentsTool) Execute(ctx context.Context, args map[string]any) *t
 		}
 		it.wallClock = d.wallClockArg(m)
 		// 同名热驻 Idle 槽隐式复用（先于参数校验，口径同单派入口）。
-		if it.reuseAgentID == "" && it.roleID == "domain" {
+		if it.reuseAgentID == "" && d.registry.IsDomainRole(it.roleID) {
 			if id := d.resolveIdleSiblingReuse(ctx, parentID, it.domain); id != "" {
 				it.reuseAgentID = id
 			}
@@ -4552,7 +4552,7 @@ func (t *callSubAgentsTool) Execute(ctx context.Context, args map[string]any) *t
 	// 发现重复即整批拒绝，引导 MetaAgent 按职责细分命名后重发。
 	seenDomains := make(map[string]int, len(items))
 	for i, it := range items {
-		if it.roleID != "domain" {
+		if !d.registry.IsDomainRole(it.roleID) {
 			continue
 		}
 		name := strings.TrimSpace(it.domain)
@@ -4569,7 +4569,7 @@ func (t *callSubAgentsTool) Execute(ctx context.Context, args map[string]any) *t
 	// 的 spec 必须新鲜，TODO #65）；无 domain 项时校验遗留单键一次。
 	anyDomain := false
 	for _, it := range items {
-		if it.roleID != "domain" || strings.TrimSpace(it.domain) == "" {
+		if !d.registry.IsDomainRole(it.roleID) || strings.TrimSpace(it.domain) == "" {
 			continue
 		}
 		anyDomain = true
@@ -4602,7 +4602,7 @@ func (t *callSubAgentsTool) Execute(ctx context.Context, args map[string]any) *t
 	// N 子完成从 N 次唤醒轮降为 1 轮消化）。单项/全拒/开关关闭不聚合（行为不变）。
 	domainCount := 0
 	for _, it := range items {
-		if it.roleID == "domain" {
+		if d.registry.IsDomainRole(it.roleID) {
 			domainCount++
 		}
 	}
@@ -4642,7 +4642,7 @@ func (t *callSubAgentsTool) Execute(ctx context.Context, args map[string]any) *t
 	domainIdx := 0
 	okDomains := 0
 	for _, it := range items {
-		isDomain := it.roleID == "domain"
+		isDomain := d.registry.IsDomainRole(it.roleID)
 		idx := -1
 		var callOpts []*dispatchOpts
 		if isDomain {
@@ -4777,7 +4777,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 			//   叶子助手：无 Pause 语义，部分回灌父（treeFinish Done + notify + trackChildDone），
 			//     domain 续跑后按需重派。
 			if d.isSoftStop(sid) {
-				if roleDef.ID == "domain" {
+				if d.registry.IsDomainRole(roleDef.ID) {
 					d.savePausedHistory(ctx, subAgentID, sid, result.History)
 					if d.treeFn != nil && sid != "" {
 						if t := d.treeFn(sid); t != nil {
@@ -4831,7 +4831,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 		legacy := d.renderLegacyList(ctx, parentID, domain, result)
 		// 结构化失败（TODO #23）：头部机读标记 [failure kind=X retryable=Y]，人读文案在后。
 		kind := failureKindOf(ctx, err)
-		retryable := kind == FailureKindError && roleDef.ID != "domain" && roleDef.ID != "meta" && ctx.Err() == nil
+		retryable := kind == FailureKindError && !d.registry.IsDomainRole(roleDef.ID) && !d.registry.IsMetaRole(roleDef.ID) && ctx.Err() == nil
 		failText := formatSubAgentFailure(ctx, err, result, d.effectiveTimeout(subAgentID), partial)
 		msg := failureMarker(kind, retryable) + "\n" + failText
 		// 决策层②失败处置路由（TODO #23 切入点2）：failureKindOf/retryable 硬规则
@@ -4895,7 +4895,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 	// 终答【未验证项】强制（TODO #76）：建设域（domain）摘要缺该段时追加机器警告行
 	//（可观测不硬拒），meta 纸面对照时不得按"全过"口径采信缺声明的摘要。
 	// 叶子助手简短回传不适用（非 meta 验收对象，警告只会刷屏）。
-	if roleDef.ID == "domain" && unverifiedSectionMissing(result.Text) {
+	if d.registry.IsDomainRole(roleDef.ID) && unverifiedSectionMissing(result.Text) {
 		result.MachineCheck = appendUnverifiedWarning(result.MachineCheck)
 	}
 	summary := result.Text
@@ -4929,7 +4929,7 @@ func (d *Dispatcher) runSubAgentWithAutoRetry(ctx context.Context, parentID, sub
 		return result, err, false
 	}
 	kind := failureKindOf(ctx, err)
-	retryable := kind == FailureKindError && roleDef.ID != "domain" && roleDef.ID != "meta" && ctx.Err() == nil
+	retryable := kind == FailureKindError && !d.registry.IsDomainRole(roleDef.ID) && !d.registry.IsMetaRole(roleDef.ID) && ctx.Err() == nil
 	if !retryable {
 		return result, err, false
 	}
@@ -5011,7 +5011,7 @@ func (d *Dispatcher) runtimeIdentityBlock(sid, parentID, selfID string) string {
 	fmt.Fprintf(&b, "- 你的实例 id：%s\n", selfID)
 	fmt.Fprintf(&b, "- 你的上级：%s（里程碑播报、升级求助、回传摘要都发给它）\n", parentID)
 	siblings := d.rosterEntries(sid, parentID, selfID)
-	if roleID == "domain" {
+	if d.registry.IsDomainRole(roleID) {
 		if len(siblings) == 0 {
 			b.WriteString("- 同级 domain：当前无。后续出现时会有【拓扑名册更新】消息列出其 id。\n")
 		} else {
@@ -5120,7 +5120,7 @@ func (d *Dispatcher) visibleTargets(sid, fromID string) map[string]bool {
 	for _, e := range d.rosterEntries(sid, parentID, fromID) {
 		out[e.id] = true
 	}
-	if d.roleIDForAgent(fromID) == "domain" {
+	if d.registry.IsDomainRole(d.roleIDForAgent(fromID)) {
 		for _, e := range d.childEntries(sid, fromID) {
 			out[e.id] = true
 		}
@@ -5173,7 +5173,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	// DomainAgent 是合成角色，roleDef.Name 固定为 "DomainAgent"，所有 DomainAgent 实例无法区分；
 	// 优先用 LLM 提供的 domain 字段命名（如"金融"->"金融领域Agent"），无则按 task 首行兜底，
 	// 让日志/对话页一眼看出在做什么领域。固定助手用 roleDef.Name（"代码助手"/"UI助手" 等），不覆写。
-	if roleDef.ID == "domain" {
+	if d.registry.IsDomainRole(roleDef.ID) {
 		if n := domainAgentDisplayName(domain, task); n != "" {
 			roleDef.Name = n
 		}
@@ -5206,9 +5206,9 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	// 名册来自权威树：每轮 diff，任何变化注入全量当前名册（无变化零注入）。
 	// domain 的刷新范围 = 同级 domain + 下级叶子（合并）；叶子 = 同组同级。
 	var uptake *siblingUptakePipeline
-	if roleDef.ID != "meta" {
+	if !d.registry.IsMetaRole(roleDef.ID) {
 		var bb BlackboardSearcher
-		if d.searcher != nil && roleDef.ID == "domain" {
+		if d.searcher != nil && d.registry.IsDomainRole(roleDef.ID) {
 			bb, _ = d.searcher.(BlackboardSearcher)
 		}
 		sid := tool.SessionIDFromContext(ctx)
@@ -5216,7 +5216,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 		seeded := map[string]bool{}
 		liveRoster := func() []rosterEntry {
 			out := d.rosterEntries(sid, parentID, subAgentID)
-			if roleDef.ID == "domain" {
+			if d.registry.IsDomainRole(roleDef.ID) {
 				out = append(out, d.childEntries(sid, subAgentID)...)
 			}
 			return out
@@ -5381,7 +5381,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	ctxSources = append(ctxSources, d.contextMemorySources(ctx)...)
 	// 领域标签前缀：与系统提示词职责槽互补（prompt 管长效，前缀管当下），
 	// 让子 Agent 每次读任务时都看到自己的领域归属。
-	if roleDef.ID == "domain" {
+	if d.registry.IsDomainRole(roleDef.ID) {
 		if label := strings.TrimSpace(domain); label != "" {
 			task = "【你的领域】" + textutil.TruncateRunes(label, 16, "…") + "\n" + task
 		}
@@ -5402,7 +5402,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 		task = strings.Join(prefixes, "\n\n") + "\n\n【当前任务】\n" + task
 	}
 	// TODO 第七项③：五路注入 runes 记账（数据供 ⑥ 参数化 knobs 与 P0-4 收口 <20K 定默认值）。
-	if roleDef.ID != "meta" {
+	if !d.registry.IsMetaRole(roleDef.ID) {
 		log.Printf("[subagent] ctx_inject: sub=%s role=%s agents_md=%d shared_prefix=%d project_prefs=%d skill_recall=%d block_recall=%d task=%d runes",
 			subAgentID, roleDef.ID, injectRunes["agents_md"], injectRunes["shared_prefix"], injectRunes["project_prefs"], injectRunes["skill_recall"], injectRunes["block_recall"], len([]rune(origTask)))
 	}
@@ -5465,7 +5465,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	}
 
 	if result.LimitReached {
-		if roleDef.ID == "domain" {
+		if d.registry.IsDomainRole(roleDef.ID) {
 			// DomainAgent 触达 token 上限:存完整 history + tree.Pause,不 notify 父、不 trackChildDone。
 			// 父 MetaAgent 经 PausedChildChecker 检测后主动暂停会话;用户"继续"时 resumePausedDomain
 			// 从 agent_messages 加载 history 续跑(resume 重置 budget 给新 50K)。
@@ -5854,7 +5854,7 @@ func (d *Dispatcher) planProgress(ctx context.Context, subAgentID string) func(s
 // 同 subAgentID -> compressCounters/events 跨 resume 保留）。
 //
 // 角色泛化：domain 与固定角色叶子同路径；domain 专属行为（领域名覆写、兄弟产出摄取）
-// 按 roleDef.ID == "domain" 分支。
+// 按 d.registry.IsDomainRole(roleDef.ID) 分支。
 //
 // 生命周期：
 //   - 再触限：SaveMessages 覆盖 + tree.Pause + 通知父 + 返回 result.LimitReached=true
@@ -5962,7 +5962,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		return agent.ReactResult{}, fmt.Errorf("role %q not found", pausedNode.Role)
 	}
 	// 领域名覆写仅 domain（叶子用角色名，与派发路径一致）。
-	if roleDef.ID == "domain" {
+	if d.registry.IsDomainRole(roleDef.ID) {
 		if hint := strings.TrimSpace(pausedNode.Domain); hint != "" {
 			roleDef.Name = textutil.TruncateRunes(hint, 16, "…") + "领域Agent"
 		}
@@ -5980,7 +5980,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	// 同样每轮摄取——它正是因等兄弟而暂停的，恢复后兄弟可能已完成/新增，uptake 让它
 	// 立即见到兄弟结论与新兄弟 id 而非空等/重做。叶子无兄弟语义。seeded=resume 时点
 	// 的现存名册（现存活跃兄弟不重复播报）。
-	if roleDef.ID == "domain" {
+	if d.registry.IsDomainRole(roleDef.ID) {
 		var bb BlackboardSearcher
 		if d.searcher != nil {
 			bb, _ = d.searcher.(BlackboardSearcher)
@@ -6129,10 +6129,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		}
 		t.Pause(pausedNodeID, "token budget exhausted (resume)")
 		rePaused = true // 重暂停非终结：邮箱保留待续跑 drain，收尾 defer 不清
-		ownerKind := "domain"
-		if pausedNode.Role != "domain" {
-			ownerKind = "leaf"
-		}
+		ownerKind := ownerKindOf(d, pausedNode.Role)
 		taskID, attemptID := "", ""
 		if opts.Binding != nil {
 			taskID, attemptID = opts.Binding.TaskID, opts.Binding.AttemptID
@@ -6205,13 +6202,13 @@ func (d *Dispatcher) resumePausedNodeWithOptions(ctx context.Context, nodeID str
 					if n, ok := t.Get(nodeID); ok && n.Status == orchestrator.StatusPaused {
 						cp := team.ContinuationCheckpoint{
 							SessionID: sid, AgentID: nodeID, NodeID: nodeID, ParentAgentID: n.ParentID,
-							Cause: team.PauseUncertain, OwnerKind: ownerKindOf(n.Role),
+							Cause: team.PauseUncertain, OwnerKind: ownerKindOf(d, n.Role),
 						}
 						if opts.Binding != nil {
 							cp.TaskID, cp.AttemptID = opts.Binding.TaskID, opts.Binding.AttemptID
 						}
 						d.emitContinuation(sid, nodeID, "continuation_blocked", cp, map[string]any{"reason": "resume_failed: " + err.Error()})
-						if opts.SystemContinuation() && n.Role != "domain" {
+						if opts.SystemContinuation() && !d.registry.IsDomainRole(n.Role) {
 							// 叶子系统续跑失败：按未验证交付收口，父不得永久等待。
 							d.blockLeafContinuationWithBinding(cp, opts.Binding)
 							return
@@ -6226,8 +6223,18 @@ func (d *Dispatcher) resumePausedNodeWithOptions(ctx context.Context, nodeID str
 	}()
 }
 
-func ownerKindOf(role string) string {
-	if role == "domain" {
+// ownerKindOf 把角色归类到续跑检查点的 owner_kind（root/domain/leaf）。
+// 2026-12-01：改为按角色类型判定——Bot 模式顶层角色 ID 可任意命名，
+// 按 ID=="domain" 会把新的领域编排者误判为 leaf（叶子续跑失败即按未验证收口，
+// 编排者会被提前结案）。d 为 nil 时回退 ID 语义（包内测试构造零值 Dispatcher 的历史用法）。
+func ownerKindOf(d *Dispatcher, role string) string {
+	if d != nil && d.registry != nil {
+		if d.registry.IsDomainRole(role) {
+			return "domain"
+		}
+		return "leaf"
+	}
+	if role == "domain" { // rolid-ok: nil registry 时的兜底，正常装配走上面的类型判定
 		return "domain"
 	}
 	return "leaf"
@@ -6447,7 +6454,7 @@ func (d *Dispatcher) pauseExit(subAgentID, roleID, sessionID string, err error) 
 	if d.isPauseRequested(subAgentID) {
 		return true
 	}
-	return roleID == "domain" && d.isSoftStop(sessionID)
+	return d.registry.IsDomainRole(roleID) && d.isSoftStop(sessionID)
 }
 
 // errUnverified 标记校验 judge LLM 不可用（TODO #43 fail-closed）：result.Unverified=true，
@@ -6579,7 +6586,7 @@ func (d *Dispatcher) ExecuteChild(ctx context.Context, parentID, roleID, task st
 		}
 	}
 	// 心跳检活：叶子注册 activity 证据 + subMeta（巡检超时 cancel -> childCtx err -> 本方法返回错误）。
-	isLeaf := roleDef.ID != "domain" && roleDef.ID != "meta"
+	isLeaf := !d.registry.IsDomainRole(roleDef.ID) && !d.registry.IsMetaRole(roleDef.ID)
 	if isLeaf && d.heartbeatTimeout > 0 {
 		d.activity.Store(subAgentID, newEvidence())
 		d.subMeta.Store(subAgentID, &subAgentMeta{cancel: cancel, parentID: parentID, sessionID: sid})

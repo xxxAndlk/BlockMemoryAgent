@@ -81,9 +81,17 @@ var ErrRoleNotFound = errors.New("role: not found")
 var reservedRoleIDs = map[string]bool{"meta": true, "domain": true}
 
 // Register 在运行时注册一个动态角色。
-// 校验：ID 非空、不撞内置 ID、Type 必须为 Dynamic（禁止创建新编排者）；SystemPrompt 非空。
+// 校验：ID 非空、不撞内置 ID、Type 必须为 Dynamic 或 Domain；SystemPrompt 非空。
 // ID 冲突（dynamic 或 yaml 已有）返回 ErrRoleAlreadyExists。
 // 传入指针被持有，调用方注册后不应再修改字段。
+//
+// 2026-12-01（SuperAgent 重构 Phase 1）：放开 RoleTypeDomain。
+// 此前只收 Dynamic，而 CanCall 要求派发方 Type ∈ {Meta, Domain}——导致
+// "Bot 规格合成的顶层角色"永远无法派发子 Agent（预研 S1 实测：
+// CanCall(bot_router[Dynamic] → bot_chore) = false）。放开 Domain 后，
+// 总管类 Bot 以 Domain 类型注册即具备派发权，且无需写进 roles.yaml。
+// **仍拒 Meta**：Meta 是唯一顶层元编排者，由配置合成，不允许运行时创建第二份
+// （否则 CanCall 会放行 Meta→Domain 链路，出现多个根编排者）。
 func (r *Registry) Register(role *types.RoleDefinition) error {
 	if r == nil {
 		return errors.New("role: registry is nil")
@@ -98,8 +106,8 @@ func (r *Registry) Register(role *types.RoleDefinition) error {
 	if reservedRoleIDs[id] {
 		return fmt.Errorf("role: id %q is reserved", id)
 	}
-	if role.Type != enums.RoleTypeDynamic {
-		return fmt.Errorf("role: only dynamic type can be registered, got %q", role.Type)
+	if role.Type != enums.RoleTypeDynamic && role.Type != enums.RoleTypeDomain {
+		return fmt.Errorf("role: only dynamic or domain type can be registered, got %q", role.Type)
 	}
 	if strings.TrimSpace(role.SystemPrompt) == "" {
 		return errors.New("role: system_prompt is required")
@@ -351,4 +359,59 @@ func (r *Registry) CallableFixedRoles() []types.RoleDefinition {
 	}
 	// 返回筛选后的角色列表；若无匹配角色则返回空切片或 nil。
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// 编排者类型判定（2026-12-01，SuperAgent 重构 Phase 1）
+//
+// 背景：本包外曾有大量 `roleID == "domain"` / `roleID == "meta"` 的字符串硬编码
+// 散落在 subagent / agent 包中（墙钟时钟、责任必填、中文领域名校验、热驻、
+// 软停、中止门等）。这些语义本质上属于**角色类型**而非某个固定 ID：
+// Bot 模式引入后，顶层编排角色的 ID 可以叫任意名字（bot_xxx），ID 一旦不等于
+// "domain" 就会静默丢掉上述全部语义，且不会报任何错。
+//
+// 因此统一改为按 RoleDefinition.Type 判断，ID 只作兜底（Registry 未装配或角色
+// 未登记时保持旧的 ID 语义，避免破坏既有部署）。
+// ---------------------------------------------------------------------------
+
+// IsDomainRole 判断 roleID 是否为领域编排者（Domain 类型）。
+//
+// 判定顺序：
+//  1. Registry 能查到该角色 → 按 Type == RoleTypeDomain 判定；
+//  2. 查不到（动态角色尚未注册、或 Registry 为 nil）→ 回退到 ID == "domain"，
+//     保持既有行为的兼容性。
+//
+// 注意：内置的 "domain" 合成角色 Type 恒为 RoleTypeDomain，所以正常装配时
+// 两个分支结论一致；差异只出现在 Bot 用自定义 ID 注册 Domain 类型角色时。
+func (r *Registry) IsDomainRole(roleID string) bool {
+	if r == nil {
+		return roleID == "domain"
+	}
+	if rd := r.Get(roleID); rd != nil {
+		return rd.Type == enums.RoleTypeDomain
+	}
+	return roleID == "domain"
+}
+
+// IsMetaRole 判断 roleID 是否为顶层元编排者（Meta 类型）。语义同 IsDomainRole。
+func (r *Registry) IsMetaRole(roleID string) bool {
+	if r == nil {
+		return roleID == "meta"
+	}
+	if rd := r.Get(roleID); rd != nil {
+		return rd.Type == enums.RoleTypeMeta
+	}
+	return roleID == "meta"
+}
+
+// IsOrchestratorRole 判断 roleID 是否承担派发职责（Meta 或 Domain 类型）。
+// 对应 CanCall 规则 1「仅编排者承担派发职责」的类型判定版。
+func (r *Registry) IsOrchestratorRole(roleID string) bool {
+	if r == nil {
+		return roleID == "meta" || roleID == "domain"
+	}
+	if rd := r.Get(roleID); rd != nil {
+		return rd.Type == enums.RoleTypeMeta || rd.Type == enums.RoleTypeDomain
+	}
+	return roleID == "meta" || roleID == "domain"
 }

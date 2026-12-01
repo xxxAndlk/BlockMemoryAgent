@@ -358,10 +358,16 @@ func (s *ReactService) efficiencyQueryResult(ctx context.Context, sessionID stri
 				switch {
 				case isVerifyRole(r.Agent):
 					verifyTok += tok
-				case r.Agent == "domain":
-					domainTok += tok
-				case r.Agent == "meta":
+				// 2026-12-01：按角色类型分口径——Bot 模式顶层编排者的 ID 不再恒为
+				// meta/domain。编排类统一归入 domainTok（"编排"口径），元编排者单列。
+				case s.roleRegistry != nil && s.roleRegistry.IsMetaRole(r.Agent):
 					metaTok += tok
+				case s.roleRegistry != nil && s.roleRegistry.IsDomainRole(r.Agent):
+					domainTok += tok
+				default:
+					if s.roleRegistry != nil && s.roleRegistry.IsOrchestratorRole(r.Agent) {
+						domainTok += tok
+					}
 				}
 			}
 		}
@@ -390,7 +396,7 @@ func (s *ReactService) efficiencyQueryResult(ctx context.Context, sessionID stri
 	totalRounds, dispatches := 0, 0
 	if nodes, err := s.Tree(ctx, sessionID); err == nil {
 		for _, n := range nodes {
-			isMeta := n.Role == "meta"
+			isMeta := s.roleRegistry.IsMetaRole(n.Role)
 			toolCalls, files := 0, []string{}
 			if es := eventStats[n.ID]; es != nil {
 				toolCalls = es.ToolCalls
@@ -494,7 +500,9 @@ func (s *ReactService) agentEventsQueryResult(ctx context.Context, sessionID, ag
 // miss/不足回退 PG agent_messages 全量切片；附 mailbox 留痕（type=mailbox 事件，双方各一行）。
 // agentID 传 "meta" 或空时映射为 sessionID（MetaAgent agentID==sessionID）。
 func (s *ReactService) agentMessagesQueryResult(ctx context.Context, sessionID, agentID string, beforeSeq, afterSeq, limit int) Result {
-	if agentID == "" || agentID == "meta" {
+	// MetaAgent 的 agentID 恒等于 sessionID；Bot 模式顶层编排者同理（2026-12-01）：
+	// 由「ID 是否为 meta」改为「是否顶层会话角色」，避免 bot_xxx 顶层查不到消息。
+	if agentID == "" || (agentID == sessionID) || s.roleRegistry.IsMetaRole(agentID) {
 		agentID = sessionID
 	}
 	if limit <= 0 || limit > 200 {

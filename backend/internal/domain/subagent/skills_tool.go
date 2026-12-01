@@ -79,7 +79,7 @@ func (t *listSkillsTool) Execute(ctx context.Context, args map[string]any) *tool
 	}
 	// meta 持全池（可派发任意技能）；其他 Agent 只列自己持有集。
 	var names []string
-	if d.roleIDForAgent(agentID) == "meta" {
+	if d.registry.IsMetaRole(d.roleIDForAgent(agentID)) {
 		names = d.skillPool.Names()
 	} else if v, ok := d.heldSkills.Load(agentID); ok {
 		names = v.([]string)
@@ -174,7 +174,7 @@ func (t *loadSkillTool) Execute(ctx context.Context, args map[string]any) *tool.
 	// 越权取用校验：非 meta 只能加载自己持有的技能（meta 持全池）。
 	// 例外（2026-09-02 设计 §6.5）：learned 技能（自进化经验库）全局可加载——
 	// 派发前缀只注入一行提示，取全文必须走 load_skill，持有集不登记经验技能。
-	if d.roleIDForAgent(agentID) != "meta" && s.Source != "learned" {
+	if !d.registry.IsMetaRole(d.roleIDForAgent(agentID)) && s.Source != "learned" {
 		held := map[string]bool{}
 		if v, ok := d.heldSkills.Load(agentID); ok {
 			for _, n := range v.([]string) {
