@@ -1,0 +1,108 @@
+package bot
+
+// role.go Bot → 运行时角色定义的合成（关键接缝）。
+//
+// 为什么需要合成而不是直接复用角色：Bot 与角色是两层——角色回答"这个岗位能碰什么工具"
+// （权限，配置在 roles.yaml），Bot 回答"这个人是谁"（名字/头像/人设，用户在 UI 里改）。
+// 合成本身不产生新权限：
+//   - 内置岗位：工具面**原样沿用**基础角色，只覆盖展示名与人设。
+//     这是防提权的关键——否则用户建一个 role_id=code_assistant 的 Bot 并塞进
+//     RunCommand，就等于借内置岗位把白名单撕开了。
+//   - 自定义岗位：工具面来自 custom_post，但必须逐个过目录校验；
+//     任意一个不在目录里就整体拒绝，不做"过滤掉非法项后继续"。
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/blockmemory/agent/backend/pkg/enums"
+	"github.com/blockmemory/agent/backend/pkg/types"
+)
+
+// ToolCatalog 工具目录校验器：判断某个工具名是否允许被自定义岗位引用。
+// 由装配期提供（通常是工具注册表 + 角色可见性的交集），保持本包对 domain 层零依赖。
+type ToolCatalog interface {
+	// HasTool 工具是否存在于可引用目录。
+	HasTool(name string) bool
+}
+
+// ToolCatalogFunc 把函数适配成 ToolCatalog（便于测试与轻量装配）。
+type ToolCatalogFunc func(name string) bool
+
+// HasTool 实现 ToolCatalog。
+func (f ToolCatalogFunc) HasTool(name string) bool { return f(name) }
+
+// RoleFor 合成运行时角色定义。
+//
+//   - base 为内置岗位的基础角色（s.RoleID 对应的固定角色）；自定义岗位传 nil。
+//   - catalog 用于校验自定义岗位的工具面；内置岗位不查（沿用原角色白名单）。
+//
+// 返回的角色可直接交给 role.Registry.Register 注册（ID 见 RuntimeRoleID）。
+func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*types.RoleDefinition, error) {
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+
+	if !s.IsCustomPost() {
+		if base == nil {
+			return nil, fmt.Errorf("bot %s: builtin post role %q not found", s.ID, s.RoleID)
+		}
+		out := *base // 值拷贝，避免改到注册表里的原件
+		out.ID = s.RuntimeRoleID()
+		out.Name = s.Name
+		out.SystemPrompt = appendPersona(base.SystemPrompt, s.Persona)
+		// Tools 刻意不动：权限只认基础角色，Bot 不得扩权。
+		out.CanBeCalled = true
+		return &out, nil
+	}
+
+	// 自定义岗位：叶子执行者。Type 取 dynamic（不可派发子 Agent），
+	// 需要编排能力时应改用内置总管岗位，而不是在这里放开。
+	if catalog == nil {
+		return nil, fmt.Errorf("bot %s: tool catalog is required for custom post", s.ID)
+	}
+	missing := make([]string, 0, len(s.CustomPost.Tools))
+	for _, name := range s.CustomPost.Tools {
+		if !catalog.HasTool(name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("bot %s: custom post references unknown tools: %s",
+			s.ID, strings.Join(missing, ", "))
+	}
+
+	return &types.RoleDefinition{
+		ID:           s.RuntimeRoleID(),
+		Name:         s.Name,
+		Type:         enums.RoleTypeDynamic,
+		Description:  s.CustomPost.Title,
+		SystemPrompt: appendPersona(customPostPrompt(s.CustomPost), s.Persona),
+		Tools:        append([]string(nil), s.CustomPost.Tools...),
+		Skills:       append([]string(nil), s.Skills...),
+		CanBeCalled:  true,
+	}, nil
+}
+
+// appendPersona 把人设拼到系统提示词尾部。人设为空时原样返回（不产生多余空行）。
+func appendPersona(systemPrompt, persona string) string {
+	persona = strings.TrimSpace(persona)
+	if persona == "" {
+		return systemPrompt
+	}
+	base := strings.TrimRight(systemPrompt, "\n")
+	if base == "" {
+		return "## 人设\n" + persona
+	}
+	return base + "\n\n## 人设\n" + persona
+}
+
+// customPostPrompt 把自定义岗位的职责说明变成系统提示词主体。
+func customPostPrompt(p *CustomPost) string {
+	title := strings.TrimSpace(p.Title)
+	prompt := strings.TrimSpace(p.Prompt)
+	if prompt == "" {
+		return "你是「" + title + "」。"
+	}
+	return "你是「" + title + "」。\n\n" + prompt
+}

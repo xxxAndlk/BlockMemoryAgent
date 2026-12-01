@@ -22,6 +22,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/acceptctl" // 验收控制面（WP0）
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/board"
+	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/config"
 	"github.com/blockmemory/agent/backend/internal/dag"
 	"github.com/blockmemory/agent/backend/internal/domain/checkpoint"
@@ -83,6 +84,8 @@ type App struct {
 	DAGHandler          *server.DAGHandler            // DAG HTTP 处理器
 	WorkflowEngine      *workflow.Engine              // 工作流量产引擎（2026-10-16）
 	WorkflowHandler     *server.WorkflowHandler       // 工作流 HTTP 处理器（/api/workflow/*）
+	BotRoster           bot.Roster                    // Bot 名册（内存索引，SuperAgent 模式 Phase 1）
+	BotHandler          *server.BotHandler            // Bot HTTP 处理器（/api/bots/*）
 	FlowEngine          *flow.Engine                  // 可视化编排引擎（2026-10-18）
 	FlowHandler         *server.FlowHandler           // 可视化编排 HTTP 处理器（/api/flow/*）
 	GoalManager         *goal.Manager                 // 指令模式管理器（goal 目标 / loop 循环，2026-10-18）
@@ -1589,6 +1592,22 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	workflowHandler := server.NewWorkflowHandler(workflowEngine)
 	workflowHandler.SetSessionWorkDirProvider(agentSvc)
 
+	// 第十九步附a：Bot 名册（SuperAgent 与 Bot 模式重构 Phase 1，2026-12-01）。
+	// 播种 8 个内置 Bot；失败只告警不阻断（名册缺失只影响派工，不影响已有会话）。
+	botRoster, botStore, botErr := buildBotRoster(ctx, pgStore, roleRegistry, botOwner)
+	var botHandler *server.BotHandler
+	if botErr != nil {
+		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)
+	} else {
+		botHandler = server.NewBotHandler(botStore)
+		botHandler.Roster = botRoster
+		botHandler.Catalog = &botToolCatalog{reg: toolRegistry}
+		botHandler.RoleIDs = bot.BuiltinRoleIDs
+		botHandler.Owner = botOwner
+		log.Printf("[bootstrap] bot roster: %d 个 Bot（启用 %d）",
+			len(botRoster.List()), len(botRoster.Enabled()))
+	}
+
 	// 第十九步附二：可视化编排引擎（2026-10-18，扣子/Dify 式节点图）+ HTTP 处理器。
 	var flowEngine *flow.Engine
 	var flowHandler *server.FlowHandler
@@ -1829,6 +1848,8 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		DAGHandler:        dagHandler,
 		WorkflowEngine:    workflowEngine,
 		WorkflowHandler:   workflowHandler,
+		BotRoster:         botRoster,
+		BotHandler:        botHandler,
 		FlowEngine:        flowEngine,
 		FlowHandler:       flowHandler,
 		GoalManager:       goalManager,
@@ -2103,6 +2124,10 @@ func shortHashForLog(h string) string {
 	return h
 }
 
+// botOwner 单租户部署下的默认 owner。与 server.memoryOwner 同一口径（空串），
+// 多租户接入时改成从鉴权主体取，届时这里与 memoryOwner 要一起改。
+const botOwner = ""
+
 // ensureSchemas 确保业务所需的数据库 schema 与向量维度正确。
 //
 // 参数：
@@ -2130,6 +2155,7 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"logical_tasks":          store.EnsureLogicalTaskSchema,       // Harness 根治 WP1/WP2（2026-11-18）三表
 		"acceptance_controls":    store.EnsureAcceptanceControlSchema, // WP0（2026-11-24）控制记录 + 运行事件两表
 		"module_contracts":       store.EnsureModuleContractSchema,    // WP2（2026-11-24）契约 + 事件 + 问题三表
+		"bots":                   store.EnsureBotsSchema,             // Bot 模式（migration 023）名册
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
 			return fmt.Errorf("ensure %s schema: %w", name, err)

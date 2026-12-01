@@ -78,6 +78,11 @@ func NewDefaultRouter(app *App) *gin.Engine {
 		app.FlowHandler.RegisterRoutes(api)
 	}
 
+	// Bot 名册端点（2026-12-01）：名册未接线时各 handler 自行返回 503。
+	if app.BotHandler != nil {
+		app.BotHandler.RegisterRoutes(api)
+	}
+
 	// 会话指令模式端点（2026-10-18）：GET/PUT /sessions/:id/directive（goal/loop）。
 	if app.DirectiveHandler != nil {
 		app.DirectiveHandler.RegisterRoutes(api)
