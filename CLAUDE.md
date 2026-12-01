@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-BlockMemoryAgent - Go multi-agent orchestration system built on go-kratos Blades. ReAct-loop core (single MetaAgent -> `call_sub_agent` recursive dispatch) with event-stream memory, three-tier storage (PostgreSQL + Redis + pgvector), and a bubbletea TUI / HTTP web UI.
+BlockMemoryAgent - Go multi-agent orchestration system built on go-kratos Blades. ReAct-loop core (single MetaAgent -> `call_sub_agent` recursive dispatch) with event-stream memory, three-tier storage (PostgreSQL + Redis + pgvector), and an HTTP web UI + Windows desktop shell (the bubbletea TUI was removed on 2026-12-01).
 
 Go module: `github.com/blockmemory/agent/backend` (source under `backend/`; root `go.work` includes only `./backend`). Go 1.25.
 
@@ -92,13 +92,13 @@ See `Makefile` (`make help` lists all targets). Key targets: `make run` (build w
 
 ## Package Layering (quick reference)
 
-Bottom up: `pkg/*` -> infrastructure (`store`/`memory`/`model`/`logger`/`embed`/`config`/...) -> runtime components (`dag`/`skill`/`soul`/`watchdog`/`board`/`mailbox`/`cmdqueue`) -> `runtime` aggregator -> `domain/*` (`tool`/`role`/`memory`/`subagent`/`verifyloop`/`assembly`) -> `plugins/*` (hot-pluggable plugin system: `plugins` manager + `plugins/mcpbridge` + `plugins/bundle`) -> `agent` facade -> `bootstrap` -> adapters (`server`/`tui`/`testserver`/`cmd/*`/`main.go`/`test/*`).
+Bottom up: `pkg/*` -> infrastructure (`store`/`memory`/`model`/`logger`/`embed`/`config`/...) -> runtime components (`dag`/`skill`/`soul`/`watchdog`/`board`/`mailbox`/`cmdqueue`) -> `runtime` aggregator -> `domain/*` (`tool`/`role`/`memory`/`subagent`/`verifyloop`/`assembly`) -> `plugins/*` (hot-pluggable plugin system: `plugins` manager + `plugins/mcpbridge` + `plugins/bundle`) -> `agent` facade -> `bootstrap` -> adapters (`server`/`testserver`/`cmd/*`/`main.go`/`test/*`).
 
-Key rules: `pkg/*` must not import `internal/*`; infrastructure must not import `domain/*`/`runtime`/`server`/`tui`/`agent`; `domain/*` must not import `server`/`tui`/`agent`; adapters consume via `agent.Agent` + `bootstrap`. Full rules in `docs/superpowers/plans/dependency-rules.md`.
+Key rules: `pkg/*` must not import `internal/*`; infrastructure must not import `domain/*`/`runtime`/`server`/`agent`; `domain/*` must not import `server`/`agent`; adapters consume via `agent.Agent` + `bootstrap`. Full rules in `docs/superpowers/plans/dependency-rules.md`.
 
 ## Tests
 
-- Per-package `_test.go` exist for `agent`, `board`, `mailbox`, `skill`, `soul`, `config`, `model`, `logger`, `domain/tool`, `domain/role`, `domain/memory`, `domain/subagent`, `server`, `tui`, `bootstrap`, `store`, `retriever`, `plugins` - run when touching those packages. (History: `watchdog`/`memory`/`graph`/`runtime` packages were deleted in the ReAct refactor.)
+- Per-package `_test.go` exist for `agent`, `board`, `mailbox`, `skill`, `soul`, `config`, `model`, `logger`, `domain/tool`, `domain/role`, `domain/memory`, `domain/subagent`, `server`, `bootstrap`, `store`, `retriever`, `plugins` - run when touching those packages. (History: `watchdog`/`memory`/`graph`/`runtime` packages were deleted in the ReAct refactor.)
 - **`test/` 模块已重建**（2026-09-24 复核，37 个 `_test.go`）：`test/coding`（编程场景）/ `test/api`（HTTP 端点）/ `fixtures`（共享基建），31 文件带 `//go:build integration` 标签，跑法 `cd test && GOTOOLCHAIN=local go test ./...`（纯单测）或 `-tags integration ./...`（需 PG+Redis，fixtures 经 `docker/docker-compose.test.yml` 起共享容器：隔离端口 PG 55432 / Redis 56380 — never the dev instance 5432/6380，VECTOR(1024)，每包独立库）。eval 套件仍以 build tag `eval` 对真实 LLM 跑（花费 credits；knobs `EVAL_FILTER`/`EVAL_RUNS`/`JUDGE_*`）。`.github/workflows/ci.yml` 的 nightly PG+Redis job 待挂回。
 
 ## Agent 编排页
@@ -142,7 +142,7 @@ Agent 产出的图/视频/音频/HTML 原型可直接在对话栏渲染（效果
 - **思考链累计**：`AssistantTurn.thinkEvents` 渲染**全部**推理段落（曾只留"最后一段连续 think"，一到工具调用前一段推理就整段消失）；段内去重——思考文本是累积快照（LLMDelta 与 ToolCall 各落一次），后一条是前一条超集时前一条不渲染。
 - **中间正文（`kind=assistant_text`）**：模型「口播一句→调工具」的那段正文，后端在 `LiveEventToolCall` 边界经 `persistInterimText` 落事件（一次 LLM 轮次一条；`session.lastInterimText` 去重并行工具调用；子 Agent 剥【展示名】前缀）。**ask_user 跳过**——正文由提问事件 `detail_json.report_text` 承载（任务 152），再落会重复展示。前端 `classifyEvent` 显式认这个 kind（属上方"Agent 发言"档），收进 `Turn.narrations` 渲染；`isAssistantTextEvent` 到达即清 live 行，防与正文块同屏重复。
 - **刻意不清 `StreamingText`**：ask_user / 审批 hook 还要用它做提问正文快照，提前清会让问答卡上方的正文丢失。`trimDebugEvents` 不裁 `assistant_text`（只裁 think/prompt/token_usage/graph_step）。
-- TUI 侧暂无 `assistant_text` 渲染分支（不显示、也无从消失），仍只有 `StreamingText` live 行。
+- （TUI 已于 2026-12-01 移除，本节只留 Web 侧口径。）
 
 ## 问答卡（ask_user）正文留存与提交韧性
 

@@ -59,7 +59,7 @@ plugins-build:
 
 ## Build dist/ install layout: dist/{bin,config,web/dist,plugins.d}. Then run install.ps1 to install. PowerShell 无 make 时用 .\dist.ps1。
 dist: web-build
-	cd backend && GOTOOLCHAIN=local go build -o ../dist/bin/bma-server.exe . && GOTOOLCHAIN=local go build -o ../dist/bin/tui.exe ./cmd/tui
+	cd backend && GOTOOLCHAIN=local go build -o ../dist/bin/bma-server.exe .
 	mkdir -p dist/config
 	cp config/*.yaml config/soul.md config/user_profile.md dist/config/
 	rm -rf dist/config/skills_learned && cp -r config/skills_learned dist/config/
@@ -84,4 +84,4 @@ help:
 	@echo "  bma-plugin-clean - clean leftover plugin containers + dangling images"
 	@echo "  plugins-build - build plugin MCP bridge images (computer_use / ui_design / ui_preview)"
 	@echo "  dist          - build dist/ install layout (bin/config/web/dist/plugins.d)"
-	@echo "  note: TUI 视频附件默认 native 直传（mp4/avi/mov ≤ native_max_mb 无需 ffmpeg）；webm/mkv/超限回落抽帧需宿主机 ffmpeg（winget install Gyan.FFmpeg），缺失时降级为仅元数据"
+	@echo "  note: 视频附件默认 native 直传（mp4/avi/mov ≤ native_max_mb 无需 ffmpeg）；webm/mkv/超限回落抽帧需宿主机 ffmpeg（winget install Gyan.FFmpeg），缺失时降级为仅元数据"

@@ -33,7 +33,8 @@ blockmemory-agent
 go.work.sum
 /workspace
 /zzzdemo
-/.bma
+# 任意层级的 .bma 都不进 git（工单进度、产物、共享 KV、worktree 副本、项目技能都只在本地）
+.bma/
 # /test 整体忽略会把 Harness 回归证据一起丢掉：目录仍忽略，仅显式反忽略验收用例。
 /test
 /.claude

@@ -99,7 +99,7 @@ agent:
   agents_md_max_runes: 4000      # AGENTS.md/CLAUDE.md 项目自述自动注入上限（TODO 第10项⑦，rune）：workDir 根部 AGENTS.md 优先、其次 CLAUDE.md，以【项目自述】段注入 envBlock 与派发前缀首位（mtime 缓存，缺失零开销）；负数=关闭
   tool_parallel_enabled: true    # 轮内并行工具执行（TODO 第9项①）：同轮多个 tool_calls 无依赖调用并发派发（墙钟≈最慢一个），结果按原序串行回填；写类工具同路径互斥防竞写；false=退回逐个串行
   tool_parallel_max_concurrency: 4 # 轮内并行工具并发上限（TODO 第9项①）：信号量限流，防同轮大量 tool_calls 打满下游（子 Agent 派发/命令子进程）；<=0 按默认 4
-  trust_mode: full-auto          # 默认信任模式（TODO 第10项⑥，会话级三档，对标 Codex）：suggest=全部变更类动作（写文件/命令/插件破坏性工具）逐条推「需确认」，读类直通 | auto-edit=文件编辑直通，命令与插件破坏性工具审批 | full-auto=全自主（现状默认）。新建会话取此值为初始档，会话内可经 POST /api/sessions/{id}/trust-mode 或 TUI /approval 随时切换（下一工具调用生效）；非法值回落 full-auto
+  trust_mode: full-auto          # 默认信任模式（TODO 第10项⑥，会话级三档，对标 Codex）：suggest=全部变更类动作（写文件/命令/插件破坏性工具）逐条推「需确认」，读类直通 | auto-edit=文件编辑直通，命令与插件破坏性工具审批 | full-auto=全自主（现状默认）。新建会话取此值为初始档，会话内可经 POST /api/sessions/{id}/trust-mode 随时切换（下一工具调用生效）；非法值回落 full-auto
   default_gear: daily            # 默认执行档位（TODO #14 三档全手动，2026-09-16）：fast=快速档（文档助手 doc_assistant 顶层直达，挂 escalate_gear 升档）| daily=日常档（DomainAgent 顶层直接执行，可自行下拆叶子，挂 escalate_gear）| cluster=集群档（Meta 全装编排，现行为）。新建会话取此值为初始档，会话内可经 POST /api/sessions/{id}/gear 随时切换（下一轮生效，跨重启持久）；非法值回落 daily。历史值 auto（规则自动选档）已退役，旧数据读侧映射为 daily。会话级思考强度（off|low|medium|high，空=跟随角色默认）随创建请求 thinking 字段设置，可经 POST /api/sessions/{id}/thinking 随时切换（下一次 LLM 调用生效）
   default_workdir: workspace     # 新会话默认工作目录（2026-09-26）：创建会话时不选目录就落这里（安装目录下自动创建，如 D:\WebApp\bma\workspace）。相对路径按安装目录（BMA_HOME）解析，绝对路径原样使用；空=旧行为（回落进程 cwd，即服务启动目录）。启动时 MkdirAll，建不出即启动失败；已有 work_dir 的会话不受影响（每会话目录优先）
   worktree_enabled: true         # worktree 隔离派发开关（TODO 第9项⑤/#10项⑤）：允许 call_sub_agent 携带 worktree=true 派发到 git worktree 副本（子 Agent 全部文件写入落在 <repoRoot>/.bma/worktrees/ 副本，主目录零写入；成功收尾产出全量 patch，meta 经 merge_worktree 工具 review/merge/reject 走合并门：base 漂移检测→跨域契约检查→git apply）；与 reuse_agent_id 互斥，热驻 domain 不支持；false=拒绝 worktree 参数；主目录非 git 仓库时派发侧同样拒绝（不静默降级）
@@ -113,7 +113,7 @@ agent:
     test_assistant: 150000
     doc_assistant: 150000
   context_token_budget: 150000   # 上下文 token 阈值默认值（未在 token_budget_per_role 列出的角色用此值）。替换原累计预算：每 Agent 独立估算上下文 token，达阈值即压缩（保留近 10，旧压成上下文内摘要块）；压缩后仍超=近 10 单独就超，暂停等续跑。<=0 不限制。
-  video:                         # 用户消息视频附件（TUI Alt+V 粘贴视频文件）处理参数；0 值字段回落默认
+  video:                         # 用户消息视频附件处理参数（Web 输入框粘贴/选择视频）；0 值字段回落默认
     mode: native                 # 视频消费模式：native=默认，≤ native_max_mb 的视频整个直传 video_url（Ark doubao-seed/GLM 等 OpenAI 兼容视频理解模型原生消费，已对照火山文档 82379/1895586 确认格式，模型获得完整时间维度信息；直传 MIME 仅 mp4/avi/mov，webm/mkv 自动回落抽帧，ffmpeg 缺失再降级元数据）| frames=显式退出，全部抽关键帧走图片链路（anthropic 等无视频 API 的 provider 组合必须显式配 frames，否则视频内容被其白名单静默丢弃）
     native_max_mb: 32            # native 模式单视频直传上限 MB（base64 后约 ×1.37 进请求体；端点硬约束视频 ≤50MB 且请求体 ≤64MB → 理论上限约 46；默认 32 留余量，超限仍回落抽帧）
     frame_count: 6               # 每个视频抽取的关键帧数（默认 6，约 6K token/视频）
@@ -203,7 +203,6 @@ agent:
 
 # 日志文件输出（按天分割，按入口分文件）
 # 后端入口 -> logs/backend/YYYY-MM-DD.log
-# TUI 入口 -> logs/tui/YYYY-MM-DD.log
 logging:
   enabled: true                  # false 时仅输出到 stderr，不写文件
   dir: logs                      # 日志目录，自动创建

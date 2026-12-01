@@ -30,7 +30,6 @@ $env:GOTOOLCHAIN = "local"
 New-Item -ItemType Directory -Force -Path "$repo\dist\bin" | Out-Null
 Push-Location "$repo\backend"
 go build -o ../dist/bin/bma-server.exe .; if ($LASTEXITCODE -ne 0) { throw "go build bma-server 失败" }
-go build -o ../dist/bin/tui.exe ./cmd/tui; if ($LASTEXITCODE -ne 0) { throw "go build tui 失败" }
 Pop-Location
 
 # dist 布局:config / web 产物 / plugins.d

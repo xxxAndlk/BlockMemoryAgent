@@ -11,7 +11,7 @@ middle, domain services above it, and adapters/entry points at the top.
 ┌─────────────────────────────────────────────┐
 │  Entry / Adapters                           │
 │  backend/main.go, backend/cmd/*,            │
-│  internal/server, internal/tui,             │
+│  internal/server,                          │
 │  internal/testserver, test/*                 │
 ├─────────────────────────────────────────────┤
 │  Agent Facade                               │
@@ -50,13 +50,13 @@ middle, domain services above it, and adapters/entry points at the top.
    `internal/embed`, `internal/config` are infrastructure.**
    - They may depend on `pkg/*` and each other as needed for wiring.
    - They must not depend on `internal/domain/*`, `internal/runtime`,
-     `internal/server`, `internal/tui`, `internal/agent`, or other upper-layer
+     `internal/server`, `internal/agent`, or other upper-layer
      packages.
 
 3. **`internal/domain/*` are domain services used by the ReAct engine.**
    - They may depend on `pkg/*`, infrastructure, and lower runtime component
      packages (e.g. `mailbox`).
-   - They must not depend on `internal/server`, `internal/tui`, `internal/agent`,
+   - They must not depend on `internal/server`, `internal/agent`,
      or entry-point packages.
 
 4. **`internal/dag`, `internal/skill`, `internal/soul`, `internal/watchdog`,
@@ -64,17 +64,17 @@ middle, domain services above it, and adapters/entry points at the top.
    components.**
    - They may depend on `pkg/*` and infrastructure packages.
    - They must not depend on `internal/domain/*`, `internal/server`,
-     `internal/tui`, `internal/agent`, or `internal/runtime` (runtime is the
+     `internal/agent`, or `internal/runtime` (runtime is the
      aggregator, not a dependency of its parts).
 
 5. **`internal/runtime` aggregates runtime components.**
    - It may depend on the runtime component packages and infrastructure.
    - It must not depend on `internal/domain/*`, `internal/server`,
-     `internal/tui`, or `internal/agent`.
+     or `internal/agent`.
 
 6. **`internal/agent` is the facade.**
    - It encapsulates the ReAct loop, domain services, and runtime.
-   - Adapters (`internal/server`, `internal/tui`, `internal/testserver`,
+   - Adapters (`internal/server`, `internal/testserver`,
      `test/*`, `backend/main.go`, `backend/cmd/*`) should consume the agent
      through the `agent.Agent` interface rather than directly importing
      `internal/domain/*` or `internal/runtime` internals.

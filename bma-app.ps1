@@ -822,8 +822,6 @@ function Invoke-Pack {
         }
         & go build -trimpath -ldflags $ldflags -o (Join-Path $stage 'bin\bma-server.exe') .
         if ($LASTEXITCODE -ne 0) { throw 'go build bma-server 失败' }
-        & go build -trimpath -ldflags $ldflags -o (Join-Path $stage 'bin\tui.exe') ./cmd/tui
-        if ($LASTEXITCODE -ne 0) { throw 'go build tui 失败' }
         # 原生媒体服务（免 Docker 的生图/生视频上游适配）
         & go build -trimpath -ldflags $ldflags -o (Join-Path $stage 'bin\mediaservice.exe') ./cmd/mediaservice
         if ($LASTEXITCODE -ne 0) { throw 'go build mediaservice 失败' }

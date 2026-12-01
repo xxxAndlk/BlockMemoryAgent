@@ -1,6 +1,6 @@
 # BlockMemoryAgent
 
-> 一个基于 **上下文外部化 + 记忆隔离** 的 Go 多 Agent 编排系统。核心执行架构：单一 ReAct 主循环 + `call_sub_agent` 异步子 Agent 分发，配事件流记忆、PostgreSQL／pgvector + Redis 存储，以及 HTTP Web UI、bubbletea TUI、Windows 桌面入口。
+> 一个基于 **上下文外部化 + 记忆隔离** 的 Go 多 Agent 编排系统。核心执行架构：单一 ReAct 主循环 + `call_sub_agent` 异步子 Agent 分发，配事件流记忆、PostgreSQL／pgvector + Redis 存储，以及 HTTP Web UI 与 Windows 桌面入口。
 >
 > **文档入口**：当前模块与实现全景见 [项目模块全景](doc/项目模块全景.md)，多 Agent 完整主链见 [21 多 Agent 设计详解](doc/技术逻辑/21-多Agent设计详解.md)，新旧资料边界见 [文档地图](doc/文档地图.md)。本文保留快速上手和演进背景；具体默认开关、端点与状态语义冲突时，以当前代码、配置和项目模块全景为准。
 
@@ -36,7 +36,7 @@ BlockMemoryAgent 的应对思路：不依赖 LLM 记住一切。子 Agent 各自
 - **LLM 调用全链路日志**：`sessionLogger` 写 `session_logs`，`QueryKindLogs` 回看调用链，`LiveEventTokenUsage` 推送 token 用量
 - **结构化日志与可观测性**：会话日志、文件按日分割、SSE 实时事件与 `/api/metrics` Prometheus 指标
 - **基础设施严格启动，模型不阻断**：配置与 PG／Redis 等基础设施按启动校验处理；`agent.verify_llm_on_startup: false` 默认关闭，开启探测也只告警不阻断，模型可在应用内切换
-- **Web／TUI／桌面入口**：Vue 3 SPA、Bubble Tea TUI 与 Windows WebView2 桌面壳；桌面支持托盘后台、版本化更新、健康门禁与回滚
+- **Web／桌面入口**：Vue 3 SPA 与 Windows WebView2 桌面壳；桌面支持托盘后台、版本化更新、健康门禁与回滚
 - **DAG 定时调度**：`dag_enabled` 开启后支持标准 5 段 cron、简易间隔和依赖任务，Web 端 `/dag` 管理
 
 ---
@@ -60,7 +60,7 @@ MetaAgent (ReAct loop, internal/agent/react_agent.go)
 
 Memory:  domain/memory 两段事件流（Write → Assemble）
 Storage: PostgreSQL（会话历史/事件/日志/知识库）+ Redis（工作区/快照）+ pgvector（保留）
-Wiring:  bootstrap.Build（HTTP 服务 / TUI / 集成测试共用同一份装配）
+Wiring:  bootstrap.Build（HTTP 服务 / 桌面后端 / 集成测试共用同一份装配）
 ```
 
 ---
@@ -132,7 +132,6 @@ curl http://127.0.0.1:10010/api/capabilities    # 逐项核对 llm/postgres/redi
 1. Web UI 新建会话：填目标（goal），选执行档位——**fast**（文档助手直达，轻任务）/ **daily**（DomainAgent 直接执行，默认）/ **cluster**（MetaAgent 全装编排多领域子 Agent，大任务）。
 2. 工作目录不选则落到 `agent.default_workdir`（默认安装目录下 `workspace/`）；建议指向一个测试目录，Agent 的文件读写都在该目录沙箱内。
 3. 发送后右侧 SSE 流实时展示思考、工具调用与子 Agent 树；子 Agent 状态可经 `GET /api/sessions/{id}/tree` 查看。
-4. 偏爱终端可用 TUI：`go run ./backend/cmd/tui`。
 
 ### 第 7 步（可选）：Windows 装机部署
 
@@ -192,7 +191,6 @@ cd web && pnpm install && pnpm build   # 首次构建，产物到 web/dist/
 go run ./backend
 
 # 其他入口
-go run ./backend/cmd/tui              # bubbletea TUI
 go run ./backend/cmd/memory-console   # 记忆检查控制台（SSE 订阅）
 ```
 
@@ -221,7 +219,7 @@ make up              # 起 PostgreSQL + Redis + open_design 设计台（compose 
 入口与验证：
 
 - `GET /api/plugins` 查看插件状态；computer_use 虚拟桌面观察口：`http://localhost:6081`（noVNC，操作发生在容器内 Xvfb 虚拟桌面，不控制宿主机）。
-- 同机多个 BMA 实例（如 tui.exe + headless 后端）不要同时 enable 带端口映射的同一插件（6081 宿主端口冲突）。
+- 同机多个 BMA 实例不要同时 enable 带端口映射的同一插件（6081 宿主端口冲突）。
 
 ---
 
@@ -231,16 +229,15 @@ make up              # 起 PostgreSQL + Redis + open_design 设计台（compose 
 .
 ├── backend/                    # Go 主模块（50 个包完整索引见项目模块全景）
 │   ├── main.go                 # HTTP 入口，装配委托 bootstrap.Build
-│   ├── cmd/                    # desktop / tui / memory-console / skill-cleanup
+│   ├── cmd/                    # desktop / mediaservice / memory-console / skill-cleanup
 │   ├── internal/
 │   │   ├── agent/              # ReAct、会话、长期记忆、决策、附件与上下文
 │   │   ├── domain/             # subagent / tool / memory / role / orchestrator / decision / verifyloop
 │   │   ├── workflow/           # 配方、名册、件 × 阶段量产与人审
 │   │   ├── flow/ goal/ dag/    # 节点流程 / 会话指令 / 定时与依赖调度
-│   │   ├── bootstrap/          # 生产、TUI、桌面后端与测试共用的统一装配
+│   │   ├── bootstrap/          # 生产、桌面后端与测试共用的统一装配
 │   │   ├── model/ store/       # 模型适配 / PostgreSQL、Redis 与 Schema
 │   │   ├── server/             # Gin HTTP API + SSE + 管理端点
-│   │   ├── tui/                # Bubble Tea TUI
 │   │   ├── widgets/            # 界面部件管理
 │   │   ├── plugins/            # 插件包、MCP 桥与生命周期
 │   │   └── ...                 # board / mailbox / project / skill / logger 等
