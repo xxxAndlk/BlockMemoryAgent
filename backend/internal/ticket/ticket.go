@@ -2,12 +2,12 @@
 //
 // 定位：中立层。只依赖标准库，**不得** import internal/agent、internal/domain/*、
 // internal/store、internal/server、internal/bootstrap
-//（依赖方向见 docs/superpowers/plans/dependency-rules.md）。
+// （依赖方向见 docs/superpowers/plans/dependency-rules.md）。
 //
 // 本包只回答三件事：
-//   1. 工单长什么样（Ticket）；
-//   2. 允许哪些状态迁移（Transition 表 + CanTransit）；
-//   3. 迁移时的业务约束（尝试号递增、提问预算、终态闸门）。
+//  1. 工单长什么样（Ticket）；
+//  2. 允许哪些状态迁移（Transition 表 + CanTransit）；
+//  3. 迁移时的业务约束（尝试号递增、提问预算、终态闸门）。
 //
 // **不碰持久化、不碰 LLM、不碰派发**——那些分别是 store 与 internal/superagent。
 // 这样状态机可以被表驱动单测完整覆盖，不必拉起数据库。
@@ -64,7 +64,7 @@ func (s Status) Valid() bool {
 }
 
 // IsTerminal 是否终态。done / cancelled 真正终止；failed 可被重摇复活
-//（计划 §5.3「非终态 ─(cancel)→ cancelled」+ 返工语义），因此不算终止。
+// （计划 §5.3「非终态 ─(cancel)→ cancelled」+ 返工语义），因此不算终止。
 func (s Status) IsTerminal() bool {
 	return s == StatusDone || s == StatusCancelled
 }
@@ -114,22 +114,22 @@ const (
 
 // Ticket 工单聚合。
 type Ticket struct {
-	ID          string `json:"id"`
-	Owner       string `json:"owner"`
-	SessionID   string `json:"session_id"` // 所属大群会话
-	Title       string `json:"title"`
-	Goal        string `json:"goal"`
-	Acceptance  string `json:"acceptance"`
-	Status      Status `json:"status"`
-	BotID       string `json:"bot_id"`
-	WorkDir     string `json:"work_dir"`    // 写边界 + 活动范围
-	ProjectKey  string `json:"project_key"` // git 仓库根（记忆/决策作用域）
-	ParentID    string `json:"parent_id"`   // 父工单（子工单场景）
-	Depth       int    `json:"depth"`       // 拆单深度，用于 subticket_max_depth
-	AttemptNo   int    `json:"attempt_no"`  // 第几次尝试（返工递增）
-	AskCount    int    `json:"ask_count"`   // 已提问次数（受 Bot 的 ask_budget 约束）
-	SpentTokens int64  `json:"spent_tokens"`
-	LastError   string `json:"last_error"`
+	ID          string    `json:"id"`
+	Owner       string    `json:"owner"`
+	SessionID   string    `json:"session_id"` // 所属大群会话
+	Title       string    `json:"title"`
+	Goal        string    `json:"goal"`
+	Acceptance  string    `json:"acceptance"`
+	Status      Status    `json:"status"`
+	BotID       string    `json:"bot_id"`
+	WorkDir     string    `json:"work_dir"`    // 写边界 + 活动范围
+	ProjectKey  string    `json:"project_key"` // git 仓库根（记忆/决策作用域）
+	ParentID    string    `json:"parent_id"`   // 父工单（子工单场景）
+	Depth       int       `json:"depth"`       // 拆单深度，用于 subticket_max_depth
+	AttemptNo   int       `json:"attempt_no"`  // 第几次尝试（返工递增）
+	AskCount    int       `json:"ask_count"`   // 已提问次数（受 Bot 的 ask_budget 约束）
+	SpentTokens int64     `json:"spent_tokens"`
+	LastError   string    `json:"last_error"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }

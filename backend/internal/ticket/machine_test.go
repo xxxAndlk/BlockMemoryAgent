@@ -11,28 +11,28 @@ import (
 func TestTransitionTableMatchesPlan(t *testing.T) {
 	want := map[string]bool{
 		// 入口
-		"backlog->ready": true,
+		"backlog->ready":  true,
 		"ready->assigned": true,
 		// 执行
-		"assigned->running":                true,
-		"running->discussing":              true,
-		"discussing->running":              true,
-		"running->waiting_human":           true,
-		"waiting_human->running":           true,
-		"running->awaiting_router":         true,
-		"awaiting_router->running":         true,
+		"assigned->running":        true,
+		"running->discussing":      true,
+		"discussing->running":      true,
+		"running->waiting_human":   true,
+		"waiting_human->running":   true,
+		"running->awaiting_router": true,
+		"awaiting_router->running": true,
 		// 交付
-		"running->pending_acceptance":      true,
-		"pending_acceptance->done":         true,
-		"pending_acceptance->ready":        true, // 退回返工
+		"running->pending_acceptance": true,
+		"pending_acceptance->done":    true,
+		"pending_acceptance->ready":   true, // 退回返工
 		// 失败阻塞
-		"running->failed":                  true,
-		"waiting_human->failed":            true,
-		"awaiting_router->failed":          true,
-		"running->blocked":                 true,
-		"blocked->ready":                   true,
-		"backlog->blocked":                 true,
-		"failed->ready":                    true, // 重摇
+		"running->failed":         true,
+		"waiting_human->failed":   true,
+		"awaiting_router->failed": true,
+		"running->blocked":        true,
+		"blocked->ready":          true,
+		"backlog->blocked":        true,
+		"failed->ready":           true, // 重摇
 	}
 	// 取消边：全部非终态 → cancelled
 	for _, s := range AllStatuses() {

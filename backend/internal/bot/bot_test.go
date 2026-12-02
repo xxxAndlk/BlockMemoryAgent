@@ -93,9 +93,9 @@ func TestRoleFor_BuiltinOverridesIdentityOnly(t *testing.T) {
 // TestRoleFor_CustomPostRejectsUnknownTool 自定义岗位工具面必须整体过目录校验。
 func TestRoleFor_CustomPostRejectsUnknownTool(t *testing.T) {
 	spec := BotSpec{
-		ID:    "bot_chore",
-		Owner: "u1",
-		Name:  "杂事助手",
+		ID:     "bot_chore",
+		Owner:  "u1",
+		Name:   "杂事助手",
 		RoleID: "",
 		CustomPost: &CustomPost{
 			Title: "杂事",
@@ -115,11 +115,11 @@ func TestRoleFor_CustomPostRejectsUnknownTool(t *testing.T) {
 // TestRoleFor_CustomPostSynthesizesLeaf 自定义岗位合成 dynamic 叶子角色（不可派发）。
 func TestRoleFor_CustomPostSynthesizesLeaf(t *testing.T) {
 	spec := BotSpec{
-		ID:     "bot_chore",
-		Owner:  "u1",
-		Name:   "杂事助手",
+		ID:      "bot_chore",
+		Owner:   "u1",
+		Name:    "杂事助手",
 		Persona: "先问清再动手。",
-		RoleID: "",
+		RoleID:  "",
 		CustomPost: &CustomPost{
 			Title:  "杂事",
 			Prompt: "处理零碎事务。",

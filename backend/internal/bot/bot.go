@@ -2,11 +2,11 @@
 //
 // 定位：中立层。只依赖 pkg/* 与同层 store/logger，**不得** import
 // internal/agent、internal/domain/*、internal/server、internal/bootstrap
-//（依赖方向见 docs/superpowers/plans/dependency-rules.md）。
+// （依赖方向见 docs/superpowers/plans/dependency-rules.md）。
 //
 // 本包不做执行、不碰工单状态机——那些属于 internal/superagent。这里只回答两件事：
-//   1. 有哪些 Bot（Roster/Store）；
-//   2. 某个 Bot 应当以什么角色身份执行（RoleFor 合成 types.RoleDefinition）。
+//  1. 有哪些 Bot（Roster/Store）；
+//  2. 某个 Bot 应当以什么角色身份执行（RoleFor 合成 types.RoleDefinition）。
 package bot
 
 import (
@@ -23,21 +23,21 @@ type CustomPost struct {
 
 // BotSpec Bot 的完整定义（对应 bots 表一行）。
 type BotSpec struct {
-	ID          string       `json:"id"`          // bot_<随机>，稳定不变
-	Owner       string       `json:"owner"`       // 归属用户（多租户预留）
-	Name        string       `json:"name"`        // 展示名，用户可改
-	Avatar      string       `json:"avatar"`      // 头像标识（内置图标名或上传路径）
-	Persona     string       `json:"persona"`     // 人设，拼进系统提示词
-	Description string       `json:"description"` // 一句话说明，Router 据此决定派给谁
-	RoleID      string       `json:"role_id"`     // 内置岗位的角色 ID；空 = 用 CustomPost
-	CustomPost  *CustomPost  `json:"custom_post,omitempty"`
-	Tools       []string     `json:"tools"` // 仅自定义岗位生效；内置岗位取角色白名单
-	ModelID     string       `json:"model_id"`
-	Skills      []string     `json:"skills"`
-	MaxParallel int          `json:"max_parallel"`
-	AskBudget   int          `json:"ask_budget"`
-	Builtin     bool         `json:"builtin"`
-	Enabled     bool         `json:"enabled"`
+	ID          string      `json:"id"`          // bot_<随机>，稳定不变
+	Owner       string      `json:"owner"`       // 归属用户（多租户预留）
+	Name        string      `json:"name"`        // 展示名，用户可改
+	Avatar      string      `json:"avatar"`      // 头像标识（内置图标名或上传路径）
+	Persona     string      `json:"persona"`     // 人设，拼进系统提示词
+	Description string      `json:"description"` // 一句话说明，Router 据此决定派给谁
+	RoleID      string      `json:"role_id"`     // 内置岗位的角色 ID；空 = 用 CustomPost
+	CustomPost  *CustomPost `json:"custom_post,omitempty"`
+	Tools       []string    `json:"tools"` // 仅自定义岗位生效；内置岗位取角色白名单
+	ModelID     string      `json:"model_id"`
+	Skills      []string    `json:"skills"`
+	MaxParallel int         `json:"max_parallel"`
+	AskBudget   int         `json:"ask_budget"`
+	Builtin     bool        `json:"builtin"`
+	Enabled     bool        `json:"enabled"`
 }
 
 // IsCustomPost 是否使用自定义岗位（role_id 为空）。
