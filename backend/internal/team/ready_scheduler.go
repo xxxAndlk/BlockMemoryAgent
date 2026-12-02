@@ -33,6 +33,28 @@ type AutoTaskSpec struct {
 	ToolsHint      []string
 	SkillsHint     []string
 	Acceptance     []string
+
+	// ---- Bot 模式（2026-12-02 扩展，全部可选，空值保持既有行为）----
+	//
+	// 这四个字段属于"工单"概念，由 internal/superagent 填、由受控入口消费。
+	// 执行内核**不认识工单**（依赖规则要求 subagent 不 import superagent），
+	// 所以只能通过这里传参；字段为空时行为与扩展前完全一致。
+
+	// WorkDir 本次尝试的工作目录。非空时经 tool.WithWorkDir 注入 ctx，
+	// 优先级高于 Dispatcher 默认目录（subAgentWorkDirFor 先看 ctx）。
+	WorkDir string
+	// ProjectKey 记忆/决策账本的作用域键（git 仓库根，已归一化）。
+	// 执行内核只透传，不做归一化（归一化是 superagent 的职责）。
+	ProjectKey string
+	// BotID 接单的 Bot 标识（审计与结算用）。与 RoleID 不同：
+	// Bot 是"有名字的人"，RoleID 是它占的岗位。
+	BotID string
+	// ParentTicketID 父工单 ID（拆单关系）。
+	//
+	// **父工单关系不参与 Agent 树的父子判定**——Agent 树只记录"谁调用了谁"
+	// 这一次执行事实，工单树才是业务权威（与 D4 一致：LogicalTaskContract
+	// 降级为单次尝试契约）。这里只是让执行侧能把尝试挂回正确工单做审计。
+	ParentTicketID string
 }
 
 // BoundTaskDispatcher 受控派发接口；subagent.Dispatcher 实现。

@@ -62,9 +62,18 @@ func (d *Dispatcher) DispatchBoundTask(ctx context.Context, spec team.AutoTaskSp
 	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
 		return "", fmt.Errorf("auto dispatch: role %q not in allowed set", roleID)
 	}
+	// Bot 模式（2026-12-02）：WorkDir 非空时注入 ctx，让本次尝试在工单自己的工作目录里执行。
+	// 只在非空时注入——空值保持既有行为（回落 Dispatcher 默认目录），
+	// 这样扩展不会改变 C-03/C-06 现有调用方的语义。
+	if wd := strings.TrimSpace(spec.WorkDir); wd != "" {
+		ctx = tool.WithWorkDir(ctx, wd)
+	}
 	binding := &team.TaskBinding{
 		SessionID: spec.SessionID, PlanVersion: spec.PlanVersion,
 		TaskID: spec.TaskID, AttemptID: spec.AttemptID, Risk: spec.Risk, Acceptance: spec.Acceptance,
+		// Bot 模式：BotID 进绑定，供 attempt 终态回写时落到正确的 Bot 账上。
+		// ProjectKey 同样透传，结算时按它选记忆作用域。
+		BotID: spec.BotID, ProjectKey: spec.ProjectKey, ParentTicketID: spec.ParentTicketID,
 	}
 	ctx = withTaskBinding(ctx, *binding)
 	id, res := d.dispatchOne(ctx, roleID, spec.Domain, spec.Task, spec.Responsibility,

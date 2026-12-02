@@ -26,6 +26,19 @@ type TaskBinding struct {
 	Acceptance          []string `json:"acceptance,omitempty"`
 	ContextManifestHash string `json:"context_manifest_hash,omitempty"`
 	DispatchKey         string `json:"dispatch_key,omitempty"`
+
+	// ---- Bot 模式（2026-12-02 扩展，全部可选，空值零影响）----
+	//
+	// 这三个字段把"这次尝试属于谁、在哪个项目、挂哪个父工单"带给执行侧。
+	// 空值即旧行为：C-03/C-06 的现有调用方一个都没改。
+
+	// BotID 接单的 Bot（有名字的人），与角色岗位无关。
+	BotID      string `json:"bot_id,omitempty"`
+	// ProjectKey 记忆/决策账本的作用域键；执行内核只透传，不归一化。
+	ProjectKey string `json:"project_key,omitempty"`
+	// ParentTicketID 父工单。**不参与 Agent 树父子判定**——Agent 树只记
+	// "谁调用了谁"这一次执行事实，工单树才是业务权威。
+	ParentTicketID string `json:"parent_ticket_id,omitempty"`
 }
 
 // Normalize 归一化并校验；TaskID 必填（调用方仅在显式 task_id 时构造绑定）。
@@ -36,6 +49,9 @@ func (b *TaskBinding) Normalize() error {
 	b.SpecVersion = strings.TrimSpace(b.SpecVersion)
 	b.ContextManifestHash = strings.TrimSpace(b.ContextManifestHash)
 	b.DispatchKey = strings.TrimSpace(b.DispatchKey)
+	b.BotID = strings.TrimSpace(b.BotID)
+	b.ProjectKey = strings.TrimSpace(b.ProjectKey)
+	b.ParentTicketID = strings.TrimSpace(b.ParentTicketID)
 	if b.TaskID == "" {
 		return fmt.Errorf("task binding: task_id required")
 	}
