@@ -44,7 +44,7 @@ func openTicketTestDB(t *testing.T) *sql.DB {
 func newTestTicket(t *testing.T, db *sql.DB, status string) TicketRow {
 	t.Helper()
 	row := TicketRow{
-		ID: "tk_test_" + t.Name() + "_" + time.Now().Format("150405.000000000"),
+		ID:    "tk_test_" + t.Name() + "_" + time.Now().Format("150405.000000000"),
 		Owner: "u_test", SessionID: "s_test", Title: "标题", Goal: "目标",
 		Status: status, BotID: "bot_code_assistant", WorkDir: "/tmp/wd", ProjectKey: "/tmp/repo",
 	}

@@ -68,13 +68,13 @@ type RouteResult struct {
 // commands 支持的控制命令。**必须显式登记**——未知的 /xxx 不当命令处理，
 // 否则用户随手打个 "/path/to/file" 就被当成命令吞掉。
 var commands = map[string]string{
-	"stop":    "停止当前工单",
-	"cancel":  "取消工单",
-	"accept":  "验收通过",
-	"return":  "退回返工",
-	"pause":   "暂停",
-	"resume":  "继续",
-	"status":  "查看状态",
+	"stop":   "停止当前工单",
+	"cancel": "取消工单",
+	"accept": "验收通过",
+	"return": "退回返工",
+	"pause":  "暂停",
+	"resume": "继续",
+	"status": "查看状态",
 }
 
 // IsCommand 判断是否已登记的控制命令（供测试与文档用）。

@@ -55,7 +55,7 @@ func TestBotsUpsertGetList(t *testing.T) {
 	row := BotRow{
 		ID: id, Owner: owner, Name: "杂事助手", Avatar: "chore",
 		Persona: "先问清", Description: "处理零碎事务",
-		RoleID:  "", // 自定义岗位
+		RoleID:     "", // 自定义岗位
 		CustomPost: `{"title":"杂事","prompt":"处理零碎事务","tools":["ReadFile","WriteFile"]}`,
 		Tools:      `["ReadFile","WriteFile"]`, Skills: `["cleanup"]`,
 		MaxParallel: 2, AskBudget: 5, Builtin: false, Enabled: true,

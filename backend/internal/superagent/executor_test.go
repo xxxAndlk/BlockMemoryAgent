@@ -73,8 +73,8 @@ func (r *fakeRoster) Enabled() []bot.BotSpec { return nil }
 func (r *fakeRoster) Reload(context.Context) error {
 	return nil
 }
-func (r *fakeRoster) Put(bot.BotSpec)  {}
-func (r *fakeRoster) Remove(string)    {}
+func (r *fakeRoster) Put(bot.BotSpec) {}
+func (r *fakeRoster) Remove(string)   {}
 
 func newTestExecutor(t *testing.T, roster bot.Roster) (*Executor, *Core, *fakeDispatcher) {
 	t.Helper()

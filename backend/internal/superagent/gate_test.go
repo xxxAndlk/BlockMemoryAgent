@@ -76,7 +76,7 @@ func TestParseCommand(t *testing.T) {
 		{"/stop", "stop", ""},
 		{"/cancel tk_123", "cancel", "tk_123"},
 		{"  /accept  ", "accept", ""},
-		{"/STOP", "stop", ""},              // 大小写不敏感
+		{"/STOP", "stop", ""}, // 大小写不敏感
 		{"/return 理由是要改标题", "return", "理由是要改标题"},
 	}
 	for _, c := range ok {

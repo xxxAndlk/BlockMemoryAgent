@@ -433,5 +433,3 @@ func TestCoreAllowedNext(t *testing.T) {
 		t.Errorf("终态应无出边, got %v", got)
 	}
 }
-
-
