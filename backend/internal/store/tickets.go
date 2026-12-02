@@ -1,0 +1,601 @@
+package store
+
+// tickets.go 工单三表存储（SuperAgent 与 Bot 模式重构，migration 024）。
+//
+// 分工：状态**合法性**由 internal/ticket 的表驱动判定；本文件只负责把判定结果
+// 原子地落库（投影 + 审计行同事务）。包内不做业务判断——否则规则会散落两处。
+//
+// 并发正确性靠**乐观 CAS**：更新投影时带 `WHERE status = <读到的状态>`，
+// 影响行数为 0 说明期间有人改过，返回 ErrTicketConflict 让调用方重读。
+// 这是本仓库既有写法（workflow_units 的行内乐观更新），不用 SELECT FOR UPDATE。
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrTicketNotFound 工单不存在（或已归档）。
+var ErrTicketNotFound = errors.New("ticket not found")
+
+// ErrTicketConflict 并发冲突：读取后状态已被他人改动，调用方应重读重试。
+var ErrTicketConflict = errors.New("ticket conflict: status changed concurrently")
+
+// ErrTicketAttemptExists 同工单同尝试号已存在（UNIQUE 约束）。
+var ErrTicketAttemptExists = errors.New("ticket attempt already exists")
+
+// EnsureTicketSchema 幂等建 tickets / ticket_attempts / ticket_events 三表。
+func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("ensure ticket schema: db is nil")
+	}
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS tickets (
+			id           TEXT PRIMARY KEY,
+			owner        TEXT NOT NULL DEFAULT '',
+			session_id   TEXT NOT NULL DEFAULT '',
+			title        TEXT NOT NULL,
+			goal         TEXT NOT NULL,
+			acceptance   TEXT NOT NULL DEFAULT '',
+			status       TEXT NOT NULL,
+			bot_id       TEXT NOT NULL DEFAULT '',
+			work_dir     TEXT NOT NULL DEFAULT '',
+			project_key  TEXT NOT NULL DEFAULT '',
+			parent_id    TEXT NOT NULL DEFAULT '',
+			depth        INT  NOT NULL DEFAULT 0,
+			attempt_no   INT  NOT NULL DEFAULT 1,
+			ask_count    INT  NOT NULL DEFAULT 0,
+			spent_tokens BIGINT NOT NULL DEFAULT 0,
+			last_error   TEXT NOT NULL DEFAULT '',
+			created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+			archived     BOOLEAN NOT NULL DEFAULT FALSE
+		)`,
+		// 老库补列
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS project_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS parent_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS depth INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS ask_count INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS spent_tokens BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_session ON tickets (session_id, status) WHERE archived = FALSE`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_bot ON tickets (bot_id) WHERE archived = FALSE`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets (owner, project_key) WHERE archived = FALSE`,
+
+		`CREATE TABLE IF NOT EXISTS ticket_attempts (
+			id             TEXT PRIMARY KEY,
+			ticket_id      TEXT NOT NULL,
+			attempt_no     INT  NOT NULL,
+			bot_id         TEXT NOT NULL DEFAULT '',
+			agent_id       TEXT NOT NULL DEFAULT '',
+			status         TEXT NOT NULL DEFAULT 'dispatched',
+			seed_goal      TEXT NOT NULL DEFAULT '',
+			result_summary TEXT NOT NULL DEFAULT '',
+			spent_tokens   BIGINT NOT NULL DEFAULT 0,
+			started_at     TIMESTAMPTZ,
+			finished_at    TIMESTAMPTZ,
+			UNIQUE (ticket_id, attempt_no)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ticket_attempts_ticket ON ticket_attempts (ticket_id, attempt_no DESC)`,
+
+		`CREATE TABLE IF NOT EXISTS ticket_events (
+			id          BIGSERIAL PRIMARY KEY,
+			ticket_id   TEXT NOT NULL,
+			owner       TEXT NOT NULL DEFAULT '',
+			seq         BIGINT NOT NULL,
+			kind        TEXT NOT NULL,
+			from_status TEXT NOT NULL DEFAULT '',
+			to_status   TEXT NOT NULL DEFAULT '',
+			actor_type  TEXT NOT NULL DEFAULT '',
+			actor_id    TEXT NOT NULL DEFAULT '',
+			detail_json JSONB,
+			created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+			UNIQUE (ticket_id, seq)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ticket_events_ticket ON ticket_events (ticket_id, seq)`,
+	}
+	for i, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("ensure ticket schema: stmt #%d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// TicketRow tickets 表一行。
+type TicketRow struct {
+	ID          string    `json:"id"`
+	Owner       string    `json:"owner"`
+	SessionID   string    `json:"session_id"`
+	Title       string    `json:"title"`
+	Goal        string    `json:"goal"`
+	Acceptance  string    `json:"acceptance"`
+	Status      string    `json:"status"`
+	BotID       string    `json:"bot_id"`
+	WorkDir     string    `json:"work_dir"`
+	ProjectKey  string    `json:"project_key"`
+	ParentID    string    `json:"parent_id"`
+	Depth       int       `json:"depth"`
+	AttemptNo   int       `json:"attempt_no"`
+	AskCount    int       `json:"ask_count"`
+	SpentTokens int64     `json:"spent_tokens"`
+	LastError   string    `json:"last_error"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Archived    bool      `json:"archived"`
+}
+
+// TicketAttemptRow ticket_attempts 表一行。
+type TicketAttemptRow struct {
+	ID            string     `json:"id"`
+	TicketID      string     `json:"ticket_id"`
+	AttemptNo     int        `json:"attempt_no"`
+	BotID         string     `json:"bot_id"`
+	AgentID       string     `json:"agent_id"`
+	Status        string     `json:"status"`
+	SeedGoal      string     `json:"seed_goal"`
+	ResultSummary string     `json:"result_summary"`
+	SpentTokens   int64      `json:"spent_tokens"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+}
+
+// TicketEventRow ticket_events 表一行。
+type TicketEventRow struct {
+	ID         int64           `json:"id"`
+	TicketID   string          `json:"ticket_id"`
+	Owner      string          `json:"owner"`
+	Seq        int64           `json:"seq"`
+	Kind       string          `json:"kind"`
+	FromStatus string          `json:"from_status"`
+	ToStatus   string          `json:"to_status"`
+	ActorType  string          `json:"actor_type"`
+	ActorID    string          `json:"actor_id"`
+	Detail     json.RawMessage `json:"detail,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+const ticketSelectSQL = `SELECT id, owner, session_id, title, goal, acceptance, status,
+       bot_id, work_dir, project_key, parent_id, depth, attempt_no, ask_count,
+       spent_tokens, last_error, created_at, updated_at, archived
+FROM tickets`
+
+func scanTicketRow(s interface{ Scan(...any) error }) (*TicketRow, error) {
+	var r TicketRow
+	err := s.Scan(&r.ID, &r.Owner, &r.SessionID, &r.Title, &r.Goal, &r.Acceptance, &r.Status,
+		&r.BotID, &r.WorkDir, &r.ProjectKey, &r.ParentID, &r.Depth, &r.AttemptNo, &r.AskCount,
+		&r.SpentTokens, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Archived)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// InsertTicket 新建工单。工单已存在返回错误（不静默覆盖）。
+func InsertTicket(ctx context.Context, db *sql.DB, row TicketRow) error {
+	if db == nil {
+		return fmt.Errorf("insert ticket: db is nil")
+	}
+	if row.ID == "" {
+		return fmt.Errorf("insert ticket: id is required")
+	}
+	attemptNo := row.AttemptNo
+	if attemptNo <= 0 {
+		attemptNo = 1
+	}
+	_, err := db.ExecContext(ctx, `
+INSERT INTO tickets (id, owner, session_id, title, goal, acceptance, status, bot_id,
+                     work_dir, project_key, parent_id, depth, attempt_no, ask_count,
+                     spent_tokens, last_error)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+		row.ID, row.Owner, row.SessionID, row.Title, row.Goal, row.Acceptance, row.Status,
+		row.BotID, row.WorkDir, row.ProjectKey, row.ParentID, row.Depth, attemptNo,
+		row.AskCount, row.SpentTokens, row.LastError)
+	if err != nil {
+		return fmt.Errorf("insert ticket %s: %w", row.ID, err)
+	}
+	return nil
+}
+
+// GetTicket 按 ID 取。找不到返回 ErrTicketNotFound。
+func GetTicket(ctx context.Context, db *sql.DB, ticketID string) (*TicketRow, error) {
+	if db == nil {
+		return nil, fmt.Errorf("get ticket: db is nil")
+	}
+	row := db.QueryRowContext(ctx, ticketSelectSQL+` WHERE id = $1 AND archived = FALSE`, ticketID)
+	out, err := scanTicketRow(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrTicketNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get ticket %s: %w", ticketID, err)
+	}
+	return out, nil
+}
+
+// ListTicketsFilter 列表过滤条件。零值字段不过滤。
+type ListTicketsFilter struct {
+	Owner      string
+	SessionID  string
+	BotID      string
+	ProjectKey string
+	Statuses   []string
+	Limit      int
+}
+
+// ListTickets 按条件列工单（新建在前）。
+func ListTickets(ctx context.Context, db *sql.DB, f ListTicketsFilter) ([]TicketRow, error) {
+	if db == nil {
+		return nil, fmt.Errorf("list tickets: db is nil")
+	}
+	q := ticketSelectSQL + ` WHERE archived = FALSE`
+	args := []any{}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		q += fmt.Sprintf(cond, len(args))
+	}
+	if f.Owner != "" {
+		add(` AND owner = $%d`, f.Owner)
+	}
+	if f.SessionID != "" {
+		add(` AND session_id = $%d`, f.SessionID)
+	}
+	if f.BotID != "" {
+		add(` AND bot_id = $%d`, f.BotID)
+	}
+	if f.ProjectKey != "" {
+		add(` AND project_key = $%d`, f.ProjectKey)
+	}
+	if len(f.Statuses) > 0 {
+		args = append(args, f.Statuses)
+		q += fmt.Sprintf(` AND status = ANY($%d)`, len(args))
+	}
+	q += ` ORDER BY created_at DESC`
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	args = append(args, limit)
+	q += fmt.Sprintf(` LIMIT $%d`, len(args))
+
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list tickets: %w", err)
+	}
+	defer rows.Close()
+	var out []TicketRow
+	for rows.Next() {
+		r, err := scanTicketRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list tickets: scan: %w", err)
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// TransitionInput 一次状态迁移的入参。
+type TransitionInput struct {
+	TicketID string
+	// ExpectedStatus 读到的当前状态（乐观 CAS 依据）。
+	ExpectedStatus string
+	To             string
+	ActorType      string
+	ActorID        string
+	// AttemptNo / AskCount / LastError 迁移后的值（由 ticket.Apply 算出）。
+	AttemptNo int
+	AskCount  int
+	LastError string
+	// Note 审计备注（如「退回返工，第 3 次尝试」）。
+	Note string
+	// Detail 额外审计载荷（可为 nil）。
+	Detail any
+}
+
+// TransitionTicket 原子地落一次迁移：更新投影 + 追加审计行。
+//
+// 投影更新带 `WHERE status = ExpectedStatus` 做乐观 CAS。影响 0 行意味着期间有人改过，
+// 返回 ErrTicketConflict，让上层重读后重新判定——**不在这里自动重试**，
+// 因为重试需要重新跑状态机判定，那属于 core 的职责。
+func TransitionTicket(ctx context.Context, db *sql.DB, in TransitionInput) error {
+	if db == nil {
+		return fmt.Errorf("transition ticket: db is nil")
+	}
+	if in.TicketID == "" {
+		return fmt.Errorf("transition ticket: ticket_id is required")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("transition ticket: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE tickets
+   SET status = $1, attempt_no = $2, ask_count = $3, last_error = $4, updated_at = now()
+ WHERE id = $5 AND status = $6 AND archived = FALSE`,
+		in.To, in.AttemptNo, in.AskCount, in.LastError, in.TicketID, in.ExpectedStatus)
+	if err != nil {
+		return fmt.Errorf("transition ticket: update: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("transition ticket: rows affected: %w", err)
+	}
+	if n == 0 {
+		// 可能是：不存在 / 已归档 / 状态已被改。区分一下便于调用方决策。
+		var cur string
+		err := tx.QueryRowContext(ctx,
+			`SELECT status FROM tickets WHERE id = $1 AND archived = FALSE`, in.TicketID).Scan(&cur)
+		if err == sql.ErrNoRows {
+			return ErrTicketNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("transition ticket: recheck: %w", err)
+		}
+		return fmt.Errorf("%w: expected %q, now %q", ErrTicketConflict, in.ExpectedStatus, cur)
+	}
+
+	var detail any
+	if in.Detail != nil {
+		raw, err := json.Marshal(in.Detail)
+		if err != nil {
+			return fmt.Errorf("transition ticket: marshal detail: %w", err)
+		}
+		detail = string(raw)
+	}
+	if err := appendTicketEventTx(ctx, tx, TicketEventRow{
+		TicketID: in.TicketID, Seq: 0, Kind: "status_changed",
+		FromStatus: in.ExpectedStatus, ToStatus: in.To,
+		ActorType: in.ActorType, ActorID: in.ActorID,
+	}, in.Note, detail); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("transition ticket: commit: %w", err)
+	}
+	return nil
+}
+
+// AppendTicketEvent 追加一条非状态类审计（消息、提问、尝试等）。
+func AppendTicketEvent(ctx context.Context, db *sql.DB, ev TicketEventRow) error {
+	if db == nil {
+		return fmt.Errorf("append ticket event: db is nil")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("append ticket event: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var detail any
+	if len(ev.Detail) > 0 {
+		detail = string(ev.Detail)
+	}
+	if err := appendTicketEventTx(ctx, tx, ev, "", detail); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// appendTicketEventTx 在事务内分配 seq 并插入。
+//
+// seq 用 `INSERT ... SELECT COALESCE(MAX(seq),0)+1` 在同一语句内算，
+// 配合 UNIQUE (ticket_id, seq)：并发下只有一个能成功，另一个收到唯一键冲突。
+// **seq 永不清零**（沿用 session_events 纪律），保证审计行全局单调、可重放。
+func appendTicketEventTx(ctx context.Context, tx *sql.Tx, ev TicketEventRow, note string, detail any) error {
+	if ev.Kind == "" {
+		return fmt.Errorf("append ticket event: kind is required")
+	}
+	// note 与 detail 合并进 detail_json，避免再开一列（note 只是人读的措辞）。
+	payload := detail
+	if note != "" {
+		m := map[string]any{"note": note}
+		if detail != nil {
+			if s, ok := detail.(string); ok {
+				m["detail"] = json.RawMessage(s)
+			}
+		}
+		if raw, err := json.Marshal(m); err == nil {
+			payload = string(raw)
+		}
+	}
+	// seq 分配必须串行化。
+	//
+	// 为什么不能用"算 MAX(seq)+1 → 冲突就重试"：READ COMMITTED 下并发事务各自读到
+	// 同一个 MAX(seq)，算出同一个 seq；后到者撞唯一键后重试，**重新读到的还是旧值**
+	// （对方尚未提交或已回滚可见性不同），于是反复算同一个号，5 次打满后放弃 →
+	// 静默丢事件。2026-12-02 实测：12 并发只落 8 条。
+	//
+	// 正确做法是让同一 ticket 的 seq 分配互斥：用事务级 advisory lock
+	// （pg_advisory_xact_lock），事务结束自动释放，无需手工 unlock，
+	// 崩溃也不会留下悬挂锁。锁粒度是 ticket_id 的哈希，不同工单互不阻塞。
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, ev.TicketID); err != nil {
+		return fmt.Errorf("append ticket event %s: acquire seq lock: %w", ev.TicketID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO ticket_events (ticket_id, owner, seq, kind, from_status, to_status, actor_type, actor_id, detail_json)
+SELECT $1, $2, COALESCE(MAX(seq), 0) + 1, $3, $4, $5, $6, $7, $8
+  FROM ticket_events WHERE ticket_id = $1`,
+		ev.TicketID, ev.Owner, ev.Kind, ev.FromStatus, ev.ToStatus, ev.ActorType, ev.ActorID, payload); err != nil {
+		return fmt.Errorf("append ticket event %s: %w", ev.TicketID, err)
+	}
+	return nil
+}
+
+// ListTicketEvents 按 seq 升序列出审计行（可指定起始 seq 增量拉取）。
+func ListTicketEvents(ctx context.Context, db *sql.DB, ticketID string, afterSeq int64, limit int) ([]TicketEventRow, error) {
+	if db == nil {
+		return nil, fmt.Errorf("list ticket events: db is nil")
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT id, ticket_id, owner, seq, kind, from_status, to_status, actor_type, actor_id,
+       COALESCE(detail_json::text, ''), created_at
+  FROM ticket_events
+ WHERE ticket_id = $1 AND seq > $2
+ ORDER BY seq ASC
+ LIMIT $3`, ticketID, afterSeq, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list ticket events: %w", err)
+	}
+	defer rows.Close()
+	var out []TicketEventRow
+	for rows.Next() {
+		var r TicketEventRow
+		var detail string
+		if err := rows.Scan(&r.ID, &r.TicketID, &r.Owner, &r.Seq, &r.Kind, &r.FromStatus,
+			&r.ToStatus, &r.ActorType, &r.ActorID, &detail, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("list ticket events: scan: %w", err)
+		}
+		if detail != "" {
+			r.Detail = json.RawMessage(detail)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// InsertTicketAttempt 新建一次尝试。同工单同尝试号已存在返回 ErrTicketAttemptExists。
+func InsertTicketAttempt(ctx context.Context, db *sql.DB, row TicketAttemptRow) error {
+	if db == nil {
+		return fmt.Errorf("insert ticket attempt: db is nil")
+	}
+	if row.ID == "" || row.TicketID == "" {
+		return fmt.Errorf("insert ticket attempt: id and ticket_id are required")
+	}
+	if row.Status == "" {
+		row.Status = "dispatched"
+	}
+	started := row.StartedAt
+	if started == nil {
+		now := time.Now()
+		started = &now
+	}
+	_, err := db.ExecContext(ctx, `
+INSERT INTO ticket_attempts (id, ticket_id, attempt_no, bot_id, agent_id, status,
+                             seed_goal, spent_tokens, started_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		row.ID, row.TicketID, row.AttemptNo, row.BotID, row.AgentID, row.Status,
+		row.SeedGoal, row.SpentTokens, started)
+	if err != nil {
+		return fmt.Errorf("insert ticket attempt %s: %w", row.ID, err)
+	}
+	return nil
+}
+
+// FinishTicketAttempt 收尾一次尝试（旧尝试只标不删，留档供复盘）。
+func FinishTicketAttempt(ctx context.Context, db *sql.DB, attemptID, status, summary string, spent int64) error {
+	if db == nil {
+		return fmt.Errorf("finish ticket attempt: db is nil")
+	}
+	res, err := db.ExecContext(ctx, `
+UPDATE ticket_attempts
+   SET status = $1, result_summary = $2, spent_tokens = $3, finished_at = now()
+ WHERE id = $4`, status, summary, spent, attemptID)
+	if err != nil {
+		return fmt.Errorf("finish ticket attempt %s: %w", attemptID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("finish ticket attempt %s: not found", attemptID)
+	}
+	return nil
+}
+
+// AttachAttemptAgent 绑定执行内核里的子 Agent 实例 ID（派发成功后回填）。
+func AttachAttemptAgent(ctx context.Context, db *sql.DB, attemptID, agentID string) error {
+	if db == nil {
+		return fmt.Errorf("attach attempt agent: db is nil")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE ticket_attempts SET agent_id = $1, status = 'running' WHERE id = $2`,
+		agentID, attemptID); err != nil {
+		return fmt.Errorf("attach attempt agent %s: %w", attemptID, err)
+	}
+	return nil
+}
+
+// ListTicketAttempts 列某工单的全部尝试（新在前）。
+func ListTicketAttempts(ctx context.Context, db *sql.DB, ticketID string) ([]TicketAttemptRow, error) {
+	if db == nil {
+		return nil, fmt.Errorf("list ticket attempts: db is nil")
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT id, ticket_id, attempt_no, bot_id, agent_id, status, seed_goal, result_summary,
+       spent_tokens, started_at, finished_at
+  FROM ticket_attempts WHERE ticket_id = $1
+ ORDER BY attempt_no DESC`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("list ticket attempts: %w", err)
+	}
+	defer rows.Close()
+	var out []TicketAttemptRow
+	for rows.Next() {
+		var r TicketAttemptRow
+		if err := rows.Scan(&r.ID, &r.TicketID, &r.AttemptNo, &r.BotID, &r.AgentID, &r.Status,
+			&r.SeedGoal, &r.ResultSummary, &r.SpentTokens, &r.StartedAt, &r.FinishedAt); err != nil {
+			return nil, fmt.Errorf("list ticket attempts: scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ArchiveTicket 软删除工单（底账 append-only：不物理删）。
+func ArchiveTicket(ctx context.Context, db *sql.DB, ticketID string) error {
+	if db == nil {
+		return fmt.Errorf("archive ticket: db is nil")
+	}
+	res, err := db.ExecContext(ctx,
+		`UPDATE tickets SET archived = TRUE, updated_at = now() WHERE id = $1 AND archived = FALSE`, ticketID)
+	if err != nil {
+		return fmt.Errorf("archive ticket %s: %w", ticketID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrTicketNotFound
+	}
+	return nil
+}
+
+// AddTicketAskCount 累加提问计数（提问落地时调用）。
+func AddTicketAskCount(ctx context.Context, db *sql.DB, ticketID string, delta int) error {
+	if db == nil {
+		return fmt.Errorf("add ask count: db is nil")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE tickets SET ask_count = GREATEST(ask_count + $1, 0), updated_at = now() WHERE id = $2`,
+		delta, ticketID); err != nil {
+		return fmt.Errorf("add ask count %s: %w", ticketID, err)
+	}
+	return nil
+}
+
+// AddTicketSpent 累加 token 消耗（预算熔断的依据）。
+func AddTicketSpent(ctx context.Context, db *sql.DB, ticketID string, delta int64) error {
+	if db == nil {
+		return fmt.Errorf("add spent: db is nil")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE tickets SET spent_tokens = spent_tokens + $1, updated_at = now() WHERE id = $2`,
+		delta, ticketID); err != nil {
+		return fmt.Errorf("add spent %s: %w", ticketID, err)
+	}
+	return nil
+}
+
+// SetTicketLastError 记录最近一次失败原因（不改变状态）。
+func SetTicketLastError(ctx context.Context, db *sql.DB, ticketID, msg string) error {
+	if db == nil {
+		return fmt.Errorf("set last error: db is nil")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE tickets SET last_error = $1, updated_at = now() WHERE id = $2`, msg, ticketID); err != nil {
+		return fmt.Errorf("set last error %s: %w", ticketID, err)
+	}
+	return nil
+}

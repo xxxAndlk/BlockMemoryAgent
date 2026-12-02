@@ -2155,7 +2155,8 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"logical_tasks":          store.EnsureLogicalTaskSchema,       // Harness 根治 WP1/WP2（2026-11-18）三表
 		"acceptance_controls":    store.EnsureAcceptanceControlSchema, // WP0（2026-11-24）控制记录 + 运行事件两表
 		"module_contracts":       store.EnsureModuleContractSchema,    // WP2（2026-11-24）契约 + 事件 + 问题三表
-		"bots":                   store.EnsureBotsSchema,             // Bot 模式（migration 023）名册
+		"bots":                   store.EnsureBotsSchema,              // Bot 模式（migration 023）名册
+		"tickets":                store.EnsureTicketSchema,           // Bot 模式（migration 024）工单三表
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
 			return fmt.Errorf("ensure %s schema: %w", name, err)

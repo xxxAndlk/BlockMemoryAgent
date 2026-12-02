@@ -1,0 +1,178 @@
+// Package ticket 定义工单聚合与状态机（SuperAgent 与 Bot 模式重构，Phase 2 地基）。
+//
+// 定位：中立层。只依赖标准库，**不得** import internal/agent、internal/domain/*、
+// internal/store、internal/server、internal/bootstrap
+//（依赖方向见 docs/superpowers/plans/dependency-rules.md）。
+//
+// 本包只回答三件事：
+//   1. 工单长什么样（Ticket）；
+//   2. 允许哪些状态迁移（Transition 表 + CanTransit）；
+//   3. 迁移时的业务约束（尝试号递增、提问预算、终态闸门）。
+//
+// **不碰持久化、不碰 LLM、不碰派发**——那些分别是 store 与 internal/superagent。
+// 这样状态机可以被表驱动单测完整覆盖，不必拉起数据库。
+package ticket
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Status 工单状态。
+//
+// 与计划 §5.3 的状态机**逐字对应**。注意 `return`（退回返工）**不是一个状态**：
+// 它是 `pending_acceptance → ready` 这条迁移的语义标签，靠 attempt_no 递增与
+// ticket_events 留痕体现。把它做成状态只会多一个存在几毫秒的中间态。
+type Status string
+
+const (
+	StatusBacklog           Status = "backlog"            // 已建未就绪（等依赖）
+	StatusReady             Status = "ready"              // 可派发
+	StatusAssigned          Status = "assigned"           // 已认领，Worker 未起
+	StatusRunning           Status = "running"            // 执行中
+	StatusDiscussing        Status = "discussing"         // 用户要求"先别写，讨论下"
+	StatusWaitingHuman      Status = "waiting_human"      // 等用户答复（问答卡/审批/缺信息）
+	StatusAwaitingRouter    Status = "awaiting_router"    // Worker 触限，等总管定续跑或放弃
+	StatusPendingAcceptance Status = "pending_acceptance" // 交付待验收
+	StatusDone              Status = "done"               // 验收通过（终态）
+	StatusFailed            Status = "failed"             // 不可重试失败 / 熔断
+	StatusBlocked           Status = "blocked"            // 依赖未就绪
+	StatusCancelled         Status = "cancelled"          // 取消（终态）
+)
+
+// AllStatuses 全部状态，供校验与前端枚举。
+func AllStatuses() []Status {
+	return []Status{
+		StatusBacklog, StatusReady, StatusAssigned, StatusRunning,
+		StatusDiscussing, StatusWaitingHuman, StatusAwaitingRouter,
+		StatusPendingAcceptance, StatusDone, StatusFailed,
+		StatusBlocked, StatusCancelled,
+	}
+}
+
+// Valid 是否是已知状态。
+func (s Status) Valid() bool {
+	for _, x := range AllStatuses() {
+		if s == x {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTerminal 是否终态。done / cancelled 真正终止；failed 可被重摇复活
+//（计划 §5.3「非终态 ─(cancel)→ cancelled」+ 返工语义），因此不算终止。
+func (s Status) IsTerminal() bool {
+	return s == StatusDone || s == StatusCancelled
+}
+
+// IsActive 是否占用 Worker 槽位（用于并发上限与"Bot 是否忙"判定）。
+func (s Status) IsActive() bool {
+	switch s {
+	case StatusAssigned, StatusRunning, StatusDiscussing, StatusAwaitingRouter:
+		return true
+	}
+	return false
+}
+
+// Label 中文展示名（前端与日志用）。
+func (s Status) Label() string {
+	if label, ok := statusLabels[s]; ok {
+		return label
+	}
+	return string(s)
+}
+
+var statusLabels = map[Status]string{
+	StatusBacklog:           "待就绪",
+	StatusReady:             "待派发",
+	StatusAssigned:          "已认领",
+	StatusRunning:           "执行中",
+	StatusDiscussing:        "讨论中",
+	StatusWaitingHuman:      "等待你答复",
+	StatusAwaitingRouter:    "等待总管决策",
+	StatusPendingAcceptance: "待验收",
+	StatusDone:              "已完成",
+	StatusFailed:            "失败",
+	StatusBlocked:           "阻塞",
+	StatusCancelled:         "已取消",
+}
+
+// ActorType 迁移发起方，写进审计行。
+type ActorType string
+
+const (
+	ActorCore   ActorType = "core"   // 状态机自身（定时/依赖满足/预算）
+	ActorRouter ActorType = "router" // 总管
+	ActorBot    ActorType = "bot"    // 执行 Bot
+	ActorHuman  ActorType = "human"  // 用户
+	ActorSystem ActorType = "system" // 系统（恢复、重放）
+)
+
+// Ticket 工单聚合。
+type Ticket struct {
+	ID          string `json:"id"`
+	Owner       string `json:"owner"`
+	SessionID   string `json:"session_id"` // 所属大群会话
+	Title       string `json:"title"`
+	Goal        string `json:"goal"`
+	Acceptance  string `json:"acceptance"`
+	Status      Status `json:"status"`
+	BotID       string `json:"bot_id"`
+	WorkDir     string `json:"work_dir"`    // 写边界 + 活动范围
+	ProjectKey  string `json:"project_key"` // git 仓库根（记忆/决策作用域）
+	ParentID    string `json:"parent_id"`   // 父工单（子工单场景）
+	Depth       int    `json:"depth"`       // 拆单深度，用于 subticket_max_depth
+	AttemptNo   int    `json:"attempt_no"`  // 第几次尝试（返工递增）
+	AskCount    int    `json:"ask_count"`   // 已提问次数（受 Bot 的 ask_budget 约束）
+	SpentTokens int64  `json:"spent_tokens"`
+	LastError   string `json:"last_error"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Validate 校验工单自身完整性。状态机迁移约束不在此（见 CanTransit）。
+func (t Ticket) Validate() error {
+	if strings.TrimSpace(t.ID) == "" {
+		return fmt.Errorf("ticket: id is required")
+	}
+	if strings.TrimSpace(t.Title) == "" {
+		return fmt.Errorf("ticket %s: title is required", t.ID)
+	}
+	if strings.TrimSpace(t.Goal) == "" {
+		return fmt.Errorf("ticket %s: goal is required", t.ID)
+	}
+	if !t.Status.Valid() {
+		return fmt.Errorf("ticket %s: unknown status %q", t.ID, t.Status)
+	}
+	if t.Depth > 0 && strings.TrimSpace(t.ParentID) == "" {
+		return fmt.Errorf("ticket %s: depth>0 requires parent_id", t.ID)
+	}
+	if t.AttemptNo < 0 {
+		return fmt.Errorf("ticket %s: attempt_no must be >= 0", t.ID)
+	}
+	if t.AskCount < 0 {
+		return fmt.Errorf("ticket %s: ask_count must be >= 0", t.ID)
+	}
+	return nil
+}
+
+// EffectiveAttemptNo 尝试号，未设置时为 1（首次执行）。
+func (t Ticket) EffectiveAttemptNo() int {
+	if t.AttemptNo <= 0 {
+		return 1
+	}
+	return t.AttemptNo
+}
+
+// NewID 生成工单 ID。
+func NewID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("tk_%d", time.Now().UnixNano())
+	}
+	return "tk_" + hex.EncodeToString(b[:])
+}
