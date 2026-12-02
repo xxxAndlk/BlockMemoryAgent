@@ -1,0 +1,217 @@
+package superagent
+
+// core.go 工单状态机的唯一写入者。
+//
+// 为什么必须"唯一写入者"：如果每个调用点各自 UPDATE tickets.status，规则就会散落
+// 各处，而没有一处能回答"这个工单为什么到了这个状态"。所有迁移都走 Core.Transition，
+// 判定用 ticket.Apply（纯函数），落库用 store.TransitionTicket（乐观 CAS），
+// 审计行由 store 在同一事务里追加。
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/ticket"
+)
+
+// Core 工单状态机写入者。
+type Core struct {
+	db     *sql.DB
+	limits ticket.Limits
+	// maxRetry CAS 冲突时的重读重算次数。冲突意味着并发改同一工单，
+	// 重读后重算通常一次就成功；给 3 次余量，再多说明真在打架，交上层处理。
+	maxRetry int
+}
+
+// CoreOption Core 的可选配置。
+type CoreOption func(*Core)
+
+// WithLimits 设置业务上限（提问预算、拆单深度）。
+func WithLimits(l ticket.Limits) CoreOption {
+	return func(c *Core) { c.limits = l }
+}
+
+// WithMaxRetry 设置 CAS 冲突重试次数。
+func WithMaxRetry(n int) CoreOption {
+	return func(c *Core) {
+		if n > 0 {
+			c.maxRetry = n
+		}
+	}
+}
+
+// NewCore 构造状态机写入者。
+func NewCore(db *sql.DB, opts ...CoreOption) *Core {
+	c := &Core{db: db, maxRetry: 3, limits: ticket.Limits{AskBudget: 3, MaxDepth: 3}}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
+
+// ErrCoreNotReady Core 未接线（缺 db）。
+var ErrCoreNotReady = errors.New("superagent core: not ready")
+
+// TransitionRequest 一次迁移请求。
+type TransitionRequest struct {
+	TicketID string
+	To       ticket.Status
+	Actor    ticket.ActorType
+	// ActorID 发起者标识（Bot ID / "human" / Router ID），进审计。
+	ActorID string
+	// Note 人读的措辞（如「退回返工：标题要改成…」），进 detail_json。
+	Note string
+	// Detail 额外结构化载荷（可为 nil）。
+	Detail any
+}
+
+// Transition 执行一次状态迁移。判定 → CAS 落库 → 冲突重读重算。
+//
+// **不在这里做业务动作**（发消息、派工单、写记忆）——那些是调用方的事。
+// Core 只保证"状态从 A 到 B 是合法的，且审计行一定落下"。
+func (c *Core) Transition(ctx context.Context, req TransitionRequest) (*store.TicketRow, error) {
+	if c == nil || c.db == nil {
+		return nil, ErrCoreNotReady
+	}
+	if req.TicketID == "" {
+		return nil, fmt.Errorf("transition: ticket_id is required")
+	}
+	if req.Actor == "" {
+		return nil, fmt.Errorf("transition: actor is required")
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < c.maxRetry; attempt++ {
+		row, err := store.GetTicket(ctx, c.db, req.TicketID)
+		if err != nil {
+			return nil, err // 含 ErrTicketNotFound
+		}
+		cur := ticket.Ticket{
+			ID: row.ID, Title: row.Title, Goal: row.Goal, Status: ticket.Status(row.Status),
+			AttemptNo: row.AttemptNo, AskCount: row.AskCount, Depth: row.Depth,
+			ParentID: row.ParentID, LastError: row.LastError,
+		}
+		next, out, err := ticket.Apply(cur, req.To, req.Actor, c.limits)
+		if err != nil {
+			// 非法迁移 / 预算耗尽 / 深度超限：都是确定性的，重试没用。
+			return row, err
+		}
+
+		detail := req.Detail
+		if out.Note != "" {
+			// 状态机算出的副作用备注（如「第 3 次尝试」）单独存一个键。
+			// 调用方的措辞由 store 层的 note 通道处理，不在这里重复塞。
+			detail = mergeDetail(detail, out.Note)
+		}
+
+		err = store.TransitionTicket(ctx, c.db, store.TransitionInput{
+			TicketID: req.TicketID, ExpectedStatus: row.Status, To: string(next.Status),
+			ActorType: string(req.Actor), ActorID: req.ActorID,
+			AttemptNo: next.AttemptNo, AskCount: next.AskCount, LastError: next.LastError,
+			Note: req.Note, Detail: detail,
+		})
+		if err == nil {
+			return store.GetTicket(ctx, c.db, req.TicketID)
+		}
+		if !errors.Is(err, store.ErrTicketConflict) {
+			return nil, err
+		}
+		// 并发改动：重读后重算。重算会重新跑 ticket.Apply，
+		// 所以这里**不是**盲目重放同一个请求——若期间状态已变成不允许迁移，
+		// 下一轮 Apply 会直接报非法迁移，正是我们想要的。
+		lastErr = err
+	}
+	return nil, fmt.Errorf("transition %s → %s: %d 次并发冲突后放弃: %w",
+		req.TicketID, req.To, c.maxRetry, lastErr)
+}
+
+// mergeDetail 把状态机算出的副作用备注并进 detail。
+func mergeDetail(detail any, applyNote string) any {
+	m := map[string]any{"apply_note": applyNote}
+	if detail != nil {
+		m["detail"] = detail
+	}
+	return m
+}
+
+// CreateTicket 新建工单（初始状态 backlog 或 ready）。
+//
+// 只做两件事：收敛初始状态、落审计行。业务字段由调用方填。
+func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.TicketRow, error) {
+	if c == nil || c.db == nil {
+		return nil, ErrCoreNotReady
+	}
+	if t.ID == "" {
+		t.ID = ticket.NewID()
+	}
+	if t.Status == "" {
+		t.Status = ticket.StatusBacklog
+	}
+	if err := t.Validate(); err != nil {
+		return nil, err
+	}
+	// 拆单深度上限在建单时就拦，避免建出来再迁移才发现超限
+	if c.limits.MaxDepth > 0 && t.Depth > c.limits.MaxDepth {
+		return nil, fmt.Errorf("create ticket: depth %d exceeds limit %d", t.Depth, c.limits.MaxDepth)
+	}
+
+	row := store.TicketRow{
+		ID: t.ID, Owner: t.Owner, SessionID: t.SessionID, Title: t.Title, Goal: t.Goal,
+		Acceptance: t.Acceptance, Status: string(t.Status), BotID: t.BotID,
+		WorkDir: t.WorkDir, ProjectKey: t.ProjectKey, ParentID: t.ParentID, Depth: t.Depth,
+		AttemptNo: t.EffectiveAttemptNo(), AskCount: t.AskCount,
+	}
+	if err := store.InsertTicket(ctx, c.db, row); err != nil {
+		return nil, err
+	}
+	// 建单审计：from_status 空 = 无前态
+	if err := store.AppendTicketEvent(ctx, c.db, store.TicketEventRow{
+		TicketID: t.ID, Owner: t.Owner, Kind: "created",
+		ToStatus: string(t.Status), ActorType: string(ticket.ActorCore), ActorID: "core",
+	}); err != nil {
+		// 审计失败不回滚建单：工单本身已落库，丢一条 created 行不影响正确性，
+		// 但要让调用方知道（记日志的责任在上层，这里只回错误）。
+		return nil, fmt.Errorf("create ticket %s: created but audit failed: %w", t.ID, err)
+	}
+	return store.GetTicket(ctx, c.db, t.ID)
+}
+
+// Get 读一个工单。
+func (c *Core) Get(ctx context.Context, ticketID string) (*store.TicketRow, error) {
+	if c == nil || c.db == nil {
+		return nil, ErrCoreNotReady
+	}
+	return store.GetTicket(ctx, c.db, ticketID)
+}
+
+// List 列出工单。
+func (c *Core) List(ctx context.Context, f store.ListTicketsFilter) ([]store.TicketRow, error) {
+	if c == nil || c.db == nil {
+		return nil, ErrCoreNotReady
+	}
+	return store.ListTickets(ctx, c.db, f)
+}
+
+// AppendEvent 追加一条非状态类审计（消息、提问、尝试等）。
+func (c *Core) AppendEvent(ctx context.Context, ev store.TicketEventRow) error {
+	if c == nil || c.db == nil {
+		return ErrCoreNotReady
+	}
+	return store.AppendTicketEvent(ctx, c.db, ev)
+}
+
+// Events 按 seq 升序读审计（增量可传 afterSeq）。
+func (c *Core) Events(ctx context.Context, ticketID string, afterSeq int64, limit int) ([]store.TicketEventRow, error) {
+	if c == nil || c.db == nil {
+		return nil, ErrCoreNotReady
+	}
+	return store.ListTicketEvents(ctx, c.db, ticketID, afterSeq, limit)
+}
+
+// AllowedNext 某个状态的可达目标（供前端展示可做的操作）。
+func (c *Core) AllowedNext(s ticket.Status) []ticket.Status {
+	return ticket.AllowedNext(s)
+}
