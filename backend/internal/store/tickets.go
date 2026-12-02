@@ -39,6 +39,7 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 			id           TEXT PRIMARY KEY,
 			owner        TEXT NOT NULL DEFAULT '',
 			session_id   TEXT NOT NULL DEFAULT '',
+			group_id     TEXT NOT NULL DEFAULT '',
 			title        TEXT NOT NULL,
 			goal         TEXT NOT NULL,
 			acceptance   TEXT NOT NULL DEFAULT '',
@@ -98,6 +99,10 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 			UNIQUE (ticket_id, seq)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_ticket_events_ticket ON ticket_events (ticket_id, seq)`,
+		// 老库升级（migration 025）：tickets 补群归属列。
+		// **CREATE TABLE IF NOT EXISTS 不会给已存在的表加列**——只改建表语句的话，
+		// 新装库有 group_id，老库永远没有，SELECT 里带 group_id 会直接报错。
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT ''`,
 	}
 	for i, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -112,6 +117,7 @@ type TicketRow struct {
 	ID          string    `json:"id"`
 	Owner       string    `json:"owner"`
 	SessionID   string    `json:"session_id"`
+	GroupID     string    `json:"group_id"` // 所属群（项目边界）
 	Title       string    `json:"title"`
 	Goal        string    `json:"goal"`
 	Acceptance  string    `json:"acceptance"`
@@ -160,14 +166,14 @@ type TicketEventRow struct {
 	CreatedAt  time.Time       `json:"created_at"`
 }
 
-const ticketSelectSQL = `SELECT id, owner, session_id, title, goal, acceptance, status,
+const ticketSelectSQL = `SELECT id, owner, session_id, group_id, title, goal, acceptance, status,
        bot_id, work_dir, project_key, parent_id, depth, attempt_no, ask_count,
        spent_tokens, last_error, created_at, updated_at, archived
 FROM tickets`
 
 func scanTicketRow(s interface{ Scan(...any) error }) (*TicketRow, error) {
 	var r TicketRow
-	err := s.Scan(&r.ID, &r.Owner, &r.SessionID, &r.Title, &r.Goal, &r.Acceptance, &r.Status,
+	err := s.Scan(&r.ID, &r.Owner, &r.SessionID, &r.GroupID, &r.Title, &r.Goal, &r.Acceptance, &r.Status,
 		&r.BotID, &r.WorkDir, &r.ProjectKey, &r.ParentID, &r.Depth, &r.AttemptNo, &r.AskCount,
 		&r.SpentTokens, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Archived)
 	if err != nil {
@@ -189,11 +195,11 @@ func InsertTicket(ctx context.Context, db *sql.DB, row TicketRow) error {
 		attemptNo = 1
 	}
 	_, err := db.ExecContext(ctx, `
-INSERT INTO tickets (id, owner, session_id, title, goal, acceptance, status, bot_id,
+INSERT INTO tickets (id, owner, session_id, group_id, title, goal, acceptance, status, bot_id,
                      work_dir, project_key, parent_id, depth, attempt_no, ask_count,
                      spent_tokens, last_error)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-		row.ID, row.Owner, row.SessionID, row.Title, row.Goal, row.Acceptance, row.Status,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		row.ID, row.Owner, row.SessionID, row.GroupID, row.Title, row.Goal, row.Acceptance, row.Status,
 		row.BotID, row.WorkDir, row.ProjectKey, row.ParentID, row.Depth, attemptNo,
 		row.AskCount, row.SpentTokens, row.LastError)
 	if err != nil {

@@ -42,6 +42,15 @@ type TicketToolDeps struct {
 	// Dispatch 真正把 Worker 拉起来（assign_ticket 标完 assigned 后调用）。
 	// nil 时只标状态不派工——单测可用，生产必须接线，否则工单永远停在 assigned。
 	Dispatch func(ctx context.Context, ticketID string) error
+	// IsGroupMember 判断 Bot 是否在群（派工边界）。
+	//
+	// **群=项目边界**：Router 只能把活派给群成员，群外一律拒绝并提示"该拉人"。
+	// 少了这道闸门，群就只是分类标签——用户以为"踢出群"有效，其实无效。
+	// nil 时跳过校验（兼容不挂群的老路径；生产装配必须接上）。
+	IsGroupMember func(ctx context.Context, botID string) (bool, error)
+	// GroupID 建单时的默认群归属（从 ctx 取不到群时用它）。
+	// 与 SessionID 同口径：生产为进程级单例，优先 ctx。
+	GroupID string
 }
 
 // NewTicketToolDeps 组装依赖。
@@ -144,6 +153,7 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
 		SessionID:  t.deps.sessionOf(ctx),
+		GroupID:    t.deps.groupOf(ctx),
 		Title:      title,
 		Goal:       goal,
 		Acceptance: argString(args, "acceptance"),
@@ -204,6 +214,10 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	if err := t.deps.checkBot(ctx, botID); err != nil {
 		return rejectResult(t.Name(), err.Error())
 	}
+	// 群边界：先验成员再动状态（"认领了才发现不行"会留下脏状态）。
+	if err := t.deps.checkGroupMember(ctx, botID); err != nil {
+		return rejectResult(t.Name(), err.Error())
+	}
 	// 派工是**两步**：backlog → ready → assigned。
 	// 状态机里没有 backlog → assigned 这条边（backlog 语义是"已建未就绪"，
 	// 依赖/预算未定；ready 才是"可派发"）。直接跳会报 illegal transition。
@@ -243,10 +257,10 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 			// 由人决定重摇还是换 Bot。回滚会让"谁认领过"这段审计消失。
 			_ = t.deps.Core.SetLastError(ctx, row.ID, "派发失败: "+err.Error())
 			return okJSON(t.Name(), map[string]any{
-				"ticket_id":  row.ID,
-				"status":     string(row.Status),
-				"bot_id":     row.BotID,
-				"dispatched": false,
+				"ticket_id":      row.ID,
+				"status":         string(row.Status),
+				"bot_id":         row.BotID,
+				"dispatched":     false,
 				"dispatch_error": err.Error(),
 			})
 		}
@@ -536,6 +550,7 @@ func (t *splitTicketTool) Execute(ctx context.Context, args map[string]any) *too
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
 		SessionID:  t.deps.sessionOf(ctx),
+		GroupID:    t.deps.groupOf(ctx),
 		Title:      title,
 		Goal:       goal,
 		Acceptance: argString(args, "acceptance"),
@@ -756,6 +771,23 @@ func (d *TicketToolDeps) checkBot(ctx context.Context, botID string) error {
 	return nil
 }
 
+// **报错必须指引下一步**：模型看到"不在群里"才知道该把 Bot 拉进群，而不是
+// 换个 Bot 瞎猜。模糊的"权限不足"会让它反复重试同一个错。
+func (d *TicketToolDeps) checkGroupMember(ctx context.Context, botID string) error {
+	if d.IsGroupMember == nil {
+		return nil
+	}
+	ok, err := d.IsGroupMember(ctx, botID)
+	if err != nil {
+		return fmt.Errorf("群成员校验失败: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("Bot %s 不在这个群里：群是项目边界，只能派给群成员。"+
+			"先把 %s 拉进群，或改派给群内成员", botID, botID)
+	}
+	return nil
+}
+
 // --- Result 构造小工具（本包内复用，避免每处手拼 tool.Result）---------------
 
 // okJSON 成功结果：输出结构化 JSON，便于模型稳定解析 ticket_id。
@@ -800,3 +832,16 @@ func (d *TicketToolDeps) sessionOf(ctx context.Context) string {
 	}
 	return d.SessionID
 }
+
+// groupOf 决定工单的群归属。
+//
+// 与 sessionOf 同口径：ctx 优先（派发时按当前群注入），回退显式绑定。
+// 空串=未挂群（老路径兼容）——此时派工不做群边界校验。
+func (d *TicketToolDeps) groupOf(ctx context.Context) string {
+	if gid := tool.GroupIDFromContext(ctx); gid != "" {
+		return gid
+	}
+	return d.GroupID
+}
+
+// checkGroupMember 校验 Bot 在群里（派工边界）。未接线时跳过。

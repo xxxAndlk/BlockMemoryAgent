@@ -58,3 +58,10 @@ CREATE TABLE IF NOT EXISTS bot_group_members (
 
 CREATE INDEX IF NOT EXISTS idx_bot_group_members_bot
     ON bot_group_members (bot_id) WHERE left_at IS NULL;
+
+-- tickets 加群归属（群=项目边界，工单要能说出自己属于哪个群）。
+-- CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，故单列 ALTER 显式升级。
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_tickets_group
+    ON tickets (group_id) WHERE archived = FALSE AND group_id <> '';

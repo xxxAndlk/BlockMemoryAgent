@@ -62,6 +62,21 @@ func wireSuperAgent(
 		b, ok := lookupBotRow(ctx, pgStore.DB(), botID)
 		return b, ok, nil
 	}
+	// 群边界：派工只能派给群成员（群=项目边界）。
+	//
+	// 取群的方式：ctx（派发时按当前群注入）优先，回退空。空群=不做校验
+	//（老路径兼容）——**生产路径上 Router 一定带群**，因为 Router 只在群里跑。
+	deps.IsGroupMember = func(ctx context.Context, botID string) (bool, error) {
+		gid := tool.GroupIDFromContext(ctx)
+		if gid == "" {
+			gid = deps.GroupID
+		}
+		if gid == "" {
+			return true, nil // 未挂群：不做边界校验（老路径）
+		}
+		return store.IsGroupMember(ctx, pgStore.DB(), gid, botID)
+	}
+
 	// 派工触发器：assign_ticket 标完 assigned 后必须真把 Worker 拉起来，
 	// 否则工单永远停在 assigned（既没跑也没人管）。这里用 Executor.Run，
 	// 它自己会补 assigned 审计并异步派发（Run 派完即返回 running，不等结果）。

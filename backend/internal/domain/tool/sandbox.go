@@ -282,6 +282,25 @@ func SessionIDFromContext(ctx context.Context) string {
 	return ""
 }
 
+// groupIDKey 是群 ID 的 ctx 键（SuperAgent Bot 模式，2026-12-02）。
+//
+// 群 = 项目边界：派工工具据此判定"这个 Bot 在不在群里"，建单据此记群归属。
+// 与 sessionIDKey 同构——但群比会话长命，且一个会话可能不属于任何群。
+type groupIDKey struct{}
+
+// WithGroupID 把群 ID 放进 context（派工时按当前群注入）。
+func WithGroupID(ctx context.Context, groupID string) context.Context {
+	return context.WithValue(ctx, groupIDKey{}, groupID)
+}
+
+// GroupIDFromContext 从 context 读群 ID。无则返回空串（空串=未挂群，老路径兼容）。
+func GroupIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(groupIDKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // stopCtxKey 用于在 runCtx 中携带会话级 stopCtx（TODO 第10项④ 中断传播基底）：
 // 会话 Stop 时 cancel 的 context，dispatchOne/ResumePaused/runDomainTask 派生子 Agent
 // ctx 以它为基底（缺省回退 Background，测试/旧路径兼容），stop 窗口期新派发与深层

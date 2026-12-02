@@ -368,3 +368,119 @@ func TestTicketTool_SessionFollowsContext(t *testing.T) {
 		t.Errorf("无 ctx 会话时 SessionID = %q, 期望回退 stale-session", got2.SessionID)
 	}
 }
+
+// 群边界：**派工必须在群成员里挑**，群外 Bot 一律拒绝。
+//
+// 这是"群=项目边界"落地的最后一道闸门。少了它，群就只是分类标签——
+// Router 照样能把活派给群外的 Bot，用户以为"踢出群"有效，其实无效。
+//
+// 注意报错要指引"该拉人"而不是模糊失败：模型看到"不在群里"才知道下一步是
+// 把 Bot 拉进来，而不是换个 Bot 瞎猜。
+func TestAssignTicketTool_RejectsNonGroupMember(t *testing.T) {
+	core := newTestCore(t)
+	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s-group", nil)}
+	res := mk.Execute(context.Background(), map[string]any{
+		"title": "T", "goal": "G",
+	})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析建单输出: %v\n%s", err, res.Output)
+	}
+
+	lookup := func(_ context.Context, botID string) (store.BotRow, bool, error) {
+		return store.BotRow{ID: botID, Name: botID}, true, nil
+	}
+	deps := NewTicketToolDeps(core, "s-group", lookup)
+	// 群成员判定：只认 bot-in。
+	deps.IsGroupMember = func(_ context.Context, botID string) (bool, error) {
+		return botID == "bot-in", nil
+	}
+	assign := &assignTicketTool{deps: deps}
+
+	// 群外 Bot → 拒绝，且状态不变（不能"认领了才发现不行"）。
+	r := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID,
+		"bot_id":    "bot-out",
+	})
+	if r.Success {
+		t.Fatal("派给群外 Bot 却成功了——群边界形同虚设")
+	}
+	if r.Category != "validation_rejected" {
+		t.Errorf("Category = %q，期望 validation_rejected（模型改参数即可恢复）", r.Category)
+	}
+	if !strings.Contains(r.Error, "群") {
+		t.Errorf("报错没说清是群边界问题: %q", r.Error)
+	}
+	if core.db != nil {
+		got, err := core.Get(context.Background(), created.TicketID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Status != string(ticket.StatusBacklog) {
+			t.Errorf("被拒后状态 = %q，期望仍是 backlog（拒绝必须在写入前）", got.Status)
+		}
+	}
+
+	// 群内 Bot → 放行。
+	r2 := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID,
+		"bot_id":    "bot-in",
+	})
+	if !r2.Success {
+		t.Fatalf("派给群内 Bot 失败了: %s", r2.Error)
+	}
+}
+
+// 没接 IsGroupMember 时不做群校验（兼容不挂群的老路径/单测）。
+//
+// 这条很重要：群是后加的能力，不能因为"没接线"就让既有派工路径全部失效。
+// 但生产装配必须接上——wireSuperAgent 里接了。
+func TestAssignTicketTool_NoGroupHookSkipsCheck(t *testing.T) {
+	core := newTestCore(t)
+	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s-nohook", nil)}
+	res := mk.Execute(context.Background(), map[string]any{"title": "T", "goal": "G"})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	lookup := func(_ context.Context, botID string) (store.BotRow, bool, error) {
+		return store.BotRow{ID: botID, Name: botID}, true, nil
+	}
+	assign := &assignTicketTool{deps: NewTicketToolDeps(core, "s-nohook", lookup)}
+	r := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID, "bot_id": "bot-any",
+	})
+	if !r.Success {
+		t.Fatalf("未接群钩子时派工不该被拦: %s", r.Error)
+	}
+}
+
+// 建单时可以带 group_id，落库后读得出来（群归属要能持久）。
+func TestCreateTicketTool_PersistsGroupID(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	deps := NewTicketToolDeps(core, "s-gid", nil)
+	deps.GroupID = "g-abc"
+	res := (&createTicketTool{deps: deps}).Execute(context.Background(), map[string]any{
+		"title": "T", "goal": "G",
+	})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.GroupID != "g-abc" {
+		t.Errorf("GroupID = %q，期望 g-abc（群归属必须落库）", got.GroupID)
+	}
+}

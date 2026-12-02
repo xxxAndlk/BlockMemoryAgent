@@ -117,6 +117,7 @@ type Ticket struct {
 	ID          string    `json:"id"`
 	Owner       string    `json:"owner"`
 	SessionID   string    `json:"session_id"` // 所属大群会话
+	GroupID     string    `json:"group_id"`   // 所属群（项目边界；空=未挂群，老路径兼容）
 	Title       string    `json:"title"`
 	Goal        string    `json:"goal"`
 	Acceptance  string    `json:"acceptance"`
