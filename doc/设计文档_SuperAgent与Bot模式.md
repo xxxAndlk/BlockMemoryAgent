@@ -1,6 +1,10 @@
 # SuperAgent 与 Bot 模式详细设计
 
-> **状态**：v0.1 初稿（2026-12-01）。计划见 [计划_SuperAgent与Bot模式重构](./计划_SuperAgent与Bot模式重构.md)（v0.7，已开始执行；群模型与代码命名对照见其附录 D）。本文把计划 §2 的概念落成**可编码的结构**：表结构、包结构、API 契约、状态机、记忆装配、提示词骨架。
+> **状态**：v0.7 初稿（2026-12-01 立稿，2026-12-02 并入群模型并对照代码校正）。计划见 [计划_SuperAgent与Bot模式重构](./计划_SuperAgent与Bot模式重构.md)（v0.7；群模型与命名对照见其附录 D），剩余工作次序见 [计划_SuperAgent后续执行计划](./计划_SuperAgent后续执行计划.md)。本文把计划 §2 的概念落成**可编码的结构**：表结构、包结构、API 契约、状态机、记忆装配、提示词骨架。
+>
+> v0.7 相对 v0.1 的变化：① 术语「大群」改为「群」（多个项目群，群 = 派工边界，见 D19–D24），新增 §3.6 群表；② `tickets` 的 DDL 与索引改成与 `migrations/024_tickets.sql` + `025_bot_groups.sql` 一致；③ 提示词里的工具名、角色名按代码校正，并注明权威文本位置；④ §6、§7、§10、§11 标注「已落地 / 未建」，不再让草案读起来像现状。
+>
+> **文中标「未建」的部分是设计意图，不是现状。**判断现状以代码为准：`internal/superagent/` 下只有 `core.go`、`executor.go`、`gate.go`、`router.go`、`tickets_tool.go`，`outbox.go` / `threads.go` / `memory.go` / `ask.go` 尚未创建。
 >
 > **前置已落地**：Phase 1 前置改动（角色类型判定取代 39 处 ID 硬编码，`Register` 放开 `RoleTypeDomain`）已提交 `510fc72`；预研 S1/S3/S6 结论见计划附录 C。
 
@@ -8,8 +12,9 @@
 
 | 词 | 含义 | 不是 |
 |---|---|---|
-| **大群** | 唯一的全局入口会话（`superagent_home`）。用户在这里派活、问问题、聊天 | 不是一个 Bot，不承载执行 |
-| **Router（总管）** | 大群里那个**不干活**的角色。只做拆单、派工、审批计划、答疑 | 不是 Lead，不写文件、不跑命令 |
+| **群** | 一个项目边界 + 协作空间，绑定一个**已存在**的工作目录（v0.1 的「大群」= 唯一全局入口，已被 2026-12-02 的建群需求取代）。同一目录允许多群；群比会话长命 | 不是通知渠道，不是一个 Bot，不承载执行 |
+| **群会话** | 群的顶层流（`superagent_home`，每群一条）。用户在这里派活、问问题、聊天 | 不是群本身：会话可重建，群与工单不丢 |
+| **Router（总管）** | 每个群里那个**不干活**的角色（内置 `bot_router`）。只做拆单、派工、答疑；只能在**本群成员**里挑 Worker | 不是 Lead，不写文件、不跑命令；不跨群派工 |
 | **Bot** | 有名字/头像/人设/岗位的**执行单元**。私聊有持久上下文，接工单时是全新的 Worker 上下文 | 不是子 Agent（子 Agent 挂在工单线程下） |
 | **工单（Ticket）** | 一件事的执行单据 + 线程。持有工作目录、尝试序列、验收状态 | 不是一个 Agent 实例 |
 | **线程（Thread）** | 工单下的消息流。执行过程与讨论都在这里 | 不等于工单状态 |
@@ -203,7 +208,7 @@ CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots (owner) WHERE archived = FALSE
 CREATE TABLE IF NOT EXISTS tickets (
     id                TEXT PRIMARY KEY,
     owner             TEXT NOT NULL,
-    session_id        TEXT NOT NULL,                  -- 所属大群会话
+    session_id        TEXT NOT NULL DEFAULT '',       -- 群会话；工单按 group_id 归属，不依赖它
     title             TEXT NOT NULL,
     goal              TEXT NOT NULL,
     acceptance        TEXT NOT NULL DEFAULT '',
@@ -215,16 +220,22 @@ CREATE TABLE IF NOT EXISTS tickets (
     depth             INT  NOT NULL DEFAULT 0,
     attempt_no        INT  NOT NULL DEFAULT 1,
     ask_count         INT  NOT NULL DEFAULT 0,
-    spent_estimate    NUMERIC(12,4) NOT NULL DEFAULT 0,
+    spent_tokens      BIGINT NOT NULL DEFAULT 0,      -- 已花 token（v0.1 草案写作 spent_estimate NUMERIC）
     last_error        TEXT NOT NULL DEFAULT '',
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    group_id          TEXT NOT NULL DEFAULT '',       -- 所属群；migration 025 用 ALTER 补的列
     archived          BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_session ON tickets (session_id, status) WHERE archived = FALSE;
-CREATE INDEX IF NOT EXISTS idx_tickets_bot     ON tickets (bot_id);
-CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets (owner, project_key);
+CREATE INDEX IF NOT EXISTS idx_tickets_bot     ON tickets (bot_id)              WHERE archived = FALSE;
+CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets (owner, project_key)  WHERE archived = FALSE;
+CREATE INDEX IF NOT EXISTS idx_tickets_group   ON tickets (group_id)            WHERE archived = FALSE AND group_id <> '';
 ```
+
+> **`group_id` 为什么走 ALTER**（`025_bot_groups.sql`）：`CREATE TABLE IF NOT EXISTS` 不会给**已存在**的表加列。只改建表语句的话，新装的库有这列、老库永远没有，带 `group_id` 的 SELECT 直接报错。凡是给既有表加列，一律显式 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
+>
+> **工单不在 `sessionScopedTables` 里**（`store/session_store.go`）——这是有意的：删会话不删工单，工单按 `group_id` 存活。
 
 **`tickets` 是 append-only 的视图**：状态变更不 UPDATE 单行就完事——每次迁移**同时**写 `ticket_events`（审计行），`tickets.status` 只是当前投影。
 
@@ -265,6 +276,43 @@ CREATE TABLE IF NOT EXISTS ticket_events (
 ```
 
 序列 `seq` 每工单独立递增、**永不清零**（沿用 `session_events` 的既有纪律）。
+
+### 3.6 群表（`bot_groups` / `bot_group_members`，migration 025）
+
+```sql
+CREATE TABLE IF NOT EXISTS bot_groups (
+    id            TEXT PRIMARY KEY,
+    owner         TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    work_dir      TEXT NOT NULL,                     -- 必须是已存在的目录；不唯一
+    project_key   TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    router_bot_id TEXT NOT NULL DEFAULT '',          -- 空 = 内置 bot_router
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    archived      BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS bot_group_members (
+    group_id    TEXT NOT NULL,
+    bot_id      TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    member_role TEXT NOT NULL DEFAULT '',
+    joined_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    left_at     TIMESTAMPTZ,                          -- 非空 = 已踢出（软删，不删行）
+    PRIMARY KEY (group_id, bot_id)
+);
+```
+
+**四条由代码执行的语义**（对应 D19–D22）：
+
+| 语义 | 实现 |
+|---|---|
+| 群是派工边界 | `assign_ticket` 在状态变更**之前**过 `TicketToolDeps.IsGroupMember`；不在群里直接 `validation_rejected`，报错写明「先把 X 拉进群，或改派群内成员」 |
+| 同一目录允许多群 | `work_dir` 只建普通索引；建群接口在响应里附 `existing` 提示，**不拦截** |
+| 目录必须已存在 | 建群时校验目录，不存在回 400；服务端不 `mkdir` |
+| 踢人只标记 | `RemoveGroupMember` 只 `UPDATE left_at`；重新拉人 `ON CONFLICT DO UPDATE` 复用原行并清空 `left_at`；已认领的工单不受影响 |
+
+**`ProjectKeyForDir` 目前是简化版**：只向上找 `.git` 目录，未覆盖 linked worktree（`.git` 是文件的情形），也未与 `NormalizeProjectKey` 同口径。补齐排在后续执行计划批次 A4、G。
 
 ### 3.5 记忆与决策账本的改造
 
@@ -360,7 +408,9 @@ type AutoTaskSpec struct {
 
 ## 6. 提示词骨架
 
-### 6.1 Router（`superagent_router`）
+### 6.1 Router（`bot_router`）
+
+> **权威文本在 `pkg/prompts.BotRouter`**（`pkg/prompts/fixed_roles.go`），本节是骨架，措辞以代码为准；提示词语义改动必须 bump `pkg/prompts.Version`。
 
 **核心是"你没手"**——不是请求它别干活，而是工具面里根本没有执行工具（Phase 1 已验证 `role_tool_gate` 能硬拒）。
 
@@ -395,9 +445,11 @@ type AutoTaskSpec struct {
 - 高风险（不可逆/大面积改动）转给用户确认。
 ```
 
-工具面（白名单）：`open_ticket, assign_ticket, update_ticket, list_tickets, read_ticket, close_ticket, message_bot, ask_bot, ask_user, review_plan, schedule_followup, send_message`。
+工具面（`config/roles.yaml` 的 `bot_router.tools`；括号里是 v0.1 草案名）：`create_ticket`（`open_ticket`）、`assign_ticket`、`update_ticket`、`list_tickets`、`get_ticket`（`read_ticket`）、`split_ticket`、`reroll_ticket`、`answer_ticket`、`forward_ticket`、`ask_user`、`list_bots`、`send_message`。**共 12 个，零执行工具。**
 
-**静态断言测试**（计划 D1）：Router 的工具面 ∩ `{ReadFile, WriteFile, EditFile, RestoreFile, RunCommand, call_sub_agent, call_sub_agents, map_sub_agents, merge_worktree}` **必须为空**。这条测试是硬门，不是约定。
+**静态断言测试**（`superagent/router_test.go` 的 `TestRouterToolsHaveNoExecutors`）：Router 的工具面 ∩ `{ReadFile, WriteFile, EditFile, RestoreFile, RunCommand, call_sub_agent, call_sub_agents, map_sub_agents, merge_worktree}` **必须为空**。这条测试是硬门，不是约定。
+
+> **已知缺口**：该断言只查代码里的 `superagent.RouterTools`，而运行时角色来自 `config/roles.yaml`——往 yaml 的 `bot_router.tools` 里加一个 `WriteFile`，测试照样全绿。补 yaml 对拍排在后续执行计划批次 A2。
 
 ### 6.2 Worker（Bot 接单时）
 
@@ -452,7 +504,9 @@ func (g *Gate) Route(msg InboundMessage) RouteResult
 | 是控制命令（`/stop`、`/cancel`、`/accept`…） | 直接执行，不进 LLM |
 | 在某个工单线程里（`msg.TicketID != ""`） | 该工单的 Worker（透传，不解析） |
 | 在某个 Bot 私聊里（`msg.BotID != ""`） | 该 Bot 的私聊上下文 |
-| 其他（大群顶层） | Router |
+| 其他（群顶层） | 该群的 Router |
+
+> **现状**：判定表与 `Core.Transition` 已实现并有测试（`superagent/gate.go`），但**生产里零调用**——群会话的消息入口还没接它。接线排在后续执行计划批次 B5。
 
 **为什么纯代码**：分流不能交给模型判断——模型分流会出错、会漏、会多烧一轮。这张表是确定的，用代码写死。
 
@@ -524,15 +578,18 @@ type AskLadder struct {
 
 ## 10. 实施顺序（Phase 1 详细步骤）
 
-| 步 | 内容 | 验收 |
-|---|---|---|
-| 1.1 | `internal/bot`：`BotSpec`、`RoleFor()`、`Store` 接口 + 内存实现 | 单测：内置岗位映射、自定义岗位合成、工具目录校验拒绝越界工具 |
-| 1.2 | `migrations/023_bots.sql` + `store/bots.go` | 迁移在空库与有数据上各跑一次 |
-| 1.3 | `config/bots.yaml`：8 个内置 Bot 的人设与描述 | 启动 seed 出 8 行 `builtin=true` |
-| 1.4 | `Roster` 热重载 + 启动注册 `bot:<id>` 动态角色 | 自定义岗位 Bot 重启后工具面仍在 |
-| 1.5 | `/api/bots` + `/api/bots/catalog` | 端到端：新建 → 列出 → 改 → 重启 → 仍在 |
-| 1.6 | 前端 Bot 花名册 + `BotChatPanel.vue` | 私聊能发能收；私聊里让它写文件被拒 |
-| 1.7 | 静态断言：Router 工具面 ∩ 执行工具 = ∅ | 测试失败即阻断 |
+| 步 | 内容 | 验收 | 状态 |
+|---|---|---|---|
+| 1.1 | `internal/bot`：`BotSpec`、`RoleFor()`、`Store` 接口 + 内存实现 | 单测：内置岗位映射、自定义岗位合成、工具目录校验拒绝越界工具 | 已落地 `3514924` |
+| 1.2 | `migrations/023_bots.sql` + `store/bots.go` | 迁移在空库与有数据上各跑一次 | 已落地 `3514924` |
+| 1.3 | `config/bots.yaml`：8 个内置 Bot 的人设与描述 | 启动 seed 出 8 行 `builtin=true` | **未做**：无 `config/bots.yaml` 与加载器，8 个内置 Bot 硬编码在 `bot/builtin.go` |
+| 1.4 | `Roster` 热重载 + 启动注册 `bot:<id>` 动态角色 | 自定义岗位 Bot 重启后工具面仍在 | **一半**：`RuntimeRoleID()` 有定义，但 `RoleFor` 无调用方（后续计划 A1） |
+| 1.5 | `/api/bots` + `/api/bots/catalog` | 端到端：新建 → 列出 → 改 → 重启 → 仍在 | 已落地 `3514924`（6 个端点，前端未接） |
+| 1.6 | 前端 Bot 花名册 + `BotChatPanel.vue` | 私聊能发能收；私聊里让它写文件被拒 | 未做（前端零文件） |
+| 1.7 | 静态断言：Router 工具面 ∩ 执行工具 = ∅ | 测试失败即阻断 | 已落地 `687ae44`；对拍缺口见 §6.1 注（后续计划 A2） |
+| 1.8 | 群表与群端点（`bot_groups` / `bot_group_members`、`/api/groups/*`） | 同目录多群不拦截；目录不存在回 400 且不擅自创建 | 已落地 `9fa4b4e` |
+| 1.9 | 派工群边界闸门（`assign_ticket` 过 `IsGroupMember`） | 群外 Bot 被拒且工单状态不变 | 已落地 `96372f5` |
+| 1.10 | Router 循环拉起 + Outbox 回投 + Gate 接线 | 群内一句话走到 `pending_acceptance` 且结果回投 | 未做（后续计划批次 B） |
 
 Phase 2–7 见计划 §8，本文不重复。
 
@@ -542,6 +599,6 @@ Phase 2–7 见计划 §8，本文不重复。
 |---|---|---|
 | Q1 | 工单线程的消息存哪：`ticket_events` 一张表，还是复用 `agent_messages`？ | 倾向复用 `agent_messages`（已有 Redis 热层 + PG 落库），`ticket_events` 只记状态迁移 |
 | Q2 | Bot 私聊上下文用什么存：`session_history` 加 `kind/bot_id`，还是新表？ | 倾向复用 `session_history`（计划已定加 `kind`/`bot_id` 列） |
-| Q3 | Router 的会话与"大群"是同一个 `session_id` 吗？ | 是：`superagent_home` 单例会话 |
+| Q3 | Router 的会话与「群」是同一个 `session_id` 吗？ | 是：每群一条 `superagent_home`（D23）。群比会话长命，会话重建不动群与工单 |
 | Q4 | 8 个内置 Bot 与 8 个固定角色是 1:1 吗？ | 是，但 Bot 可覆盖人设；角色白名单不覆盖 |
 | Q5 | 自定义岗位的工具面与 `role_tool_gate` 的关系 | 合成动态角色的 `Tools` 即白名单，硬门自然生效（预研 S3 已证） |
