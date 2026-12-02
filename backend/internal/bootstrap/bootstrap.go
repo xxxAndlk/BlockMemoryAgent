@@ -86,6 +86,7 @@ type App struct {
 	WorkflowHandler     *server.WorkflowHandler       // 工作流 HTTP 处理器（/api/workflow/*）
 	BotRoster           bot.Roster                    // Bot 名册（内存索引，SuperAgent 模式 Phase 1）
 	BotHandler          *server.BotHandler            // Bot HTTP 处理器（/api/bots/*）
+	GroupHandler        *server.GroupHandler          // 群 HTTP 处理器（/api/groups/*，项目边界）
 	FlowEngine          *flow.Engine                  // 可视化编排引擎（2026-10-18）
 	FlowHandler         *server.FlowHandler           // 可视化编排 HTTP 处理器（/api/flow/*）
 	GoalManager         *goal.Manager                 // 指令模式管理器（goal 目标 / loop 循环，2026-10-18）
@@ -1608,6 +1609,23 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 			len(botRoster.List()), len(botRoster.Enabled()))
 	}
 
+	// 第十九步附a2：群（Bot 模式，2026-12-02）。群 = 项目边界，不是通知渠道：
+	// Router 只能在群成员里挑 Worker，挑不到就说明"该拉人"，不许跨界派工。
+	var groupHandler *server.GroupHandler
+	if pgStore != nil {
+		groupHandler = &server.GroupHandler{
+			Store: &groupStoreAdapter{db: pgStore.DB()},
+			Owner: botOwner,
+		}
+		if botStore != nil {
+			// 拉人进群前校验 Bot 存在（避免群成员指向不存在的 Bot）。
+			groupHandler.BotExists = func(ctx context.Context, botID string) (bool, error) {
+				_, ok, err := botStore.GetBot(ctx, botID)
+				return ok, err
+			}
+		}
+	}
+
 	// 第十九步附b：SuperAgent 工单控制面（Bot 模式 Phase 2，2026-12-02）。
 	// 把 10 个工单工具注册进 Registry 并接线 Core/Executor。
 	// 失败只告警不阻断：工单能力缺失只影响 Bot 模式，既有会话与 AgentTeam 路径不受影响。
@@ -1862,6 +1880,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		WorkflowHandler:   workflowHandler,
 		BotRoster:         botRoster,
 		BotHandler:        botHandler,
+		GroupHandler:      groupHandler,
 		FlowEngine:        flowEngine,
 		FlowHandler:       flowHandler,
 		GoalManager:       goalManager,
@@ -2168,7 +2187,8 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"acceptance_controls":    store.EnsureAcceptanceControlSchema, // WP0（2026-11-24）控制记录 + 运行事件两表
 		"module_contracts":       store.EnsureModuleContractSchema,    // WP2（2026-11-24）契约 + 事件 + 问题三表
 		"bots":                   store.EnsureBotsSchema,              // Bot 模式（migration 023）名册
-		"tickets":                store.EnsureTicketSchema,           // Bot 模式（migration 024）工单三表
+		"tickets":                store.EnsureTicketSchema,            // Bot 模式（migration 024）工单三表
+		"bot_groups":             store.EnsureBotGroupSchema,          // Bot 模式（migration 025）群两表
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
 			return fmt.Errorf("ensure %s schema: %w", name, err)

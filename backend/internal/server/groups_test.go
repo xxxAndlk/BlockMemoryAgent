@@ -1,0 +1,308 @@
+// groups_test.go 群 HTTP 端点测试。
+//
+// 用假 store 覆盖 handler 的语义分支（不连库），真库行为由 store 包
+// bot_groups_test.go 覆盖。两边的分工：
+//   - store 测试：SQL 真的对（同目录多群、踢人不删行、owner 隔离）；
+//   - handler 测试：**建群不做复用拦截**、**目录不存在就拒**、踢人语义等
+//     HTTP 层判断（这些是用户明确拍板的产品语义，最容易被后来者"顺手优化"掉）。
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+)
+
+// fakeGroupStore 内存版 GroupStore。
+type fakeGroupStore struct {
+	groups  map[string]store.BotGroupRow
+	members map[string][]string // groupID -> botID
+	lastErr error
+}
+
+func newFakeGroupStore() *fakeGroupStore {
+	return &fakeGroupStore{
+		groups:  map[string]store.BotGroupRow{},
+		members: map[string][]string{},
+	}
+}
+
+func (f *fakeGroupStore) ListBotGroups(ctx context.Context, owner string, includeArchived bool) ([]store.BotGroupRow, error) {
+	var out []store.BotGroupRow
+	for _, g := range f.groups {
+		if g.Owner != owner {
+			continue
+		}
+		if g.Archived && !includeArchived {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func (f *fakeGroupStore) ListBotGroupsByWorkDir(ctx context.Context, owner, workDir string) ([]store.BotGroupRow, error) {
+	var out []store.BotGroupRow
+	for _, g := range f.groups {
+		if g.Owner == owner && g.WorkDir == workDir && !g.Archived {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeGroupStore) GetBotGroup(ctx context.Context, owner, id string) (store.BotGroupRow, bool, error) {
+	g, ok := f.groups[id]
+	if !ok || g.Owner != owner {
+		return store.BotGroupRow{}, false, nil
+	}
+	return g, true, nil
+}
+
+func (f *fakeGroupStore) InsertBotGroup(ctx context.Context, g store.BotGroupRow) error {
+	f.groups[g.ID] = g
+	return nil
+}
+
+func (f *fakeGroupStore) ArchiveBotGroup(ctx context.Context, owner, id string) error {
+	g, ok := f.groups[id]
+	if ok && g.Owner == owner {
+		g.Archived = true
+		f.groups[id] = g
+	}
+	return nil
+}
+
+func (f *fakeGroupStore) UpdateBotGroup(ctx context.Context, owner, id string, patch store.BotGroupPatch) error {
+	g, ok := f.groups[id]
+	if !ok || g.Owner != owner {
+		return nil
+	}
+	if patch.Name != nil {
+		g.Name = *patch.Name
+	}
+	if patch.WorkDir != nil {
+		g.WorkDir = *patch.WorkDir
+	}
+	if patch.Description != nil {
+		g.Description = *patch.Description
+	}
+	f.groups[id] = g
+	return nil
+}
+
+func (f *fakeGroupStore) ListGroupMembers(ctx context.Context, groupID string) ([]store.BotGroupMemberRow, error) {
+	var out []store.BotGroupMemberRow
+	for _, b := range f.members[groupID] {
+		out = append(out, store.BotGroupMemberRow{GroupID: groupID, BotID: b, MemberRole: "member"})
+	}
+	return out, nil
+}
+
+func (f *fakeGroupStore) AddGroupMember(ctx context.Context, groupID, botID, owner, role string) error {
+	for _, b := range f.members[groupID] {
+		if b == botID {
+			return nil
+		}
+	}
+	f.members[groupID] = append(f.members[groupID], botID)
+	return nil
+}
+
+func (f *fakeGroupStore) RemoveGroupMember(ctx context.Context, groupID, botID string) error {
+	var keep []string
+	for _, b := range f.members[groupID] {
+		if b != botID {
+			keep = append(keep, b)
+		}
+	}
+	f.members[groupID] = keep
+	return nil
+}
+
+func (f *fakeGroupStore) SetGroupRouter(ctx context.Context, owner, groupID, botID string) error {
+	g, ok := f.groups[groupID]
+	if ok {
+		g.RouterBotID = botID
+		f.groups[groupID] = g
+	}
+	return nil
+}
+
+func newGroupTestServer(t *testing.T, fs *fakeGroupStore) (*gin.Engine, *GroupHandler) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &GroupHandler{Store: fs, Owner: "test-owner"}
+	h.RegisterRoutes(r)
+	return r, h
+}
+
+func groupDoJSON(t *testing.T, r *gin.Engine, method, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("编码请求: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w, out
+}
+
+// 建群不做"有则复用"拦截：同目录第二次建群照样成功，只在响应里附 existing 提示。
+//
+// 这是用户 2026-12-02 明确否掉"有则复用"的直接结果：同项目开"需求/修 bug/重构"
+// 三个群完全合理，强制复用会让上下文互相污染。后来者容易"顺手加个去重"，
+// 这个用例就是为了拦住那种优化。
+func TestGroupCreate_SameWorkDirNotBlocked(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+
+	dir := t.TempDir()
+
+	w1, _ := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{
+		"name": "需求", "work_dir": dir,
+	})
+	if w1.Code != http.StatusOK {
+		t.Fatalf("第一次建群 code=%d", w1.Code)
+	}
+
+	w2, out2 := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{
+		"name": "修 bug", "work_dir": dir,
+	})
+	if w2.Code != http.StatusOK {
+		t.Fatalf("同目录第二次建群被拒（code=%d）——必须允许同目录多群", w2.Code)
+	}
+	if _, ok := out2["existing"]; !ok {
+		t.Error("响应缺 existing 提示（应告诉用户该目录已有群，但不拦截）")
+	}
+	if len(fs.groups) != 2 {
+		t.Errorf("建了 %d 个群，期望 2", len(fs.groups))
+	}
+}
+
+// 目录不存在就拒：不自动 mkdir。
+//
+// 自动建目录极易建到错地方（一堆 `~/新项目1`），且 Router 零执行工具不该碰文件系统。
+func TestGroupCreate_RejectsMissingWorkDir(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	w, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{
+		"name": "群", "work_dir": missing,
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("目录不存在却建群成功（code=%d）", w.Code)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Error("服务端擅自创建了目录——必须由人显式创建")
+	}
+	if _, ok := out["hint"]; !ok {
+		t.Error("应给出提示说明为什么不建目录")
+	}
+	if len(fs.groups) != 0 {
+		t.Errorf("建群失败却落库了 %d 个群", len(fs.groups))
+	}
+}
+
+// 群名必填。
+func TestGroupCreate_RequiresName(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+	w, _ := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"work_dir": t.TempDir()})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("空群名 code=%d，期望 400", w.Code)
+	}
+}
+
+// 拉人/踢人：踢完成员列表里没有它。
+func TestGroupMembers_AddThenRemove(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+	dir := t.TempDir()
+
+	_, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"name": "群", "work_dir": dir})
+	g := out["group"].(map[string]any)
+	gid := g["id"].(string)
+
+	w, _ := groupDoJSON(t, r, http.MethodPost, "/groups/"+gid+"/members", map[string]any{"bot_id": "bot-code"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("拉人 code=%d", w.Code)
+	}
+	if len(fs.members[gid]) != 1 {
+		t.Fatalf("成员数 = %d，期望 1", len(fs.members[gid]))
+	}
+
+	w, _ = groupDoJSON(t, r, http.MethodDelete, "/groups/"+gid+"/members/bot-code", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("踢人 code=%d", w.Code)
+	}
+	if len(fs.members[gid]) != 0 {
+		t.Errorf("踢完还有 %d 个成员", len(fs.members[gid]))
+	}
+}
+
+// 拉不存在的 Bot 进群要拒（BotExists 接线时）。
+func TestGroupMembers_RejectsUnknownBot(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, h := newGroupTestServer(t, fs)
+	h.BotExists = func(ctx context.Context, botID string) (bool, error) {
+		return botID == "bot-known", nil
+	}
+	dir := t.TempDir()
+	_, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"name": "群", "work_dir": dir})
+	gid := out["group"].(map[string]any)["id"].(string)
+
+	w, _ := groupDoJSON(t, r, http.MethodPost, "/groups/"+gid+"/members", map[string]any{"bot_id": "bot-ghost"})
+	if w.Code == http.StatusOK {
+		t.Error("拉不存在的 Bot 却成功了")
+	}
+	if len(fs.members[gid]) != 0 {
+		t.Error("校验失败却写入了成员")
+	}
+}
+
+// Store 未接线 → 503（与 bots 同口径）。
+func TestGroup_NoStoreReturns503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &GroupHandler{Owner: "x"}
+	h.RegisterRoutes(r)
+	w, _ := groupDoJSON(t, r, http.MethodGet, "/groups", nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("无 store 时 code=%d，期望 503", w.Code)
+	}
+}
+
+// 建群时指定的工作目录会被规范化成绝对路径（调用方给相对路径也能用）。
+func TestGroupCreate_NormalizesWorkDir(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+	dir := t.TempDir()
+	rel, err := filepath.Rel(".", dir)
+	if err != nil {
+		t.Skip("无法构造相对路径")
+	}
+	_, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"name": "群", "work_dir": rel})
+	g := out["group"].(map[string]any)
+	got := g["work_dir"].(string)
+	if !filepath.IsAbs(got) {
+		t.Errorf("work_dir = %q，期望绝对路径", got)
+	}
+}
