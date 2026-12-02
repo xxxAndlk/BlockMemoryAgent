@@ -128,6 +128,32 @@ embed:
 # 后续功能需要联调验收时，经 call_sub_agent 派"验证/联调/修复"类 domain 任务即可接入。
 # 业务级测试（computer-use 点击页面 / CLI 断言）见 doc/扩展设计_Agent工作流平台.md §12。
 fixed_roles:
+  # 总管（SuperAgent 入口，2026-12-02）：大群顶层消息的唯一入口。
+  # 职责只有"把用户消息变成工单并派给 Bot"，自己不执行任何任务——工具面刻意
+  # 不含任何执行工具（WriteFile/RunCommand/浏览器/生图生视频一个都没有）。
+  # 这条边界是成本控制也是可追溯性：每个动作都必须属于某张工单，才能回答
+  # "这是谁做的、为什么做、产物在哪"。
+  # type 必须 fixed（=Dynamic）：domain/meta 会被 IsOrchestratorRole 判为编排者，
+  # 从而绕过 DispatchBoundTask 的执行角色门禁。
+  # 模型：走 models.json 的 role_bindings["bot_router"]，Web 模型页一键替换；
+  # 缺省回退 lightweight_model（Router 只拆任务、不产出长文本，廉价档足够）。
+  - id: bot_router
+    name: 总管
+    type: fixed
+    description: 大群入口：把用户消息拆成工单、派给合适的 Bot，自己不执行任务
+    keywords: ["总管", "路由", "派工", "superagent", "router", "拆任务"]
+    skills: []
+    tools: [create_ticket, split_ticket, update_ticket, assign_ticket, reroll_ticket,
+            ask_user, answer_ticket, forward_ticket, list_tickets, get_ticket,
+            list_bots, send_message]
+    model_config:
+      model_ref: doubao-seed-2.0-mini # 轻量档：只做拆分与转述，不产出长文本。连接参数见 config/models.json
+      temperature: 0
+      thinking: low
+    # 入口角色：由大群直接驱动，不被任何角色派发调用。
+    can_be_called: false
+    parents: []
+
   # 侦察员（TODO 第七项②，借鉴 Claude Code Explore subagent）：轻量只读定位角色。
   # spec_exempt：侦察本身就是"先定位"的动作，WriteSpec 门对其倒置（豁免 + 缺省墙钟 5 分钟，
   # 见 types.RoleDefinition.SpecExempt 与 dispatchOne 兜底）。不进热驻池（domain-only 硬过滤天然排除）。

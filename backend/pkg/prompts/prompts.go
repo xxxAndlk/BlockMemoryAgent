@@ -10,9 +10,9 @@ package prompts
 import "fmt"
 
 // Version 内置提示词集版本钉（TODO #15 T15）。任何提示词常量的语义性改动
-//（措辞微调不算）都应 bump，让启动日志可对照"线上跑的是哪一版提示词"，
+// （措辞微调不算）都应 bump，让启动日志可对照"线上跑的是哪一版提示词"，
 // 也方便提示词工程实验（#15 计量）前后归因。bootstrap 启动日志输出该值。
-const Version = "20261107-1"
+const Version = "20261202-1"
 
 // registry roleID → 内置提示词。键与运行时角色 ID 对齐：
 // "meta"/"domain"（MetaAgentConfig/DomainAgentConfig 专用段）、fixed_roles[].id。
@@ -28,6 +28,8 @@ var registry = map[string]string{
 	"code_reviewer":   CodeReviewer,
 	"test_assistant":  TestAssistant,
 	"doc_assistant":   DocAssistant,
+	// SuperAgent 入口（2026-12-02）：不执行任务，只把消息拆成工单。
+	"bot_router": BotRouter,
 }
 
 // Get 返回 roleID 的内置提示词（叶子公共纪律段占位符已展开）。

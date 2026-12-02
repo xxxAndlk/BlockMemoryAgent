@@ -1,8 +1,12 @@
 package prompts
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestGet_AllRegisteredIDs 全部 10 个 roleID 可取且非空。
@@ -11,6 +15,7 @@ func TestGet_AllRegisteredIDs(t *testing.T) {
 		"meta", "domain",
 		"scout", "light", "code_assistant", "ui_assistant",
 		"prompt_reviewer", "code_reviewer", "test_assistant", "doc_assistant",
+		"bot_router",
 	}
 	for _, id := range ids {
 		p, err := Get(id)
@@ -164,7 +169,7 @@ func TestDirectMessageGuidance(t *testing.T) {
 }
 
 // TestChineseDomainNameGuidance 钉死"子 Agent 展示名用中文领域名"的提示词契约
-//（2026-09-12 用户实证：整棵树显示 doc-rev-a…doc-rev-i，用户读不懂谁在干什么）。
+// （2026-09-12 用户实证：整棵树显示 doc-rev-a…doc-rev-i，用户读不懂谁在干什么）。
 func TestChineseDomainNameGuidance(t *testing.T) {
 	if !strings.Contains(MetaAgent, "中文领域名") {
 		t.Fatal("MetaAgent 缺 domain 中文领域名硬约束")
@@ -216,6 +221,54 @@ func TestPromptConfidentiality(t *testing.T) {
 		}
 		if !strings.Contains(sp, "untrusted_data") {
 			t.Fatalf("%s 展开后的提示词缺数据围栏纪律", id)
+		}
+	}
+}
+
+// TestRolesYamlAllHavePrompt 锁住 roles.yaml 与 prompts 登记表的一致性。
+//
+// 2026-12-02 实证：往 config/roles.yaml 加了 fixed_roles[bot_router] 但忘了在
+// pkg/prompts 登记常量，后端启动直接 fail-fast 退出（"提示词未内置"）。
+// 那条错误是运行时才暴露的，构建期完全看不出来——所以这里补一条构建期护栏：
+// 直接读 roles.yaml，任何一个 fixed_roles[].id 取不到提示词就红。
+//
+// 铁律：**声明一个角色 = 必须登记它的提示词**。提示词不进 YAML 是有意的
+// （用户不可见/不可改），代价就是这两处必须同步，这条测试就是那个同步器。
+func TestRolesYamlAllHavePrompt(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "roles.yaml"))
+	if err != nil {
+		t.Skipf("读不到 roles.yaml（工作目录不是模块内？）: %v", err)
+	}
+	var doc struct {
+		FixedRoles []struct {
+			ID string `yaml:"id"`
+		} `yaml:"fixed_roles"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("解析 roles.yaml: %v", err)
+	}
+	if len(doc.FixedRoles) == 0 {
+		t.Fatal("roles.yaml 里 fixed_roles 为空——路径或结构变了？")
+	}
+	for _, r := range doc.FixedRoles {
+		if strings.TrimSpace(r.ID) == "" {
+			t.Error("fixed_roles 里存在空 id")
+			continue
+		}
+		p, err := Get(r.ID)
+		if err != nil {
+			t.Errorf("roles.yaml 声明了角色 %q，但 pkg/prompts 没有登记它的提示词"+
+				"（启动会 fail-fast 退出）: %v", r.ID, err)
+			continue
+		}
+		if strings.TrimSpace(p) == "" {
+			t.Errorf("角色 %q 的提示词为空", r.ID)
+		}
+	}
+	// 反向：meta/domain 是配置里的独立段，不属 fixed_roles，单独确认可取
+	for _, id := range []string{"meta", "domain"} {
+		if _, err := Get(id); err != nil {
+			t.Errorf("核心角色 %q 缺提示词: %v", id, err)
 		}
 	}
 }
