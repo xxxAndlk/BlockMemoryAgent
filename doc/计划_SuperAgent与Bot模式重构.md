@@ -1,6 +1,16 @@
 # 计划：AgentTeam 模式 → Bot 模式 + SuperAgent（Router/Worker 双层）
 
-> **状态：方案稿 v0.6（2026-12-01，第六轮，已开始执行）。TUI 已剔除（commit `d711a20`）；Phase 0 预研 S1/S3/S6 已出结论（附录 C）。**
+> **状态：方案稿 v0.7（2026-12-02，第七轮，执行中）。TUI 已剔除（commit `d711a20`）；Phase 0 预研 S1/S3/S6 已出结论（附录 C）；代码与本文的对照见附录 D；剩余工作的次序与验收见[后续执行计划](计划_SuperAgent后续执行计划.md)。**
+>
+> v0.7 相对 v0.6 的变化（2026-12-02，并入用户第七轮意见「建群」+ 按代码实况核对）：
+>
+> 1. **D8、D9 改写**：不再是「一个全局大群」，改为**多个项目群**——群 = 项目边界，绑定一个已存在的工作目录，同一目录允许多群；Router 只能在群成员里挑 Worker（§0、§2.2、§2.3、§2.5、§4；新增 D19–D24）。
+> 2. **命名与编号对齐代码**：总管角色 `bot_router`（草案名 `superagent_router`）、工具 `create_ticket` / `get_ticket`（草案名 `open_ticket` / `read_ticket`）、迁移 023 / 024 / 025（草案编号 020 / 021）；完整对照见附录 D.1。
+> 3. **§5、§6、§7、§8 按已落地的表、端点、角色校正**；草案里尚未实现的字段、端点与工作项原样保留并标注「未建」。
+> 4. **§8 每个阶段加「进度」行**（2026-12-02 核对）；剩余工作的次序与验收另见[计划_SuperAgent后续执行计划](计划_SuperAgent后续执行计划.md)。
+> 5. **§13 重新打开三项待确认**（都由「多群」引出）。
+>
+> 术语：v0.7 起，除特别说明外，文中「大群」一词泛指「群」（某个项目群的顶层流与工单线程）。
 >
 > v0.6 相对 v0.5 的变化：新增**附录 C 预研结论**（S1 发现硬阻塞：`CanCall` 只认 meta/domain 类型、`Registry.Register` 只收 Dynamic；S3 已验证硬门可用；S6 已验证 git 根归并方案可行）。§8 Phase 0 与 Phase 1 的相应工作项已按预研结论修正。
 >
@@ -31,6 +41,7 @@
 - [附录 A：核对边界](#附录-a核对边界)
 - [附录 B：参考资料](#附录-b参考资料)
 - [附录 C：Phase 0 预研结论](#附录-cphase-0-预研结论)
+- [附录 D：代码对照与进度核对（2026-12-02）](#附录-d代码对照与进度核对2026-12-02)
 
 ---
 
@@ -38,7 +49,7 @@
 
 **要做什么**：把"一个会话里 Team Lead 自己干活、顺手派临时子 Agent"的 AgentTeam 模式，整体换成 SuperAgent 形态——
 
-1. **一个整体大群**（全局唯一入口）：你把任何活都扔进去；总管（Router）拆分、派活，派活时确定工单；Bot（Worker）执行。
+1. **多个项目群**（每个项目边界一个入口，同一项目可以开多个）：你在群里说话；群总管（Router）拆分、派活，派活时确定工单；Bot（Worker）执行。Router 只能把活派给**本群成员**，挑不到就回说「该拉人」，不许跨界派工。
 2. **执行面与问答面并存**：工单线程既是执行现场也是讨论现场——Worker 干着活，你和同事 Bot 在同一线程里说话，下一轮就进它的上下文。
 3. **Bot 模式**：Worker 是有名字的 Bot（内置 Bot = 现有 8 个角色，可自定义，杂事 Bot 也在这里自定义）；花名册常驻；可私聊，私聊里也能直接派活。
 4. **总管薄且不干活**；一切落盘的工作以工单为准，交给 Bot 在隔离上下文里执行。
@@ -51,9 +62,13 @@
 
 **节奏**（粗估，单人；§8 有逐阶段拆解）：Phase 0 基线与详设 1 周 → 剔除 TUI 1–2 天 → Phase 1 Bot 地基与私聊 1.5–2 周 → Phase 2 大群 + 总管 + 工单 + 问答面 4–5 周 → Phase 3 记忆 + 提问机制 2–3 周 → Phase 4 事件驱动 2 周 → Phase 5 注意力漏斗与验收 2 周 → Phase 6 例行任务与主动性 2 周 → Phase 7 删除旧路径、清存量、文档收口 1–2 周。
 
+**执行到哪了（2026-12-02 核对）**：剔除 TUI 已完成；Phase 0 基本完成（基线改用历史真实数据，冻结任务集尚未实跑）；Phase 1 后端约一半；Phase 2 只有后端地基，**端到端链路还没打通**——总管没被跑起来、Worker 的结果回不到群、群与 Bot 都没有界面；Phase 3–7 未开始。群的后端（两张表、9 个端点、派工时的群边界校验）已落地。按上面的工期粗估，整体约完成两成。细目见 §8 各阶段的「进度」行。
+
 ---
 
 ## 1. 三个词的准确含义与现状对照
+
+> 本节是 2026-12-01 **改造前**的现状快照，不随执行进度更新；当前进度见 §0 与 §8。
 
 这三个词都出自 DeepSeek Harness（DSH）生态，仓库里此前没有对应术语，先把定义钉死。
 
@@ -122,7 +137,7 @@
 
 ```text
  触发源 Source
- 你在大群发言 │ 你私聊某个 Bot │ Goal/Loop 提醒 │ DAG 定时 │ Bot 例行任务
+ 你在某个群里发言 │ 你私聊某个 Bot │ Goal/Loop 提醒 │ DAG 定时 │ Bot 例行任务
  ────────────────────────────────────────────┬────────────────────────────────
                                               ▼
                    ┌──────────────────────────────────────────────┐
@@ -171,20 +186,20 @@
 
 | 界面 | 作用 |
 |---|---|
-| **大群**（首页，全局唯一入口） | 顶层流：你的消息、总管的话、问答卡、工单卡。每个工单卡下是可折叠的**线程**（执行现场 + 讨论现场） |
+| **群**（首页是群列表；一个群 = 一个项目的协作空间） | 进群即见顶层流：你的消息、总管的话、问答卡、工单卡。每个工单卡下是可折叠的**线程**（执行现场 + 讨论现场）。建群时选定**已存在的工作目录**并给群命名；拉 Bot、踢 Bot 都在群设置里做；同一目录可以开多个群（需求 / 修 bug / 重构） |
 | **Bot 花名册与私聊** | 头像、名字、状态（待命 / 执行中 / 等输入）；点开私聊，可问可聊可派活；花名册里直接新建、编辑 Bot（含自定义岗位） |
-| **工作台** | 工单列表（按仓库、按"在等谁"）、收件箱「等我处理」、成本与过程审计 |
+| **工作台** | 工单列表（按群、按仓库、按"在等谁"）、收件箱「等我处理」、成本与过程审计 |
 
 ### 2.3 会话语义
 
 | 会话种类 `kind` | 数量与寿命 | 工具面 | 说明 |
 |---|---|---|---|
-| `superagent_home` | **全局一条**（大群），长寿命 | 只读 + 工单类 + 传话类 | 总管的上下文靠压缩 + 工单索引 + 按需读取控制体积 |
+| `superagent_home` | **每个群一条**（v0.6 为全局一条），长寿命；群比会话长命——会话可重建，群与工单不丢 | 只读 + 工单类 + 传话类 | 该群总管的上下文靠压缩 + 工单索引 + 群成员名册 + 按需读取控制体积；总管只在**群成员**里挑人 |
 | `bot_chat` | 每个 Bot 一条（私聊），长寿命 | 只读 + `open_ticket`（限自己）+ 传话类 | 挂起 / 唤醒 / 冷启动复用热驻池的槽机制 |
 | 工单的 Worker 上下文 | 每次尝试一份，短寿命 | 岗位工具面（可读可写可执行） | 仍是大群会话树上的子 Agent 节点；心跳、墙钟、熔断、验收、打捞、worktree、检查点全部原样生效 |
 | 验收上下文 | 每次验收一份 | 测试助手的工具面 | 每次新建，不带执行者的历史 |
 
-**会话不再是用户要管理的单位**：没有"新建会话"、没有会话级档位、没有工作目录选择。**工作目录是工单的属性**（活动范围与写边界），**项目是记忆与约定的范围**（§2.7）。
+**会话不再是用户要管理的单位**：没有"新建会话"、没有会话级档位、没有工作目录选择。**工作目录首先是群的属性**（建群时选定，必须是已存在的目录，不自动新建），**工单继承群的目录并可在群目录内收窄**（活动范围与写边界），**项目是记忆与约定的范围**（§2.7）。
 
 ### 2.4 大群的两个面：执行面与问答面
 
@@ -216,7 +231,14 @@
 
 ### 2.5 群与工单的规则
 
-**一个群。群 = 唯一入口 = 协作空间。** 成员 = 你 + 总管 + 全部 Bot。子 Agent 的活动折叠在父工单线程下，不开小群。
+**多个群。一个群 = 一个项目边界 = 一个协作空间。**（v0.6 的「一个整体大群」已被 2026-12-02 的建群需求取代，见 D8、D9、D19–D24。）
+
+- **群的构成**：名字、工作目录（**必须已存在**，不自动新建）、成员 = 你 + 群总管 + 你拉进来的 Bot。群总管默认是内置的 `bot_router`。
+- **以项目为本**：想给某个项目派活，就进（或建）那个项目的群。同一目录可以开多个群（需求 / 修 bug / 重构并行），互不干扰；建第二个时只**提示**已有群，不强制复用。
+- **群是派工边界**（由代码执行）：总管只能把工单派给**本群成员**；工单的工作目录取群的目录，可在群目录内收窄。Bot 不在群里就拒绝派工，并提示「先把 X 拉进群，或改派给群内成员」。
+- **成员变动**：拉人幂等；踢人只打 `left_at` 标记，不删历史，也**不影响它已认领的工单**（那些继续跑完，结果照样回到群里）。踢出只决定「以后还能不能派给它」；重新拉回时复用原成员行。
+- **群比会话长命**：群的会话可以重建或归档，群与工单不丢；群的工单按 `group_id` 查，不按 `session_id`。归档是软删除。群表都带 `owner`。
+- 子 Agent 的活动折叠在父工单线程下，不另开群。
 
 **两层视图**（解决"一个大群会不会很吵"）：
 
@@ -227,14 +249,15 @@
 
 **规则（由代码执行，不靠提示词）**：
 
-1. 你在顶层流发言 → 总管：拆单、派活；同一句里的多个活拆成多张工单。
-2. 你在顶层流 @ 某 Bot 派活 → 仍由总管开单并**指定**该 Bot（工单才是委派）。
+1. 你在群顶层流发言 → 总管：拆单、派活；同一句里的多个活拆成多张工单。
+2. 你在顶层流 @ 某 Bot 派活 → 仍由总管开单并**指定**该 Bot（工单才是委派；要不要改成跳过总管的 Fast Path，见 §13 待确认 1）。
 3. 你在工单线程里发言 → 直通该单 Worker，不经总管。
 4. 线程里 @ 同事 Bot 是沟通，不是委派。
 5. Agent 间连续唤醒默认最多 3 次，人一介入清零。
 6. 同一个线程里同一个 Bot 只有一个身子；并行靠"分身"（§2.7）。
 7. Worker 的进度只进线程；里程碑只改工单卡状态，不单独刷消息。
 8. 同一个仓库同时在跑多张单时，这些 Worker 互相同步"谁在改哪里"。
+9. 跨群：总管不跨群派工。别的群里的 Bot，除非也在本群成员里，否则对本群总管不可见、不可派。
 
 ### 2.6 Bot 私聊、自定义 Bot 与杂事 Bot
 
@@ -246,7 +269,8 @@
   | 问 / 聊 | 直接答（只读工具可查代码、查工单） |
   | 派 | 调 `open_ticket`（负责人只能是它自己）→ 工单走统一流程（新上下文执行、结算、进工作台和总管的工单索引）→ 结果以工单卡 + 摘要回到私聊 |
 
-- 私聊派的活**不刷大群顶层流**：它出现在工作台和总管的【工单索引】里，不打扰你在群里的事。
+- 私聊派的活**不刷群顶层流**：它出现在工作台里，不打扰你在群里的事（多群之后总管不止一个，它进不进某个群总管的【工单索引】，见 §13 待确认 3）。
+- 私聊不在群里，没有默认目录：派活时你说了目录就用它，没说就问一次。不猜，也不新建目录。
 - **自定义 Bot 是一等功能**：在花名册里新建 / 编辑 / 删除 Bot，不用改配置文件。新建时填名字、头像、人格说明，选**岗位**，勾工具（只能在岗位工具面内收窄），配默认模型、技能、并发上限、每单问人次数。
 - **岗位可以是现有的 8 个角色，也可以是自定义岗位**：自定义岗位 = 一段职责说明 + 从内建工具目录里勾选工具。它随 Bot 记录一起存库，启动时重新注册——现有的动态角色只存在进程内，重启即丢，不能只靠它。
 - **杂事 Bot 不预置**：需要时用自定义 Bot 做一个（自定义岗位，勾上文件读写、命令、检索），再在配置里把 `bots.default_chore_bot` 指向它。之后大群里一句话的小活，总管默认派给它；留空则总管按花名册里的 Bot 描述自己挑。
@@ -458,8 +482,8 @@
 | D5 | 档位 fast / daily / cluster | **删除** | 并发上限、是否可开子单、是否追加验收 Bot、用哪种压缩引擎，改由总管按单决定 + 全局配置 |
 | D6 | 老版本模式 | **不保留**（用户已定） | 旧路径最后删除；回滚靠版本目录 |
 | D7 | 内置 Bot | **现有 8 个角色**（名字用现成的中文名） | 不预置杂事 Bot；需要时用自定义 Bot 做一个 |
-| D8 | 群聊 | **一个整体大群**（用户已定） | 不开小群；子 Agent 折叠在父工单线程下 |
-| D9 | 入口范围 | **全局一条**（用户已定） | 每条顶层消息先判定仓库归属 |
+| D8 | 群的形态 | **多个项目群**（用户 2026-12-02 改定，取代 v0.6 的「一个整体大群」） | 群 = 项目边界；同一目录允许多群；子 Agent 折叠在父工单线程下，不另开群 |
+| D9 | 入口范围 | **每个群一条入口**（2026-12-02 改定，取代「全局一条」） | 进哪个群就已确定项目范围；顶层消息不再先判定仓库归属，只在群目录内收窄 |
 | D10 | TUI | **剔除**（用户已定） | 单独提交先做 |
 | D11 | 多个仓库的活分给同一个 Worker | 默认一前一后；可调"分身"并行 | 记忆处理相同 |
 | D12 | 项目范围 | **= git 仓库**（用户已定） | 项目键改 git 根；存量键迁移 |
@@ -469,6 +493,12 @@
 | D16 | 存量会话 | **直接清除，不留**（用户已定） | 保留工作目录、画像、记忆、技能；旧会话里的决定不导出不迁移 |
 | D17 | `.bma` | **整个不进 git**（用户已定） | `.gitignore` 改为任意层级 |
 | D18 | 自定义 Bot | **一等功能，可带自定义岗位**（用户已定） | 岗位随 Bot 记录存库、启动时重注册；杂事 Bot 属于自定义 Bot |
+| D19 | 群与派工 | **群是派工边界**（用户已定） | Router 只能在群成员里挑 Worker；挑不到就回说「该拉人」；跨界派工由代码拒绝（`assign_ticket` 先过 `IsGroupMember`） |
+| D20 | 同一目录多个群 | **允许**（用户已定） | `work_dir` 不做唯一约束；建群只**提示**已有群，「有则复用」是建议不是强制 |
+| D21 | 群的工作目录 | **必须已存在，不自动新建**（用户已定） | 目录由人来定；Router 零执行工具、不碰文件系统；群没有可用目录时禁止派工 |
+| D22 | 踢 Bot | **只标记，不清算**（用户已定） | 置 `left_at`、不删行；它已认领的工单照跑完、结果照样回群；重新拉回复用原成员行 |
+| D23 | 群与会话 | **一群一条长寿命的顶层会话；群比会话长命**（实施取值，用户未明确表态） | 会话只是群的聊天载体，可重建；工单与成员不随会话丢失，群的工单按 `group_id` 查而不按 `session_id` |
+| D24 | 工单的工作目录 | **取群的目录，可在群目录内收窄**（实施取值，用户未明确表态） | Router 不 invent 路径；越出群目录 = 跨界，拒绝 |
 
 与文档 22 §11 的关系：一致的是"删强制中继、留最终责任""小任务不拆""上下文共享靠清单与原文引用"；**调整**的是 §11.1 倾向"可以没有持续运行的 Leader"，本方案保留一个常驻薄总管，须用 §9 基线证明。
 
@@ -478,7 +508,8 @@
 
 | Super-agent 概念 | BMA 现状 | 目标落点 | 阶段 |
 |---|---|---|---|
-| Router | 无（meta / domain 自己干活） | 新角色 `superagent_router` + `internal/superagent/router.go` | P2 |
+| 群（v0.6 无此概念，2026-12-02 新增） | 无 | `bot_groups` / `bot_group_members` + `server/groups.go`；派工边界 `TicketToolDeps.IsGroupMember` | P1 / P2（后端已落地；界面未建） |
+| Router | 无（meta / domain 自己干活） | 新角色 `bot_router`（`config/roles.yaml`；提示词 `pkg/prompts.BotRouter`）+ `internal/superagent/router.go` | P2（角色、工具面、提示词已落地；运行时未建） |
 | Worker | `call_sub_agent` 子 Agent（匿名、临时） | Bot 执行的工单尝试 | P1/P2 |
 | Ticket | `board` 任务 + `subagent/task_ledger.go` + `team.LogicalTaskContract`（均挂一次会话） | `internal/ticket`：一等持久对象、带 owner、唯一状态写入者 | P2 |
 | backlog | 无 | `tickets.status ∈ {backlog, ready}` + 并发闸 + 预算闸 + 每 Bot 并发上限 | P2 |
@@ -501,6 +532,8 @@
 ## 5. 数据模型草案
 
 **硬约定**：新表 / 新列一律带 `owner`；事件类表 append-only；状态迁移走行内乐观更新；迁移 SQL 与 `store.Ensure*Schema` 双轨。
+
+> **落地情况（2026-12-02）**：5.1 `bots`、5.3 `tickets`、5.4 `ticket_events`（另有草案未列的 `ticket_attempts`）与新增的 **5.1b 群表** 已建；5.2、5.5–5.9 **未建**。草案与已落地表的逐列对照见附录 D.2。
 
 ### 5.1 `bots`
 
@@ -528,9 +561,42 @@ CREATE TABLE bots (
 );
 ```
 
+### 5.1b `bot_groups` / `bot_group_members`（2026-12-02 新增；已落地，migration 025）
+
+```sql
+-- 示意；权威 DDL 见 migrations/025_bot_groups.sql 与 store.EnsureBotGroupSchema
+CREATE TABLE bot_groups (
+  id            TEXT PRIMARY KEY,
+  owner         TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  work_dir      TEXT NOT NULL,            -- 必须是已存在的目录；不唯一（同一目录允许多群）
+  project_key   TEXT NOT NULL,            -- ProjectKeyFor(work_dir)
+  description   TEXT NOT NULL DEFAULT '',
+  router_bot_id TEXT NOT NULL DEFAULT '', -- 空 = 内置总管 bot_router
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  archived      BOOLEAN NOT NULL DEFAULT FALSE  -- 归档 = 软删除
+);
+
+CREATE TABLE bot_group_members (
+  group_id    TEXT NOT NULL,
+  bot_id      TEXT NOT NULL,
+  owner       TEXT NOT NULL,
+  member_role TEXT NOT NULL DEFAULT 'member',
+  joined_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  left_at     TIMESTAMPTZ,                -- 踢出只打标记，不删行
+  PRIMARY KEY (group_id, bot_id)
+);
+```
+
+`tickets` 增 `group_id TEXT NOT NULL DEFAULT ''`（空 = 未挂群：私聊派的活与老路径）。工单按 `group_id` 归群，不按 `session_id`——会话可重建而群不丢（D23）。
+
+
 ### 5.2 `session_history` 增列
 
 `owner TEXT`、`kind TEXT NOT NULL DEFAULT 'superagent_home'`（`superagent_home` / `bot_chat`）、`bot_id TEXT`。存量行在 Phase 7 清除，不需要回填兼容值。
+
+**未建**（2026-12-02 核对）：现表没有 `owner` / `kind` / `bot_id`。
 
 ### 5.3 `tickets`
 
@@ -539,7 +605,8 @@ CREATE TABLE tickets (
   id               TEXT PRIMARY KEY,
   owner            TEXT NOT NULL,
   parent_ticket_id TEXT NOT NULL DEFAULT '',
-  home_session_id  TEXT NOT NULL,            -- 大群会话（全局一条）
+  home_session_id  TEXT NOT NULL,            -- 群的顶层会话（v0.7：每群一条）
+  group_id         TEXT NOT NULL DEFAULT '',  -- 所属群（v0.7 新增；空 = 私聊派的活或老路径）
   thread_id        TEXT NOT NULL,
   origin           TEXT NOT NULL,           -- group|private_chat|goal|dag|bot_routine|subticket
   source_ref       TEXT NOT NULL DEFAULT '', -- 原始消息/事件引用
@@ -563,6 +630,8 @@ CREATE TABLE tickets (
   archived         BOOLEAN NOT NULL DEFAULT FALSE
 );
 ```
+
+> **落地情况（2026-12-02，migration 024 + 025）**：已建列 `id / owner / session_id / group_id / title / goal / acceptance（TEXT）/ status / bot_id / work_dir / project_key / parent_id / depth / attempt_no / ask_count / spent_tokens / last_error / 时间戳 / archived`。**未建**：`thread_id`、`origin`、`source_ref`、`waiting_on`、`risk`、`priority`、`budget_tokens`、`deadline_at`、`mandate`、`contract_id`——用到时再加列（老库靠 `ALTER TABLE … ADD COLUMN IF NOT EXISTS` 升级）。状态集合 12 个与下图一致；迁移边以 `internal/ticket/machine.go` 的表为准。
 
 **状态机**（唯一写入者 = Core）：
 
@@ -620,17 +689,18 @@ pending_acceptance ─┬(accept)→ done
 
 全部经 `AuthMiddleware`；命名沿用现有风格。
 
-| 阶段 | 方法与路径 | 说明 |
-|---|---|---|
-| P1 | `GET /api/bots`、`POST /api/bots`、`GET/PATCH/DELETE /api/bots/:id` | 花名册与增删改（含派生状态、在跑工单数、并发上限）；`GET /api/bots/catalog` 给编辑器列出可选岗位与内建工具目录 |
-| P1 | `GET /api/bots/:id/conversation`、`POST /api/bots/:id/message` | 私聊（懒建会话；澄清、排队、SSE 复用；P2 起返回工单卡） |
-| P2 | `GET /api/tickets?status=&bot=&project=`、`GET /api/tickets/:id` | 列表 / 详情（含事件流、结算摘要、历史工单） |
-| P2 | `GET /api/threads/:ticket_id/messages?after_seq=` | 工单线程消息流（合并成员消息、邮箱留痕、状态行） |
-| P2 | `POST /api/threads/:ticket_id/message` | 你在线程里发言 / @Bot |
-| P2 | `POST /api/tickets/:id/discuss` / `resume` | 线程"讨论中"开关 |
-| P2/P3 | `GET /api/questions?status=open`、`POST /api/questions/:id/answer` / `dismiss` | 问答卡：查看、回答、忽略 |
-| P5 | `POST /api/tickets/:id/accept` / `return` / `cancel`；`GET /api/inbox` | 人工验收；收件箱 |
-| P4 | `GET /api/superagent/triggers?decision=` | 总管负载观测 |
+| 阶段 | 方法与路径 | 说明 | 状态（2026-12-02） |
+|---|---|---|---|
+| P1 | `GET /api/bots`、`POST /api/bots`、`GET/PUT/DELETE /api/bots/:id` | 花名册与增删改（含派生状态、在跑工单数、并发上限）；`GET /api/bots/catalog` 给编辑器列出可选岗位与内建工具目录 | 已建（更新用 `PUT`；另有 `POST /api/bots/reload`） |
+| P1 | `GET /api/bots/:id/conversation`、`POST /api/bots/:id/message` | 私聊（懒建会话；澄清、排队、SSE 复用；P2 起返回工单卡） | 未建 |
+| P1 / P2 | `GET/POST /api/groups`、`GET/PUT/DELETE /api/groups/:id`、`GET/POST /api/groups/:id/members`、`DELETE /api/groups/:id/members/:bot_id`、`POST /api/groups/:id/router` | 群的增删改查、成员拉 / 踢、换总管；建群校验目录存在（不新建）并返回同目录已有群的提示（只提示不拦截） | 已建（2026-12-02 新增；v0.6 草案无） |
+| P2 | `GET /api/tickets?status=&bot=&project=&group=`、`GET /api/tickets/:id` | 列表 / 详情（含事件流、结算摘要、历史工单）；`group` 过滤是 v0.7 新增 | 未建 |
+| P2 | `GET /api/threads/:ticket_id/messages?after_seq=` | 工单线程消息流（合并成员消息、邮箱留痕、状态行） | 未建 |
+| P2 | `POST /api/threads/:ticket_id/message` | 你在线程里发言 / @Bot | 未建 |
+| P2 | `POST /api/tickets/:id/discuss` / `resume` | 线程「讨论中」开关 | 未建 |
+| P2 / P3 | `GET /api/questions?status=open`、`POST /api/questions/:id/answer` / `dismiss` | 问答卡：查看、回答、忽略 | 未建 |
+| P5 | `POST /api/tickets/:id/accept` / `return` / `cancel`；`GET /api/inbox` | 人工验收；收件箱 | 未建 |
+| P4 | `GET /api/superagent/triggers?decision=` | 总管负载观测 | 未建 |
 
 **SSE**：复用 `/sessions/:id/stream`（大群会话），事件带 `thread_id`，新增 kind —— `ticket_opened`、`ticket_assigned`、`ticket_status`、`router_text`、`question_asked`、`question_answered`、`thread_message`、`peer_ask`、`peer_reply`、`bot_activity`。**每个新 kind 必须在 `turns.ts` 显式分类并在 `eventStyles.ts` 补 `kindLabel`**，否则会跌进思考链（已记录的陷阱）。
 
@@ -643,7 +713,7 @@ pending_acceptance ─┬(accept)→ done
 ```yaml
 agent:
   superagent:
-    router_role: superagent_router
+    router_role: bot_router
     router_model: ""                # 空=角色绑定；建议配轻快模型
     fast_path_enabled: true          # P4
     reserve_human_slot: 1           # P4：给"人发起的工作"保留的并发名额
@@ -659,7 +729,7 @@ agent:
     need_clarify_mode: shadow        # shadow|enforce：现有决策点，影子对拍后再晋级
     auto_acceptance_bot: never       # never|daily|cluster：何时自动追加验收 Bot
     project_key_mode: git_root       # git_root|workdir
-  default_project: ""                 # 你没说仓库时的默认仓库
+  default_project: ""                 # 私聊派活且没说目录时的默认仓库；群自带目录，群内不用
 bots:
   default_chore_bot: ""            # 大群里一句话的小活默认派给谁：自定义好杂事 Bot 后填它的 ID；留空=总管按 Bot 描述自己挑
 ```
@@ -668,22 +738,24 @@ bots:
 
 ### 7.2 角色
 
-**新增两个角色**：
+**新增两个角色**（总管已落地，对话底座未建）：
 
-- `superagent_router`（总管）：`tools: [open_ticket, assign_ticket, update_ticket, list_tickets, read_ticket, message_bot, ask_bot, close_ticket, ask_user, review_plan, schedule_followup, send_message]`。
-- `bot_chatter`（Bot 对话上下文的公共底座）：只读工具 + `open_ticket`（限自己）+ `ask_bot` + `send_message`；再叠该 Bot 岗位的只读工具。
+- `bot_router`（总管；v0.6 草案名 `superagent_router`）：`tools: [create_ticket, split_ticket, update_ticket, assign_ticket, reroll_ticket, ask_user, answer_ticket, forward_ticket, list_tickets, get_ticket, list_bots, send_message]`——12 个，全部是工单与消息类，没有一个能执行。草案里的 `message_bot` / `ask_bot` 由既有 `send_message` 承担；`close_ticket`、`review_plan`、`schedule_followup` **尚未挂**。`model_ref` 配轻快模型、`temperature: 0`、`thinking: low`、`can_be_called: false`。
+- `bot_chatter`（Bot 对话上下文的公共底座；**未建**）：只读工具 + `open_ticket`（限自己）+ `ask_bot` + `send_message`；再叠该 Bot 岗位的只读工具。
 
-**自定义岗位**：随 Bot 记录存库（职责说明 + 从内建工具目录勾选的工具），启动时经现有的动态角色注册入口重新注册；岗位 ID = `post:<bot_id>`。
+**自定义岗位**：随 Bot 记录存库（职责说明 + 从内建工具目录勾选的工具），启动时经现有的动态角色注册入口重新注册；岗位 ID = `post:<bot_id>`。**落地一半**：`BotSpec.CustomPost` 已存库、`BotSpec.RoleFor` 已写，但启动时重新注册**没有接线**（`RoleFor` 没有调用方）。
 
 **显式不含**（总管与对话上下文）：`WriteFile`、`EditFile`、`RestoreFile`、`RunCommand`、`call_sub_agent(s)`、`merge_worktree`。`role_tool_gate_enabled: true` 下白名单外调用直接被拒；再加一道静态断言测试：总管与对话底座的工具面 ∩ 执行类工具 = ∅。
 
+**注意**：`role_tool_gate_enabled` 在代码里的默认值是 `false`，现在靠 `config/config.yaml` 显式设为 `true`。总管的硬门不应依赖一个配置开关——后续执行计划批次 A3 处理。另外，「总管工具面无执行工具」的静态断言目前只检查代码里的 `RouterTools`，而运行时角色来自 `roles.yaml`，两边还没有对拍（批次 A2）。
+
 **派生**：Worker 的 `BotSpec` → `types.RoleDefinition`（ID = `bot:<id>`，工具面 = 岗位静态工具 ∩ `bots.tools`），注册进角色注册表。动态合成角色有先例（`escalate_gear` 的合成 domain 角色）。
 
-**内置 Bot**：`config/bots.yaml` 随包种子（只补缺不覆盖），首启落库 `builtin=true`，共 8 条 = 现有 8 个固定角色，名字用角色现成的中文名。只读 / 轻量岗位默认 `max_parallel` 更高。
+**内置 Bot**：定义在代码里（`internal/bot/builtin.go`，ID = `bot_<岗位>`），启动播种只补缺不覆盖、落库 `builtin=true`；共 8 条 = 现有 8 个固定角色，名字用角色现成的中文名。你在库里改人设 / 头像 / 描述，内置行不可删除（删除只归档）。与 v0.6 草案的 `config/bots.yaml` 不同：内置 Bot 是产品事实而不是用户配置，进 yaml 就会被当成可编辑项。只读 / 轻量岗位默认 `max_parallel` 更高这一条**未做**（现在全部是 1）。
 
 ### 7.3 提示词
 
-新增 `pkg/prompts/superagent_router.go` 与 `pkg/prompts/bot_worker.go`，要点：
+- 总管提示词**已落地**：`pkg/prompts/fixed_roles.go` 的 `BotRouter`（`Version = 20261202-1`），四条硬纪律——**不干活**、**一张工单一个人**、**拆不动就问**、**不猜验收标准**。`bot_worker` 与 Bot 对话的提示词未写。要点：
 
 - **总管**：先判定仓库归属；一句话能交给一个 Bot 的不拆；转交只带目标 + **用户原文引用**，不写实现计划、不替用户补验收标准；该问的才问（§2.8 三类）；答不了的问题经 `ask_bot` 问 Bot 并原文转述；替 Worker 批计划时比对现行路线。
 - **Worker**：进度发线程；被 @ 到就答，当轮必须回复；想提问先走四级台阶；可逆的按默认做并标注假设；计划提交给总管；处于"讨论中"时不写不执行。
@@ -699,6 +771,8 @@ bots:
 > 工期是粗估（单人、熟悉仓库），仅用于排序；每阶段的"验收"是必须执行的测试要求，不是已有结果。
 
 ### Phase 0 — 基线与详设（不改行为，约 1 周）
+
+> **进度（2026-12-02）**：0.1 已完成——8 个任务冻结（`doc/eval/superagent-baseline.md`）。0.2 **改用历史真实数据**（`doc/eval/baseline-real-data.md`：19 个会话、146.7M 输入 token、单次峰值 20.5 万、`peer_ask` 仅 4 次）；冻结的 8 个任务**一次没跑**，对照表仍是空的，必须在 Phase 7 之前补跑。0.3：S1、S3、S6 已完成（附录 C）；S2 只做了静态核对和四个字段的扩展，全生命周期未实跑；S4、S5、S7 未做。0.4 详设 v0.1 已完成，但尚未并入群。0.5 依赖规则已完成。
 
 | 工作项 | 内容 | 产出 |
 |---|---|---|
@@ -718,6 +792,8 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### 剔除 TUI 与 `.bma` 出库（单独一个提交，1–2 天）
 
+> **进度（2026-12-02）**：已完成（`d711a20`，36 个文件 12,958 行）。
+
 先做，因为它直接缩小后续每个阶段的回归面。已核对的波及范围：
 
 - 删 `backend/internal/tui`（13 个源文件约 7.9k 行 + 23 个测试文件约 5k 行）、`backend/cmd/tui`、`test/tui`。
@@ -730,14 +806,16 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 1 — Bot 地基与私聊（约 1.5–2 周）
 
+> **进度（2026-12-02）**：后端约一半，前端未开始。**已做**：S1 的两处改动（`510fc72`）、`internal/bot`、`migrations/023_bots.sql`、8 个内置 Bot 播种、`BotSpec.RoleFor`（角色合成）、`/api/bots` 的增删改查与 catalog。**未做**：`session_history` 增列、`CreateRequest.BotID` 与私聊会话、热驻槽挂起 / 唤醒、`/bots/:id/conversation|message`、全部前端、验收 1–4。**写了没生效**：`RoleFor` 没有调用方，`bot:*` 运行时角色没进角色注册表（重启后不会重新注册）。
+
 目标：8 个内置 Bot 落库；花名册可见；**可新建 / 编辑 / 删除自定义 Bot（含自定义岗位）**；可私聊（此阶段只读问答；派活要等 Phase 2 的工单）。不触碰派发器。
 
 后端：
 
 - **先做 S1 结论的两处改动**（附录 C.1/C.4）：① `Registry.Register` 放开 `RoleTypeDomain`（仍拒 Meta）；② 把 11 处 `roleID == "domain"` 硬编码改为按 `RoleDefinition.Type` 判断。不先做，Bot 换 ID 会静默丢掉 domain 语义。
 - 新包 `internal/bot`：`BotSpec`、`Roster`（内存索引 + 文件热重载）、`Store` 接口。
-- `migrations/020_bots.sql` + `store.EnsureBotSchema`：`bots` 表、`session_history` 增 `owner / kind / bot_id`。
-- `config/bots.yaml` 种子 8 个内置 Bot；自定义岗位随 Bot 记录存库，启动时重注册。
+- `migrations/020_bots.sql` + `store.EnsureBotSchema`：`bots` 表、`session_history` 增 `owner / kind / bot_id`。**实际**：迁移是 `023_bots.sql`；`session_history` 增列**未建**。
+- `config/bots.yaml` 种子 8 个内置 Bot；自定义岗位随 Bot 记录存库，启动时重注册。**实际**：内置 Bot 定义在代码里（`internal/bot/builtin.go`），不进 yaml；启动时重注册**未接线**。
 - `bot.RoleFor(spec)` 合成角色并注册：`bot_chatter` 底座 + 岗位只读工具。
 - `agent.CreateRequest` 增 `BotID`；私聊会话取合成角色为顶层角色，人格注入 = soul → Bot persona → 用户画像；一条私聊按 `(owner, bot_id)` 唯一。
 - 私聊上下文用热驻槽机制管挂起 / 唤醒（预研 S7）。
@@ -756,6 +834,8 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 2 — 大群 + 总管 + 工单 + 问答面（约 4–5 周）
 
+> **进度（2026-12-02）**：只有后端地基，**端到端链路未通**。**已做**：`internal/ticket`（12 态状态机、迁移表穷举单测）、三表（`migrations/024_tickets.sql`）、Core（状态 / 深度 / 提问次数校验 + CAS）、Executor（到 `DispatchBoundTask`，Worker 带 `task_id = ticket_id`）、Gate 的判定规则、10 个工单工具（`internal/superagent/tickets_tool.go`）、总管的角色 / 工具白名单 / 提示词、群的后端（两张表、9 个端点、派工时的群边界校验）。**未做**：总管运行时（没有任何代码把它作为顶层角色启动）、【工单索引】【成员名册】尾部注入、`threads.go`、`outbox.go` 与结果回投、`attention_items`、「讨论中」接线、触限续跑、私聊派活、树 ↔ 工单对账、消息表 `thread_id`、`close_ticket`、Core 的 Mandate / 预算 / Bot 并发上限校验、Gate 接线、全部前端。**另**：工单到真 `Dispatcher` 的派发从未实跑（测试用的是假 Dispatcher），读代码已见三处预计会被拦（`bot:*` 角色未注册、调用方类型、目标的 `Parents`），见后续执行计划的批次 B0。验收 9 条里只有第 1、9 条可判通过。
+
 目标：大群成为可用的入口；总管拆单派活；Bot 在工单线程里执行，能被你和其他 Bot 边干边问；私聊可派活；工单一等公民、跨重启。开发分支上用临时开关与旧首页并存（只为调试，不是产品功能）。
 
 后端：
@@ -768,13 +848,13 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
   - `threads.go` —— 工单线程：消息带 `thread_id`；顶层流过滤；线程内发言直通 Worker；被 @ 的 Bot 入线程作答（在跑则在工单上下文答，空闲则在对话上下文答）。
   - `gate.go` —— 消息落点规则（§2.5）。
   - `outbox.go` —— Outbox 表 + 启动重放。
-- 新工具 `domain/tool/ticket_tools.go`：`open_ticket`、`assign_ticket`、`update_ticket`、`list_tickets`、`read_ticket`、`message_bot`、`ask_bot`、`close_ticket`。
+- 新工具（**实际**在 `internal/superagent/tickets_tool.go`）：`create_ticket`、`assign_ticket`、`update_ticket`、`list_tickets`、`get_ticket`、`send_message`（承担 `message_bot` / `ask_bot`）；另加 `split_ticket`、`reroll_ticket`、`answer_ticket`、`forward_ticket`、`list_bots`。**`close_ticket` 未建。**
 - 线程"讨论中"：执行模式轴判为"只回答"时由 Core 置 `discussing`，写与执行工具被硬门挡住；你说继续恢复。
 - Worker 触限走"父决策续跑"（技术逻辑 24 的方案）：只暂停该 Worker，向总管投决策请求。
 - `attention_items` 表与问答卡的最小接线（沿用 `ask_user` 钩子；本阶段先原样透传，P3 再上台阶与限额）。
 - 私聊派活：`open_ticket`（负责人限自己）→ 结果卡回私聊。
 - 树 ↔ 工单对账：Core 写工单，树节点是执行视图；启动与定时 reconcile。
-- 数据：`migrations/021_tickets.sql`（`tickets`、`ticket_events`、`attention_items`、`outbox`、消息表 `thread_id` 列）。
+- 数据：`migrations/024_tickets.sql`（**实际编号**；已建 `tickets`、`ticket_events`、`ticket_attempts`，群归属见 `025_bot_groups.sql`）。**未建**：`attention_items`、`outbox`、消息表 `thread_id` 列。
 
 前端：
 
@@ -798,6 +878,8 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 3 — 记忆 + 提问机制（约 2–3 周）
 
+> **进度（2026-12-02）**：未开始。提前落了一块：`store.ProjectKeyForDir`（群与工单在用）是简化版——向上找 `.git` **目录**、不做路径规范化；linked worktree 归并不了，与既有 `NormalizeProjectKey` 口径不一致。本阶段按附录 C.3 重做。
+
 - 项目键改 git 根：`ProjectKeyFor`（复用 `worktree.go` 的 `gitOut`）+ 缓存 + linked worktree 归并；启动幂等迁移存量键；项目级文件改在仓库根找。
 - 决策账本增 `project_key / ticket_id` 并按项目注入（§5.8）。
 - `memory.go`：开工装配（§2.7）与收尾结算；把工单的 `project_key` 作为记忆作用域上下文传下去（现状取的是会话当前目录）。
@@ -819,6 +901,8 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 4 — 事件驱动：Trigger / 直通 / Outbox（约 2 周）
 
+> **进度（2026-12-02）**：未开始。
+
 - `triggers` 登记（去重键保证重启不重放）。
 - Source 适配器：大群消息、私聊消息、`internal/goal` 提醒、`internal/dag` 定时任务（顺手修"只跑首波"）、Bot 例行任务（P6 接入）。
 - Gate 全量规则（鉴权、去重、Fast Path、Slow Path）。
@@ -831,6 +915,8 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 5 — 注意力漏斗 + 验收闭环 + 工作台（约 2 周）
 
+> **进度（2026-12-02）**：未开始。已有的一块：执行器收尾必经 `pending_acceptance`（`Executor.FinishAttempt`），但验收 Bot、accept / return 接口与收件箱都没建。
+
 - `attention_items` 扩展：验收 needs_review、预算耗尽、失败、watchdog 卡死。
 - 收件箱 + `/inbox`：按工单分组、去重折叠、批量答复；通知只对**新增项**触发。
 - 验收闭环：`pending_acceptance` 为必经状态；验收 Bot 每次全新上下文；证据走现有机器校验闸门 + `team.VerificationPolicy`；你可 accept / return / reject。
@@ -841,11 +927,15 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ### Phase 6 — 例行任务、主动性灰度、可选增强（约 2 周）
 
+> **进度（2026-12-02）**：未开始。
+
 - 例行任务：`bots.routines` → DAG → Trigger。
 - 主动性灰度：策略表（版本化）；新规则默认 shadow，逐条放行，接单必须引用触发原文为证据。
 - 可选：独立巡检会话（Watchdog）；长命令异步 `start/stop`（全双工）；工单卡用界面部件自渲染。
 
 ### Phase 7 — 删除旧路径、清存量、文档收口（约 1–2 周）
+
+> **进度（2026-12-02）**：未开始。门禁所需的冻结任务集基线尚未采集（见 Phase 0 的 0.2）。
 
 **切换门禁**（§9.2）达标后：
 
@@ -942,7 +1032,11 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 
 ## 13. 待确认问题
 
-暂无。前三轮提出的待确认事项已全部关闭，结论记在 §3。
+v0.7 重新打开三项，都由「多个群」引出；前六轮的事项已全部关闭，结论记在 §3。
+
+1. **顶层流 @ 某 Bot 派活，要不要跳过总管直接开工单。** 现行规则仍是「总管开单并指定该 Bot」（§2.5 规则 2）。改成 Fast Path 的好处是零模型调用、零选人误判；代价是绕过总管的拆单与合并提问，一句话里既有 @ 又有不带 @ 的活时要分两条路处理。建议放到 Phase 4 作为 Fast Path 的一条规则，Phase 2 先不做。
+2. **要不要「新建目录并建群」的入口。** 群目录必须已存在（D21）。可以给一个由人点名绝对路径的按钮：代码只做 `mkdir`，不 `git init`、不猜路径——目录仍是人定的，不违反 D21。建议给。
+3. **私聊派的活，进不进群总管的【工单索引】。** v0.6 是「进总管的索引、不刷顶层流」。多群之后总管不止一个，而私聊的工单没有 `group_id`：要么只进工作台，要么进「目录能罩住它的那些群」的总管索引（只读）。建议只进工作台，简单且不打扰。
 
 ---
 
@@ -1067,3 +1161,53 @@ internal/superagent   router.go · core.go · gate.go · outbox.go · executor.g
 | S5 | 决策账本按项目注入 | `session_decisions` 现有 `session_id/owner/axis/content/status/superseded_by`，**无 `project_key`**；预研需要两条相反路线用例，宜与 S2 一起做 |
 | S7 | Bot 对话上下文复用热驻槽 | 热驻槽现绑 `agentID` 且要求 `domain_hot_resident_enabled`；静态看可行但需实跑 |
 
+---
+
+## 附录 D：代码对照与进度核对（2026-12-02）
+
+本附录记录**代码已经是这样**的事实，供读 §4–§8 的草案时对上号。以路径 + 符号名为准。
+
+### D.1 命名对照
+
+| 本文（v0.6 草案） | 代码里的实际名字 | 位置 |
+|---|---|---|
+| 角色名 `superagent_router` | `bot_router`（`superagent.RouterRoleID`） | `config/roles.yaml`；`backend/internal/superagent/router.go` |
+| 提示词 `pkg/prompts/superagent_router.go` | 常量 `prompts.BotRouter` | `backend/pkg/prompts/fixed_roles.go` |
+| 工具 `open_ticket` / `read_ticket` | `create_ticket` / `get_ticket` | `backend/internal/superagent/tickets_tool.go` |
+| 工具 `message_bot` / `ask_bot` | 未单建；由既有 `send_message` 承担 | `config/roles.yaml` |
+| 工具 `close_ticket`、`review_plan`、`schedule_followup` | 未挂进总管白名单 | — |
+| （草案没有） | 另加了 `split_ticket`、`reroll_ticket`、`answer_ticket`、`forward_ticket`、`list_bots` | `tickets_tool.go` |
+| 工单列 `home_session_id` / `parent_ticket_id` / `assignee_bot_id` / `workdir` | `session_id` / `parent_id` / `bot_id` / `work_dir`（另有草案没有的 `group_id`） | `migrations/024_tickets.sql`、`025_bot_groups.sql` |
+| 迁移 `020_bots.sql` / `021_tickets.sql` | `023_bots.sql` / `024_tickets.sql`（群：`025_bot_groups.sql`） | `migrations/` |
+| 内置 Bot 种子 `config/bots.yaml` | 写在代码里 `internal/bot/builtin.go`（ID = `bot_<岗位>`） | — |
+| 派发尝试账复用 `team.AttemptStore` | 自建 `ticket_attempts`；派发侧的 `AttemptStore` 仍按同一个尝试号 `<ticket>-a<n>` 记账 | `migrations/024_tickets.sql` |
+| 包划分里的 `threads.go` / `memory.go` / `ask.go` | 未建 | — |
+
+### D.2 数据表落地对照
+
+| 草案 | 状态 | 说明 |
+|---|---|---|
+| 5.1 `bots` | 已建 | 草案里的 `routines`（P6）、`can_open_subticket`、`version` 未建；另有草案没有的 `description`、`enabled` |
+| 5.1b 群表（v0.7 新增） | 已建 | `bot_groups`、`bot_group_members` |
+| 5.2 `session_history` 增列 | 未建 | 现表没有 `owner` / `kind` / `bot_id` |
+| 5.3 `tickets` | 已建（缺 10 列） | 见 §5.3 的落地情况 |
+| 5.4 `ticket_events` | 已建 | 列名与草案略有出入：`from_status` / `to_status` / `actor_type` / `actor_id` / `detail_json` |
+| 5.5 `attention_items` | 未建 | — |
+| 5.6 `outbox` | 未建 | — |
+| 5.7 `triggers` / `thread_subscriptions` | 未建 | — |
+| 5.8 决策账本按项目记 | 未建 | `session_decisions` 仍无 `project_key` |
+| 5.9 消息表 `thread_id` / `owner` | 未建 | — |
+
+### D.3 已知的「写了但没生效」（2026-12-02 核对）
+
+前三项都在关键路径上，处理见[后续执行计划](计划_SuperAgent后续执行计划.md)的批次 A、B。它们都是**读代码的推断**，没有实跑证据——实跑是后续执行计划批次 B0 的第一件事。
+
+| 项 | 现象 | 处理 |
+|---|---|---|
+| `BotSpec.RoleFor` / `RuntimeRoleID` | `Executor.Run` 派发的目标角色是 `bot:<BotID>`，而合成这些角色的 `RoleFor` 没有调用方——注册表里没有 `bot:*` 角色。用真 Dispatcher 派工预计会失败；测试是绿的只因为用的是假 Dispatcher | 批次 A1、B0 |
+| `superagent.RouterDefinition()` 与总管工具面断言 | 运行时角色来自 `roles.yaml`；`RouterDefinition()` 生产里无人调用，且 `type` 与 yaml 不一致（代码 `dynamic`、yaml `fixed`）。「总管无执行工具」的断言只检查代码里的 `RouterTools`，yaml 的 `bot_router.tools` 没人对拍 | 批次 A2 |
+| 派发时的调用权限 | `DispatchBoundTask` 最终走 `dispatchOne`，后者用 `CanCall(父角色, 目标角色)` 校验。`CanCall` 有四条规则，预计会拦两道：调用方必须是 Meta 或 Domain 类型（总管是 `fixed`）；目标的 `Parents` 非空时调用方必须在其中（`RoleFor` 继承基础角色的 `Parents`，侦察员、速修手声明的是 `[meta, domain]`，里面没有总管） | 批次 A1、B0 |
+| `superagent.Gate` | 判定规则与测试齐全，生产代码零调用 | 批次 B5 接线 |
+| `store.ProjectKeyForDir` | 简化版，不满足附录 C.3（linked worktree 未归并、未规范化） | 批次 A4 补规范化；Phase 3 重做 |
+| `role_tool_gate` 的「默认开启」 | 代码默认值是 `false`（`internal/config/config.go`），靠 `config/config.yaml` 显式设为 `true`；附录 C.2 与 `router.go` 注释里「已是默认值」的说法不准确 | 批次 A3 |
+| `migrations/024_tickets.sql` 头注释 | 写着「会话级联删除时纳入 `sessionScopedTables` 清单」，实际清单里没有工单表。工单比会话长命，这样才是对的——注释是错的 | 批次 A5 |
