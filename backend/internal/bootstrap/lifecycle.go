@@ -101,7 +101,7 @@ type knowledgeArchiver interface {
 }
 
 // cleanOldToolOutputs 清理工作目录下超过保留期的工具输出落盘文件
-//（<workDir>/.bma/tool_outputs，react_agent 超限全文落盘产物）。
+// （<workDir>/.bma/tool_outputs，react_agent 超限全文落盘产物）。
 // days<=0 或目录不存在时 no-op；返回删除的文件数。
 func cleanOldToolOutputs(workDir string, days int) int {
 	if days <= 0 || workDir == "" {

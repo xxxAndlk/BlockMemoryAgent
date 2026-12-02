@@ -24,6 +24,7 @@ import (
 //   - 评估器 = ModelFactory.CallLightweightWithRetry（照 workflow/judge.go 模式）；
 //   - 唤醒 = ReactService.Send（运行中投邮箱 / 终态懒恢复续跑同一路径）；
 //   - 通知 = ReactService.NotifyUserSystemMessage（纯通告，不触发新回合）。
+//
 // 存储不可用时返回 nil（端点 503、工具未接线，会话行为不变）。
 func buildGoalManager(
 	cfg *config.Config,

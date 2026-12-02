@@ -51,7 +51,8 @@ func mergePreferences(ctx context.Context, factory *model.ModelFactory, view use
 		} else {
 			b.WriteString(strings.Join(lines, " | "))
 		}
-		b.WriteString("\n")	}
+		b.WriteString("\n")
+	}
 	if len(archive) > 0 {
 		b.WriteString("\n已归档的历史行（只读判据：与归档行矛盾的新增量直接丢弃；不得把归档行写回现行小节——它们是已被废止的内容）：\n")
 		for _, a := range archive {

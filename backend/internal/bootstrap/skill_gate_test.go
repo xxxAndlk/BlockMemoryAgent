@@ -111,7 +111,7 @@ func (f *fakeSkillStore) Embed(_ context.Context, _ string) ([]float32, error) {
 
 // ListColdEnabled 内存版冷淘汰候选：与 PG（store.ListColdEnabled）同规则——
 // tier1 use_count==0 且创建早于 now()-coldDays；tier2 use_count<=idleMaxUse 且最近使用
-//（从未使用按创建时间）早于 now()-idleDays；按 use_count、最近使用、创建升序取前 limit 个。
+// （从未使用按创建时间）早于 now()-idleDays；按 use_count、最近使用、创建升序取前 limit 个。
 func (f *fakeSkillStore) ListColdEnabled(_ context.Context, limit, coldDays, idleDays, idleMaxUse int) ([]*store.LearnedSkill, error) {
 	coldBefore := time.Now().AddDate(0, 0, -coldDays)
 	idleBefore := time.Now().AddDate(0, 0, -idleDays)

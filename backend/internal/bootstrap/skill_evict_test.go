@@ -131,7 +131,7 @@ func TestPersistDropsWhenAllHot(t *testing.T) {
 }
 
 // TestConsolidateColdEvictionFallback consolidate 兜底：LLM 方案空（无合并无归档）但池满
-//（50/50）且有冷技能 → Run 后最冷的被归档，summary 报"冷淘汰 1 个"。
+// （50/50）且有冷技能 → Run 后最冷的被归档，summary 报"冷淘汰 1 个"。
 func TestConsolidateColdEvictionFallback(t *testing.T) {
 	st := newFakeSkillStore()
 	for i := 0; i < 45; i++ {

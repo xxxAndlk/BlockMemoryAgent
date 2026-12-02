@@ -18,7 +18,7 @@ import (
 )
 
 // archiveColdSkills 确定性冷淘汰：挑最冷的 need 个 enabled 技能归档
-//（SetEnabled(false) + 技能池退池 + evolution_log kind=skill_evict），返回实际归档数。
+// （SetEnabled(false) + 技能池退池 + evolution_log kind=skill_evict），返回实际归档数。
 // 供两处复用：evolver 满库腾位、consolidate 每日兜底。归档=软删（文件保留可手工复活）。
 func archiveColdSkills(ctx context.Context, skills learnedSkillStoreOps, pool *skill.Pool, need, coldDays, idleDays, idleMaxUse int) int {
 	if skills == nil || need <= 0 {

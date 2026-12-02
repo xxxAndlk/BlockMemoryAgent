@@ -113,7 +113,7 @@ type memoryConsolidatePlan struct {
 }
 
 // Run 执行一轮整理，返回人类可读摘要（跳过原因也在此）。manual=true 时忽略阈值
-//（手动端点触发）；自动（每日 tick）时低于阈值直接跳过。
+// （手动端点触发）；自动（每日 tick）时低于阈值直接跳过。
 func (c *memoryConsolidator) Run(ctx context.Context, manual bool) (string, error) {
 	if c == nil || c.mem == nil || c.factory == nil {
 		return "", fmt.Errorf("memory consolidator not wired")
@@ -334,7 +334,7 @@ func (c *memoryConsolidator) appendLog(ctx context.Context, kind, target, summar
 
 // judgeMemoryDuplicate 合并前逐来源复核（对齐技能库 judgeDuplicateMerge）：轻量模型
 // 判断两条块记忆是否同一事实的近重复。调用失败返回 error，调用方保守按重复处理
-//（维持合并，与技能库整理同档策略）。
+// （维持合并，与技能库整理同档策略）。
 func judgeMemoryDuplicate(ctx context.Context, factory *model.ModelFactory, keep, src *types.KnowledgeRecord) (duplicateJudgeResult, error) {
 	if factory == nil {
 		return duplicateJudgeResult{}, fmt.Errorf("memory judge not wired")

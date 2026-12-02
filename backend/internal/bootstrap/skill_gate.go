@@ -184,7 +184,7 @@ func parseDuplicateJudge(resp string) (duplicateJudgeResult, error) {
 // ---- B3 合并渲染辅助 ----
 
 // parseSkillSections 从渲染后的技能文件正文解析 步骤/坑点/验证 三段
-//（近重复合并时把新技能的条目 union 进保留者正文；合并自 consolidate 的小节标题按
+// （近重复合并时把新技能的条目 union 进保留者正文；合并自 consolidate 的小节标题按
 // "## " 边界天然跳过，保守不解析）。剥行首序号/符号，与 renderLearnedSkillMD 对齐。
 func parseSkillSections(body string) (steps, pitfalls []string, verify string) {
 	section := ""

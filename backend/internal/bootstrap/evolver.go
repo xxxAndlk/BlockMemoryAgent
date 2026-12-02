@@ -165,11 +165,11 @@ func parseEvolveOutput(resp string) (*agent.EvolveOutput, error) {
 }
 
 // skillUpdateDistance 同名判定：when_to_use+title 向量 cosine 距离 <= 该值走更新
-//（设计 §6.4；对应相似度 >= 0.75——技能身份匹配要求高于块记忆召回阈值）。
+// （设计 §6.4；对应相似度 >= 0.75——技能身份匹配要求高于块记忆召回阈值）。
 const skillUpdateDistance = 0.25
 
 // skillRecallDistance 召回阈值：goal/task 与技能向量 cosine 距离 <= 该值才提示
-//（设计 §6.5 相似度阈值过滤；对应相似度 >= 0.6——比同名判定宽，宁多提示一行）。
+// （设计 §6.5 相似度阈值过滤；对应相似度 >= 0.6——比同名判定宽，宁多提示一行）。
 const skillRecallDistance = 0.4
 
 // skillNearDupDistance 近重复预检阈值（B3）：cosine ≥0.9（距离 ≤0.1）的异名候选进 judge 确认。
@@ -242,7 +242,7 @@ func (s *learnedSkillSink) persist(ctx context.Context, sessionID string, skills
 
 // persistOne 单个技能 create-or-update（设计 §6.4）：
 // 校验 name/title/when_to_use（缺即丢弃记日志）→ 生成召回向量 → 相似度超阈值更新既有技能
-//（保留 use_count/enabled，刷新 title/when_to_use/内容/updated_at）→ 否则新建并注册进技能池。
+// （保留 use_count/enabled，刷新 title/when_to_use/内容/updated_at）→ 否则新建并注册进技能池。
 func (s *learnedSkillSink) persistOne(ctx context.Context, sessionID string, sk agent.EvolvedSkill, outcome string) error {
 	title := strings.TrimSpace(sk.Title)
 	whenToUse := strings.TrimSpace(sk.WhenToUse)
@@ -571,7 +571,7 @@ func parseLearnedSkillFile(path string) (*types.Skill, error) {
 }
 
 // reconcileLearnedSkills 启动重扫：skills_learned/ 目录与 learned_skills PG 互相修复
-//（设计 §9：文件在 PG 无记录则补注册；PG enabled 但文件缺失则标记禁用），
+// （设计 §9：文件在 PG 无记录则补注册；PG enabled 但文件缺失则标记禁用），
 // enabled 且文件在的注册进共享技能池（渐进披露）。
 func reconcileLearnedSkills(ctx context.Context, skills *store.LearnedSkillStore, dir string, pool *skill.Pool) {
 	if skills == nil {

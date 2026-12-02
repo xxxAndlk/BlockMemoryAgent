@@ -75,7 +75,7 @@ type consolidatePlan struct {
 }
 
 // Run 执行一轮整理，返回人类可读摘要（跳过原因也在此）。manual=true 时忽略阈值
-//（手动端点触发）；自动（每日 tick）时低于阈值直接跳过。
+// （手动端点触发）；自动（每日 tick）时低于阈值直接跳过。
 func (c *skillConsolidator) Run(ctx context.Context, manual bool) (string, error) {
 	if c == nil || c.skills == nil || (c.factory == nil && c.callLLM == nil) {
 		return "", fmt.Errorf("skill consolidator not wired")

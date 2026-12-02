@@ -212,7 +212,7 @@ func TestMemoryConsolidatorMergeJudgeVeto(t *testing.T) {
 }
 
 // TestMemoryConsolidatorMergeJudgeAllRejected 全部来源被 judge 拒并：整组放弃
-//（keep 零副作用——不重写、不归档）。
+// （keep 零副作用——不重写、不归档）。
 func TestMemoryConsolidatorMergeJudgeAllRejected(t *testing.T) {
 	recs := []*types.KnowledgeRecord{memRec(1, "保留者", 1), memRec(2, "被拒来源", 1)}
 	fake := newFakeMemoryStore(recs...)
