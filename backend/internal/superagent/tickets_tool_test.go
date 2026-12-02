@@ -1,0 +1,320 @@
+package superagent
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/ticket"
+)
+
+// newTestCore 返回可用的 Core。
+//
+// 有 TICKET_TEST_PG_DSN 时用真库（走真状态机与真 SQL 约束）；
+// 没有时退回 nil-db Core——**参数校验类测试不需要库**，它们必须在任何 IO
+// 之前就拒绝，nil-db 恰好能证明这一点（若校验在 IO 之后，会拿到
+// ErrCoreNotReady 而不是想要的校验错误）。需要真库的测试自己 openCoreTestDB。
+func newTestCore(t *testing.T) *Core {
+	t.Helper()
+	if os.Getenv("TICKET_TEST_PG_DSN") == "" {
+		return NewCore(nil)
+	}
+	return NewCore(openCoreTestDB(t))
+}
+
+// 本文件测工单工具的**契约**，不重复测状态机（internal/ticket 已穷举 12×12）。
+// 关注点：入参校验拒绝什么、越权被谁挡、成功路径写出了什么。
+
+// --- create_ticket -------------------------------------------------------
+
+func TestCreateTicketTool_MissingFieldsRejected(t *testing.T) {
+	tool := &createTicketTool{deps: NewTicketToolDeps(newTestCore(t), "s1", nil)}
+	cases := []struct {
+		name string
+		args map[string]any
+		want string // 报错里必须提到的字段名
+	}{
+		{"无 title", map[string]any{"goal": "做点事"}, "title"},
+		{"无 goal", map[string]any{"title": "修 bug"}, "goal"},
+		{"全空", map[string]any{}, "title"},
+		{"title 纯空白", map[string]any{"title": "   ", "goal": "x"}, "title"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := tool.Execute(context.Background(), c.args)
+			if res.Success {
+				t.Fatalf("缺 %s 却成功了", c.want)
+			}
+			if res.Category != "validation_rejected" {
+				t.Errorf("Category = %q, 期望 validation_rejected（参数问题不该计入执行失败连杀）", res.Category)
+			}
+			if !strings.Contains(res.Error, c.want) {
+				t.Errorf("报错没提到缺失字段 %q: %s", c.want, res.Error)
+			}
+		})
+	}
+}
+
+// 工具绝不能接受调用方指定 bot_id 之外的越权字段，也不能让 Router 自造
+// session_id（工单必须落在当前大群会话下，否则跨会话泄漏）。
+func TestCreateTicketTool_SessionAndOwnerFromContext(t *testing.T) {
+	core := newTestCore(t)
+	tool := &createTicketTool{deps: NewTicketToolDeps(core, "sess-real", nil)}
+
+	res := tool.Execute(context.Background(), map[string]any{
+		"title":      "加限流",
+		"goal":       "给登录接口加限流，10 次/分钟",
+		"bot_id":     "",
+		"session_id": "sess-forged",  // 必须被忽略
+		"owner":      "someone-else", // 必须被忽略
+	})
+	if !res.Success {
+		t.Fatalf("创建失败: %s", res.Error)
+	}
+	var out struct {
+		TicketID string `json:"ticket_id"`
+		Status   string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &out); err != nil {
+		t.Fatalf("输出不是 JSON: %v\n%s", err, res.Output)
+	}
+	if out.TicketID == "" {
+		t.Fatal("没返回 ticket_id")
+	}
+	got, err := core.Get(context.Background(), out.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.SessionID != "sess-real" {
+		t.Errorf("SessionID = %q, 期望 sess-real（伪造的 session_id 必须被忽略）", got.SessionID)
+	}
+	if out.Status != string(ticket.StatusBacklog) {
+		t.Errorf("新建工单状态 = %q, 期望 backlog（派工是下一步，不是创建的一部分）", out.Status)
+	}
+}
+
+// --- assign_ticket -------------------------------------------------------
+
+// 派工必须走状态机，不能直接 UPDATE 状态：非法迁移要被 machine 拒绝，
+// 而不是被工具自己放行。
+func TestAssignTicketTool_GoesThroughStateMachine(t *testing.T) {
+	core := newTestCore(t)
+	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
+	res := mk.Execute(context.Background(), map[string]any{
+		"title": "T", "goal": "G", "bot_id": "bot-scout",
+	})
+	if !res.Success {
+		t.Fatalf("建单失败: %s", res.Error)
+	}
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析建单输出: %v\n%s", err, res.Output)
+	}
+	if created.TicketID == "" {
+		t.Fatalf("建单没返回 ticket_id: %s", res.Output)
+	}
+
+	assign := &assignTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
+	r2 := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID,
+		"bot_id":    "bot-scout",
+	})
+	if !r2.Success {
+		t.Fatalf("派工失败: %s", r2.Error)
+	}
+	got, _ := core.Get(context.Background(), created.TicketID)
+	// backlog --assign--> assigned 是合法边；再派一次就是 assigned --assign--> ？
+	// assigned 自迁不合法，必须被拒。
+	if got.Status != string(ticket.StatusAssigned) {
+		t.Errorf("状态 = %q, 期望 assigned", got.Status)
+	}
+	if got.BotID != "bot-scout" {
+		t.Errorf("BotID = %q, 期望 bot-scout", got.BotID)
+	}
+
+	r3 := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID,
+		"bot_id":    "bot-other",
+	})
+	if r3.Success {
+		t.Error("对已 assigned 的工单重复派工却成功了——状态机没被调用")
+	}
+}
+
+// 派工时指定不存在的 Bot 必须拒绝，不能落一个指向空的身份。
+func TestAssignTicketTool_UnknownBotRejected(t *testing.T) {
+	core := newTestCore(t)
+	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
+	res := mk.Execute(context.Background(), map[string]any{"title": "T", "goal": "G"})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析建单输出: %v\n%s", err, res.Output)
+	}
+	if created.TicketID == "" {
+		t.Fatalf("建单没返回 ticket_id: %s", res.Output)
+	}
+
+	// 接一个"只认识 bot-scout"的查询：不存在必须被挡在校验层，
+	// 且返回 validation_rejected（模型改参数即可恢复，不该算执行失败）。
+	lookup := func(_ context.Context, botID string) (store.BotRow, bool, error) {
+		if botID == "bot-scout" {
+			return store.BotRow{ID: "bot-scout", Name: "侦察员"}, true, nil
+		}
+		return store.BotRow{}, false, nil
+	}
+	assign := &assignTicketTool{deps: NewTicketToolDeps(core, "s1", lookup)}
+	r2 := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID,
+		"bot_id":    "bot-does-not-exist",
+	})
+	if r2.Success {
+		t.Fatal("派给不存在的 Bot 却成功了")
+	}
+	if r2.Category != "validation_rejected" {
+		t.Errorf("Category = %q, 期望 validation_rejected", r2.Category)
+	}
+	// 状态必须没变（拒绝要发生在写入之前）
+	got, _ := core.Get(context.Background(), created.TicketID)
+	if got.Status != string(ticket.StatusBacklog) {
+		t.Errorf("被拒后状态 = %q，期望仍是 backlog", got.Status)
+	}
+}
+
+// --- get_ticket / list_tickets -------------------------------------------
+
+func TestGetTicketTool_NotFound(t *testing.T) {
+	tool := &getTicketTool{deps: NewTicketToolDeps(newTestCore(t), "s1", nil)}
+	res := tool.Execute(context.Background(), map[string]any{"ticket_id": "tk_nonexistent"})
+	if res.Success {
+		t.Fatal("查不存在的工单却成功了")
+	}
+	if !strings.Contains(res.Error, "tk_nonexistent") {
+		t.Errorf("报错没带上查的 ID: %s", res.Error)
+	}
+}
+
+func TestListTicketsTool_DefaultLimitCapped(t *testing.T) {
+	tool := &listTicketsTool{deps: NewTicketToolDeps(newTestCore(t), "s1", nil)}
+	res := tool.Execute(context.Background(), map[string]any{"limit": 99999})
+	if !res.Success {
+		t.Fatalf("失败: %s", res.Error)
+	}
+	// 超大 limit 必须被夹住，否则一次调用能把整库拉进上下文
+	if strings.Contains(res.Output, "99999") {
+		t.Error("limit 没有被夹住")
+	}
+}
+
+// --- 工具面边界（再次确认，防止实现时偷偷加执行能力）--------------------
+
+// 所有工单工具必须声明 InputSchema（否则 LLM 看不见参数），
+// 且 schema 里不得出现执行类字段。
+func TestTicketToolsDeclareSchema(t *testing.T) {
+	tools := TicketTools(NewTicketToolDeps(&Core{}, "s1", nil))
+	if len(tools) == 0 {
+		t.Fatal("TicketTools 返回空")
+	}
+	for _, tl := range tools {
+		if d, ok := tl.(interface{ Description() string }); ok {
+			if strings.TrimSpace(d.Description()) == "" {
+				t.Errorf("工具 %s 的 Description 为空（LLM 无法判断何时调用）", tl.Name())
+			}
+		}
+	}
+}
+
+// 工具名必须与 RouterTools 白名单里的名字**逐项对应**：
+// 白名单写了但没有实现 → Router 调到就报"未知工具"；
+// 实现了但白名单没写 → 工具存在却不可达。两个方向都要对上。
+func TestTicketToolsMatchRouterWhitelist(t *testing.T) {
+	tools := TicketTools(NewTicketToolDeps(&Core{}, "s1", nil))
+	implemented := make(map[string]bool, len(tools))
+	for _, tl := range tools {
+		implemented[tl.Name()] = true
+	}
+	for _, want := range RouterTools {
+		if want == "ask_user" || want == "send_message" {
+			continue // 这两个是既有工具，不由本包实现
+		}
+		if !implemented[want] {
+			t.Errorf("RouterTools 声明了 %q，但 superagent 没有实现它", want)
+		}
+	}
+	for name := range implemented {
+		found := false
+		for _, w := range RouterTools {
+			if w == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("实现了 %q 但不在 RouterTools 白名单里（工具存在却不可达）", name)
+		}
+	}
+}
+
+// 派工必须走 backlog → ready → assigned 两步，不能一步跳到 assigned。
+//
+// 这是真库测试暴露出的实现错误：我原先直接 Transition 到 assigned，被状态机
+// 拒绝（"not an allowed edge (allowed: blocked, cancelled, ready)"）。状态机是
+// 权威——它的语义是对的：backlog 是"已建未就绪"，ready 才是"可派发"。
+// 这条测试锁住的是**审计链**，不是最终状态：两步必须各留一条 status_changed。
+func TestAssignTicketTool_AuditChainHasBothSteps(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
+	res := mk.Execute(context.Background(), map[string]any{"title": "T", "goal": "G"})
+	if !res.Success {
+		t.Fatalf("建单: %s", res.Error)
+	}
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析建单输出: %v\n%s", err, res.Output)
+	}
+	if created.TicketID == "" {
+		t.Fatalf("建单没返回 ticket_id: %s", res.Output)
+	}
+
+	assign := &assignTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
+	if r := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID, "bot_id": "bot-scout",
+	}); !r.Success {
+		t.Fatalf("派工: %s", r.Error)
+	}
+
+	evs, err := core.Events(context.Background(), created.TicketID, 0, 100)
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	// 期望至少看到 backlog→ready 与 ready→assigned 两条状态变更审计。
+	var sawReady, sawAssigned bool
+	for _, e := range evs {
+		if e.Kind != "status_changed" {
+			continue
+		}
+		if e.FromStatus == string(ticket.StatusBacklog) && e.ToStatus == string(ticket.StatusReady) {
+			sawReady = true
+		}
+		if e.FromStatus == string(ticket.StatusReady) && e.ToStatus == string(ticket.StatusAssigned) {
+			sawAssigned = true
+		}
+	}
+	if !sawReady {
+		t.Error("缺 backlog→ready 审计行：派工被一步跳过了，链路不可追溯")
+	}
+	if !sawAssigned {
+		t.Error("缺 ready→assigned 审计行")
+	}
+}

@@ -1,0 +1,766 @@
+// tickets_tool.go 把工单能力暴露成 Router 可调用的工具。
+//
+// **为什么在 superagent 包内实现**：工具要开单/派工，天然需要 Core（唯一写入者）
+// 与状态机。若放到 internal/domain/tool，就得反向 import superagent——违反依赖规则
+// （domain 不得 import 上层控制面）。这里作为 Tool 接口的适配器实现，由 bootstrap
+// 注册进 Registry，依赖方向 correct：superagent → domain/tool（单向）。
+//
+// **这一层只做三件事**：参数校验 → 拼 Ticket → 交给 Core。状态迁移一律经
+// Core.Transition（内部走 ticket.Apply 的 12×12 表），工具**绝不**自己 UPDATE 状态。
+// 边界：工具不能指定 owner/session_id（从执行上下文取），不能让 Bot 自己派工
+// （机器层的发起方限制已挡，这里再挡一次入参）。
+package superagent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/blockmemory/agent/backend/internal/domain/tool"
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/ticket"
+)
+
+// TicketToolDeps 工单工具的共享依赖。
+//
+// BotLookup 用窄接口而非 *bot.Store：工具只需要"这个 Bot 存在吗"，
+// 不需要能列举/改 Bot。窄接口让"工具只能干这些"这件事在类型上就成立。
+// nil 时跳过存在性校验（**仅用于单测**——生产必须接线）。
+type TicketToolDeps struct {
+	Core      *Core
+	SessionID string
+	Owner     string
+	BotLookup func(ctx context.Context, botID string) (store.BotRow, bool, error)
+	// BotList 列举 Bot（list_bots 工具用）。nil 时该工具拒绝并提示未接线。
+	BotList func(ctx context.Context) ([]store.BotRow, error)
+}
+
+// NewTicketToolDeps 组装依赖。
+func NewTicketToolDeps(core *Core, sessionID string, lookup func(context.Context, string) (store.BotRow, bool, error)) *TicketToolDeps {
+	return &TicketToolDeps{Core: core, SessionID: sessionID, BotLookup: lookup}
+}
+
+// argString 取字符串参数（去空白）。缺失返回空串——由调用方决定是否必填。
+func argString(args map[string]any, key string) string {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// argInt 取整数参数（JSON 解出来的数字多为 float64）。缺失或非法返回 def。
+func argInt(args map[string]any, key string, def int) int {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+	}
+	return def
+}
+
+// requireCore 所有工具的第一行：Core 未接线时给出可读错误，
+// 而不是让 nil 指针 panic 到 ReAct 循环里。
+func requireCore(d *TicketToolDeps) error {
+	if d == nil || d.Core == nil {
+		return ErrCoreNotReady
+	}
+	return nil
+}
+
+// --- create_ticket -------------------------------------------------------
+
+type createTicketTool struct{ deps *TicketToolDeps }
+
+func (t *createTicketTool) Name() string      { return "create_ticket" }
+func (t *createTicketTool) Aliases() []string { return []string{"create_work_ticket"} }
+
+func (t *createTicketTool) Description() string {
+	return "开一张工单：把一个完整的任务交给一个 Bot 端到端做完。" +
+		"参数：title=一句话标题（让人不点开就知道是什么事）；goal=完整目标（现状+期望）；" +
+		"acceptance=可验证的验收判据（可空，不许编）；bot_id=接单的 Bot（可空，稍后 assign_ticket）；" +
+		"work_dir=工作目录；project_key=git 仓库根。只建单不派工，派工用 assign_ticket。"
+}
+
+func (t *createTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"title":       {Type: "string", Description: "一句话标题：能让人不点开就知道是什么事"},
+			"goal":        {Type: "string", Description: "完整目标：写清现状与期望，让接单的 Bot 不用再猜"},
+			"acceptance":  {Type: "string", Description: "可验证的验收判据（如「连发 10 次返回 429」）；说不清就留空"},
+			"bot_id":      {Type: "string", Description: "接单 Bot 的 id（可空，稍后派工）"},
+			"work_dir":    {Type: "string", Description: "工作目录（写边界 + 活动范围）"},
+			"project_key": {Type: "string", Description: "git 仓库根（记忆/决策作用域）"},
+		},
+		Required: []string{"title", "goal"},
+	}
+}
+
+func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	title := argString(args, "title")
+	goal := argString(args, "goal")
+	// 校验放在任何 IO 之前：参数问题立刻返回，不打数据库。
+	if title == "" {
+		return rejectResult(t.Name(), "title 不能为空：用一句话说清这张工单要做什么")
+	}
+	if goal == "" {
+		return rejectResult(t.Name(), "goal 不能为空：写清现状与期望，接单的 Bot 需要据此开工")
+	}
+	botID := argString(args, "bot_id")
+	if botID != "" {
+		if err := t.deps.checkBot(ctx, botID); err != nil {
+			return rejectResult(t.Name(), err.Error())
+		}
+	}
+
+	tk := ticket.Ticket{
+		Owner:      t.deps.Owner,
+		SessionID:  t.deps.SessionID,
+		Title:      title,
+		Goal:       goal,
+		Acceptance: argString(args, "acceptance"),
+		Status:     ticket.StatusBacklog,
+		BotID:      botID,
+		WorkDir:    argString(args, "work_dir"),
+		ProjectKey: argString(args, "project_key"),
+	}
+	row, err := t.deps.Core.CreateTicket(ctx, tk)
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id": row.ID,
+		"status":    string(row.Status),
+		"title":     row.Title,
+		"bot_id":    row.BotID,
+	})
+}
+
+// --- assign_ticket -------------------------------------------------------
+
+type assignTicketTool struct{ deps *TicketToolDeps }
+
+func (t *assignTicketTool) Name() string      { return "assign_ticket" }
+func (t *assignTicketTool) Aliases() []string { return []string{"dispatch_ticket"} }
+
+func (t *assignTicketTool) Description() string {
+	return "把工单派给一个 Bot 并开始执行（backlog→assigned）。" +
+		"参数：ticket_id=工单 id；bot_id=接单 Bot 的 id。" +
+		"一张工单只能交给一个 Bot 端到端做完，不要中途换人。"
+}
+
+func (t *assignTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id": {Type: "string", Description: "工单 id（tk_ 开头）"},
+			"bot_id":    {Type: "string", Description: "接单 Bot 的 id"},
+		},
+		Required: []string{"ticket_id", "bot_id"},
+	}
+}
+
+func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	ticketID := argString(args, "ticket_id")
+	botID := argString(args, "bot_id")
+	if ticketID == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	if botID == "" {
+		return rejectResult(t.Name(), "bot_id 不能为空：工单必须交给一个具体的 Bot")
+	}
+	// 先验 Bot 存在再动状态：反过来会留下"已 assigned 但指向空身份"的工单。
+	if err := t.deps.checkBot(ctx, botID); err != nil {
+		return rejectResult(t.Name(), err.Error())
+	}
+	// 派工是**两步**：backlog → ready → assigned。
+	// 状态机里没有 backlog → assigned 这条边（backlog 语义是"已建未就绪"，
+	// 依赖/预算未定；ready 才是"可派发"）。直接跳会报 illegal transition。
+	// 若工单已经在 ready（比如被返工退回 ready），第一步会因 src==dst 被跳过。
+	row, err := t.deps.Core.Get(ctx, ticketID)
+	if err != nil {
+		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", ticketID, err))
+	}
+	if row.Status == string(ticket.StatusBacklog) {
+		if row, err = t.deps.Core.Transition(ctx, TransitionRequest{
+			TicketID: ticketID,
+			To:       ticket.StatusReady,
+			Actor:    ticket.ActorRouter,
+			ActorID:  RouterRoleID,
+			Note:     "就绪，准备派工",
+		}); err != nil {
+			return failResult(t.Name(), err)
+		}
+	}
+	row, err = t.deps.Core.Transition(ctx, TransitionRequest{
+		TicketID: ticketID,
+		To:       ticket.StatusAssigned,
+		Actor:    ticket.ActorRouter,
+		ActorID:  RouterRoleID,
+		Note:     "派给 " + botID,
+		Detail:   map[string]any{"bot_id": botID},
+	})
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id":  row.ID,
+		"status":     string(row.Status),
+		"bot_id":     row.BotID,
+		"attempt_no": row.AttemptNo,
+	})
+}
+
+// --- get_ticket ----------------------------------------------------------
+
+type getTicketTool struct{ deps *TicketToolDeps }
+
+func (t *getTicketTool) Name() string      { return "get_ticket" }
+func (t *getTicketTool) Aliases() []string { return nil }
+
+func (t *getTicketTool) Description() string {
+	return "查一张工单的当前状态与详情。参数：ticket_id=工单 id；" +
+		"include_events=true 时附带最近的流转审计（谁在什么时候把它推到了什么状态）。"
+}
+
+func (t *getTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id":      {Type: "string", Description: "工单 id"},
+			"include_events": {Type: "boolean", Description: "是否附带流转审计"},
+		},
+		Required: []string{"ticket_id"},
+	}
+}
+
+func (t *getTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	row, err := t.deps.Core.Get(ctx, id)
+	if err != nil {
+		// 查无此物：明确带上查的 ID，便于模型自我纠正（不是"执行失败"）。
+		return rejectResult(t.Name(), fmt.Sprintf("没有找到工单 %s: %v", id, err))
+	}
+	out := map[string]any{
+		"ticket_id":   row.ID,
+		"title":       row.Title,
+		"goal":        row.Goal,
+		"acceptance":  row.Acceptance,
+		"status":      string(row.Status),
+		"bot_id":      row.BotID,
+		"work_dir":    row.WorkDir,
+		"project_key": row.ProjectKey,
+		"attempt_no":  row.AttemptNo,
+		"last_error":  row.LastError,
+	}
+	if b, ok := args["include_events"].(bool); ok && b {
+		evs, err := t.deps.Core.Events(ctx, id, 0, 50)
+		if err == nil {
+			out["events"] = evs
+		}
+	}
+	return okJSON(t.Name(), out)
+}
+
+// --- list_tickets --------------------------------------------------------
+
+type listTicketsTool struct{ deps *TicketToolDeps }
+
+func (t *listTicketsTool) Name() string      { return "list_tickets" }
+func (t *listTicketsTool) Aliases() []string { return nil }
+
+func (t *listTicketsTool) Description() string {
+	return "列出工单（默认只看当前会话，按状态/机器人过滤）。" +
+		"参数：status=按状态过滤；bot_id=按接单 Bot 过滤；limit=条数（默认 20，上限 100）。"
+}
+
+func (t *listTicketsTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"status": {Type: "string", Description: "按状态过滤（backlog/ready/assigned/running/…）"},
+			"bot_id": {Type: "string", Description: "按接单 Bot 过滤"},
+			"limit":  {Type: "integer", Description: "条数，默认 20，上限 100"},
+		},
+	}
+}
+
+func (t *listTicketsTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	// 上限 100：一次调用把整库拉进上下文会撑爆窗口。
+	limit := argInt(args, "limit", 20)
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	f := store.ListTicketsFilter{
+		SessionID: t.deps.SessionID,
+		BotID:     argString(args, "bot_id"),
+		Limit:     limit,
+	}
+	if st := argString(args, "status"); st != "" {
+		f.Statuses = []string{st}
+	}
+	rows, err := t.deps.Core.List(ctx, f)
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	items := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, map[string]any{
+			"ticket_id":  r.ID,
+			"title":      r.Title,
+			"status":     string(r.Status),
+			"bot_id":     r.BotID,
+			"attempt_no": r.AttemptNo,
+			"last_error": r.LastError,
+		})
+	}
+	return okJSON(t.Name(), map[string]any{"count": len(items), "tickets": items, "limit": limit})
+}
+
+// --- reroll_ticket -------------------------------------------------------
+
+type rerollTicketTool struct{ deps *TicketToolDeps }
+
+func (t *rerollTicketTool) Name() string      { return "reroll_ticket" }
+func (t *rerollTicketTool) Aliases() []string { return []string{"retry_ticket"} }
+
+func (t *rerollTicketTool) Description() string {
+	return "重开一张失败的工单（failed→ready，尝试次数 +1，旧尝试留档不删）。" +
+		"参数：ticket_id=工单 id；note=为什么重摇（写进审计，便于以后看配方哪错了）。" +
+		"只在用户明确要求重试、或失败原因已排除后调用——盲目重摇会重复烧一遍 token。"
+}
+
+func (t *rerollTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id": {Type: "string", Description: "工单 id"},
+			"note":      {Type: "string", Description: "重摇原因（进审计）"},
+		},
+		Required: []string{"ticket_id"},
+	}
+}
+
+func (t *rerollTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	row, err := t.deps.Core.Transition(ctx, TransitionRequest{
+		TicketID: id,
+		To:       ticket.StatusReady,
+		Actor:    ticket.ActorRouter,
+		ActorID:  RouterRoleID,
+		Note:     orDefault(argString(args, "note"), "重摇"),
+	})
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id":  row.ID,
+		"status":     string(row.Status),
+		"attempt_no": row.AttemptNo,
+	})
+}
+
+// --- update_ticket -------------------------------------------------------
+
+type updateTicketTool struct{ deps *TicketToolDeps }
+
+func (t *updateTicketTool) Name() string      { return "update_ticket" }
+func (t *updateTicketTool) Aliases() []string { return nil }
+
+func (t *updateTicketTool) Description() string {
+	return "补充/修正工单的 title、goal、acceptance、work_dir、project_key（只改传入的字段）。" +
+		"不派工、不改状态——改状态请用 assign_ticket/reroll_ticket。"
+}
+
+func (t *updateTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id":   {Type: "string", Description: "工单 id"},
+			"title":       {Type: "string", Description: "新的标题"},
+			"goal":        {Type: "string", Description: "新的目标"},
+			"acceptance":  {Type: "string", Description: "新的验收判据"},
+			"work_dir":    {Type: "string", Description: "新的工作目录"},
+			"project_key": {Type: "string", Description: "新的 git 仓库根"},
+		},
+		Required: []string{"ticket_id"},
+	}
+}
+
+func (t *updateTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	patch := map[string]any{}
+	for _, k := range []string{"title", "goal", "acceptance", "work_dir", "project_key"} {
+		if v := argString(args, k); v != "" {
+			patch[k] = v
+		}
+	}
+	if len(patch) == 0 {
+		return rejectResult(t.Name(), "没有任何要更新的字段：至少给 title/goal/acceptance/work_dir/project_key 之一")
+	}
+	if err := t.deps.Core.UpdateTicketFields(ctx, id, patch); err != nil {
+		return failResult(t.Name(), err)
+	}
+	row, err := t.deps.Core.Get(ctx, id)
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id": row.ID, "status": string(row.Status), "updated": patch,
+	})
+}
+
+// --- split_ticket --------------------------------------------------------
+
+type splitTicketTool struct{ deps *TicketToolDeps }
+
+func (t *splitTicketTool) Name() string      { return "split_ticket" }
+func (t *splitTicketTool) Aliases() []string { return []string{"create_subticket"} }
+
+func (t *splitTicketTool) Description() string {
+	return "把大任务拆成子工单：新建一张挂在父工单下的工单（depth+1，超过最大深度会被拒）。" +
+		"参数：parent_ticket_id=父工单；title/goal/acceptance/bot_id/work_dir 同 create_ticket。" +
+		"注意：一张工单仍只交给一个 Bot——拆单是为了并行/分工，不是为了中途换人。"
+}
+
+func (t *splitTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"parent_ticket_id": {Type: "string", Description: "父工单 id"},
+			"title":            {Type: "string", Description: "子工单标题"},
+			"goal":             {Type: "string", Description: "子工单目标"},
+			"acceptance":       {Type: "string", Description: "验收判据（可空）"},
+			"bot_id":           {Type: "string", Description: "接单 Bot（可空）"},
+			"work_dir":         {Type: "string", Description: "工作目录（默认继承父工单）"},
+		},
+		Required: []string{"parent_ticket_id", "title", "goal"},
+	}
+}
+
+func (t *splitTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	parentID := argString(args, "parent_ticket_id")
+	title := argString(args, "title")
+	goal := argString(args, "goal")
+	if parentID == "" {
+		return rejectResult(t.Name(), "parent_ticket_id 不能为空")
+	}
+	if title == "" {
+		return rejectResult(t.Name(), "title 不能为空")
+	}
+	if goal == "" {
+		return rejectResult(t.Name(), "goal 不能为空")
+	}
+	parent, err := t.deps.Core.Get(ctx, parentID)
+	if err != nil {
+		return rejectResult(t.Name(), fmt.Sprintf("父工单 %s 不存在: %v", parentID, err))
+	}
+	workDir := orDefault(argString(args, "work_dir"), parent.WorkDir)
+	tk := ticket.Ticket{
+		Owner:      t.deps.Owner,
+		SessionID:  t.deps.SessionID,
+		Title:      title,
+		Goal:       goal,
+		Acceptance: argString(args, "acceptance"),
+		Status:     ticket.StatusBacklog,
+		BotID:      argString(args, "bot_id"),
+		WorkDir:    workDir,
+		ProjectKey: parent.ProjectKey,
+		ParentID:   parentID,
+		Depth:      parent.Depth + 1,
+	}
+	if tk.BotID != "" {
+		if err := t.deps.checkBot(ctx, tk.BotID); err != nil {
+			return rejectResult(t.Name(), err.Error())
+		}
+	}
+	row, err := t.deps.Core.CreateTicket(ctx, tk)
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id": row.ID, "parent_id": parentID, "depth": row.Depth, "status": string(row.Status),
+	})
+}
+
+// --- answer_ticket -------------------------------------------------------
+
+type answerTicketTool struct{ deps *TicketToolDeps }
+
+func (t *answerTicketTool) Name() string      { return "answer_ticket" }
+func (t *answerTicketTool) Aliases() []string { return []string{"reply_ticket"} }
+
+func (t *answerTicketTool) Description() string {
+	return "答复工单里 Worker 的提问（waiting_human→running，Worker 继续干活）。" +
+		"参数：ticket_id=工单 id；answer=答复正文。" +
+		"只在用户已经明确答复之后调用——不要替用户编答案。"
+}
+
+func (t *answerTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id": {Type: "string", Description: "工单 id"},
+			"answer":    {Type: "string", Description: "答复正文"},
+		},
+		Required: []string{"ticket_id", "answer"},
+	}
+}
+
+func (t *answerTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	answer := argString(args, "answer")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	if answer == "" {
+		return rejectResult(t.Name(), "answer 不能为空")
+	}
+	row, err := t.deps.Core.Transition(ctx, TransitionRequest{
+		TicketID: id,
+		To:       ticket.StatusRunning,
+		Actor:    ticket.ActorHuman, // 答复属于人：Router 只转发用户的答复
+		ActorID:  "human",
+		Note:     "答复提问",
+		Detail:   map[string]any{"answer": answer},
+	})
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{"ticket_id": row.ID, "status": string(row.Status)})
+}
+
+// --- forward_ticket ------------------------------------------------------
+
+type forwardTicketTool struct{ deps *TicketToolDeps }
+
+func (t *forwardTicketTool) Name() string      { return "forward_ticket" }
+func (t *forwardTicketTool) Aliases() []string { return []string{"escalate_ticket"} }
+
+func (t *forwardTicketTool) Description() string {
+	return "把待验收的工单转交人工验收（pending_acceptance→done 需人来定，这里只做标记）。" +
+		"参数：ticket_id=工单 id；to=转交对象（human）；note=说明。" +
+		"注意：验收通过与否是人的判断，Router 不得自行 done。"
+}
+
+func (t *forwardTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id": {Type: "string", Description: "工单 id"},
+			"note":      {Type: "string", Description: "转交说明"},
+		},
+		Required: []string{"ticket_id"},
+	}
+}
+
+func (t *forwardTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	row, err := t.deps.Core.Get(ctx, id)
+	if err != nil {
+		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", id, err))
+	}
+	// 转交是"提醒人来验收"，不改状态——验收动作本身必须由人触发。
+	if err := t.deps.Core.AppendEvent(ctx, store.TicketEventRow{
+		TicketID:  id,
+		Owner:     t.deps.Owner,
+		Kind:      "forwarded",
+		ActorType: string(ticket.ActorRouter),
+		ActorID:   RouterRoleID,
+		Detail:    json.RawMessage(mustJSON(map[string]any{"note": orDefault(argString(args, "note"), "转交人工验收")})),
+	}); err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id": row.ID, "status": string(row.Status), "forwarded_to": "human",
+	})
+}
+
+// --- list_bots -----------------------------------------------------------
+
+type listBotsTool struct{ deps *TicketToolDeps }
+
+func (t *listBotsTool) Name() string      { return "list_bots" }
+func (t *listBotsTool) Aliases() []string { return nil }
+
+func (t *listBotsTool) Description() string {
+	return "列出当前可用的 Bot（id / 名称 / 擅长什么）。派工前用它确认 Bot 存在与其能力描述，" +
+		"不要凭记忆拼 id。参数：enabled_only=只看已启用的（默认 true）。"
+}
+
+func (t *listBotsTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"enabled_only": {Type: "boolean", Description: "只看已启用的 Bot（默认 true）"},
+		},
+	}
+}
+
+func (t *listBotsTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if t.deps == nil || t.deps.BotList == nil {
+		return rejectResult(t.Name(), "Bot 名录未接线")
+	}
+	bots, err := t.deps.BotList(ctx)
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	onlyEnabled := true
+	if v, ok := args["enabled_only"].(bool); ok {
+		onlyEnabled = v
+	}
+	items := make([]map[string]any, 0, len(bots))
+	for _, b := range bots {
+		if onlyEnabled && !b.Enabled {
+			continue
+		}
+		items = append(items, map[string]any{
+			"bot_id":      b.ID,
+			"name":        b.Name,
+			"description": b.Description,
+			"builtin":     b.Builtin,
+		})
+	}
+	return okJSON(t.Name(), map[string]any{"count": len(items), "bots": items})
+}
+
+// orDefault 空串回退默认值。
+func orDefault(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+// --- 工具集装配 ----------------------------------------------------------
+
+// TicketTools 返回本批实现的工单工具（bootstrap 注册进 Registry 用）。
+//
+// 只返回本批真正实现的；RouterTools 里另有 split_ticket/update_ticket/
+// reroll_ticket/ask_user/answer_ticket/forward_ticket/list_bots/send_message
+// 待后续批次。TestTicketToolsMatchRouterWhitelist 会盯住这个缺口。
+func TicketTools(d *TicketToolDeps) []tool.Tool {
+	return []tool.Tool{
+		&createTicketTool{deps: d},
+		&assignTicketTool{deps: d},
+		&getTicketTool{deps: d},
+		&listTicketsTool{deps: d},
+		&updateTicketTool{deps: d},
+		&splitTicketTool{deps: d},
+		&rerollTicketTool{deps: d},
+		&answerTicketTool{deps: d},
+		&forwardTicketTool{deps: d},
+		&listBotsTool{deps: d},
+	}
+}
+
+// checkBot 校验 Bot 存在。lookup 未接线时跳过（单测路径），
+// 生产由 bootstrap 注入 bot.Store 查询。
+func (d *TicketToolDeps) checkBot(ctx context.Context, botID string) error {
+	if d.BotLookup == nil {
+		return nil
+	}
+	_, ok, err := d.BotLookup(ctx, botID)
+	if err != nil {
+		return fmt.Errorf("查 Bot %s 失败: %w", botID, err)
+	}
+	if !ok {
+		return fmt.Errorf("没有 id 为 %s 的 Bot：先用 list_bots 查可用的 Bot", botID)
+	}
+	return nil
+}
+
+// --- Result 构造小工具（本包内复用，避免每处手拼 tool.Result）---------------
+
+// okJSON 成功结果：输出结构化 JSON，便于模型稳定解析 ticket_id。
+func okJSON(name string, v map[string]any) *tool.Result {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return failResult(name, err)
+	}
+	return &tool.Result{Tool: name, Success: true, Output: string(b)}
+}
+
+// rejectResult 参数/前置校验拒绝。
+// Category=validation_rejected：不计入"执行失败"连杀计数——模型改参数重试即可恢复。
+func rejectResult(name, msg string) *tool.Result {
+	return &tool.Result{
+		Tool: name, Success: false, Error: msg,
+		Category: "validation_rejected",
+	}
+}
+
+// failResult 执行期失败（DB 错误、状态机拒绝等），按默认 execution_failed 计。
+func failResult(name string, err error) *tool.Result {
+	return &tool.Result{Tool: name, Success: false, Error: err.Error()}
+}
+
+// mustJSON 把值序列化成 JSON；失败退化成 null（仅供审计载荷，不值得中断主流程）。
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte("null")
+	}
+	return b
+}

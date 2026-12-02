@@ -187,6 +187,18 @@ func (c *Core) Get(ctx context.Context, ticketID string) (*store.TicketRow, erro
 	return store.GetTicket(ctx, c.db, ticketID)
 }
 
+// UpdateTicketFields 更新工单元数据（title/goal/acceptance/work_dir/project_key）。
+//
+// 与 Transition 的分工：这里**不做状态判定**，只改内容。状态变更必须走
+// Transition（带 CAS + 审计），别把两者混用——否则会出现"改了 goal 但
+// 状态还停在旧尝试"的错位。
+func (c *Core) UpdateTicketFields(ctx context.Context, ticketID string, patch map[string]any) error {
+	if c == nil || c.db == nil {
+		return ErrCoreNotReady
+	}
+	return store.UpdateTicketFields(ctx, c.db, ticketID, patch)
+}
+
 // List 列出工单。
 func (c *Core) List(ctx context.Context, f store.ListTicketsFilter) ([]store.TicketRow, error) {
 	if c == nil || c.db == nil {

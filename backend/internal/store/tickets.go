@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -596,6 +598,62 @@ func SetTicketLastError(ctx context.Context, db *sql.DB, ticketID, msg string) e
 	if _, err := db.ExecContext(ctx,
 		`UPDATE tickets SET last_error = $1, updated_at = now() WHERE id = $2`, msg, ticketID); err != nil {
 		return fmt.Errorf("set last error %s: %w", ticketID, err)
+	}
+	return nil
+}
+
+// updateTicketAllowedCols 允许经 UpdateTicketFields 修改的列白名单。
+//
+// **必须是白名单而非黑名单**：列名会进 SQL 语句拼接（占位符只能绑值、不能绑列名），
+// 黑名单漏一个就等于开了 SQL 注入。这里只放"元数据"列——状态、attempt_no、
+// ask_count、spent_tokens 一律不走这条路（它们由状态机与执行器维护）。
+var updateTicketAllowedCols = map[string]bool{
+	"title":       true,
+	"goal":        true,
+	"acceptance":  true,
+	"work_dir":    true,
+	"project_key": true,
+}
+
+// UpdateTicketFields 更新工单的元数据字段（不改状态、不碰计数）。
+//
+// 状态迁移必须走 TransitionTicket（带 CAS + 审计）；这里只用于"用户补充/修正
+// 工单内容"，调用方需自行保证不把关键判据改到与既有执行脱节。
+func UpdateTicketFields(ctx context.Context, db *sql.DB, ticketID string, patch map[string]any) error {
+	if db == nil {
+		return fmt.Errorf("update ticket fields: db is nil")
+	}
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("update ticket fields: ticket id is required")
+	}
+	if len(patch) == 0 {
+		return fmt.Errorf("update ticket fields %s: empty patch", ticketID)
+	}
+	// 固定遍历顺序，让生成的 SQL 稳定（便于日志比对与语句缓存）。
+	cols := make([]string, 0, len(patch))
+	for col := range patch {
+		if !updateTicketAllowedCols[col] {
+			return fmt.Errorf("update ticket fields %s: 列 %q 不允许修改", ticketID, col)
+		}
+		cols = append(cols, col)
+	}
+	slices.Sort(cols)
+	args := make([]any, 0, len(cols)+1)
+	sets := make([]string, 0, len(cols))
+	for i, col := range cols {
+		// 值走占位符；列名已过白名单，拼接安全。
+		sets = append(sets, fmt.Sprintf("%s = $%d", col, i+1))
+		args = append(args, patch[col])
+	}
+	args = append(args, ticketID)
+	q := fmt.Sprintf(`UPDATE tickets SET %s, updated_at = now() WHERE id = $%d`,
+		strings.Join(sets, ", "), len(cols)+1)
+	res, err := db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("update ticket fields %s: %w", ticketID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrTicketNotFound
 	}
 	return nil
 }
