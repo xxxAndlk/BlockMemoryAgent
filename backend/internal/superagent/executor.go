@@ -1,0 +1,290 @@
+package superagent
+
+// executor.go 把工单变成一次 Worker 调用。
+//
+// 职责边界（刻意收窄）：
+//   - 建 attempt 行 → 派工 → 回填 agent_id → 等终态；
+//   - **不判定"做得对不对"**：完成即 pending_acceptance，验收由人在工单线程
+//     /accept 或 /return 决定。自动验收（模型评委 + 程序校验）留到 Phase 5，
+//     那需要注意力漏斗与验收基础设施先就位。
+//
+// 为什么不像旧模式那样"跑完直接 done"：旧模式里子 Agent 自己说完成就算完成，
+// 于是"完成"既当过程又当结论。工单把这两件事拆开——**执行完成 ≠ 验收入账**，
+// 中间必须有一次显式判定，否则错误产物会被当成成果往下游传。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/blockmemory/agent/backend/internal/bot"
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/team"
+	"github.com/blockmemory/agent/backend/internal/ticket"
+)
+
+// Dispatcher 受控派发入口（subagent.Dispatcher 实现）。
+//
+// 只要这两个方法，不要整个 *Dispatcher——executor 不该看见派发内核的
+// 其余能力（批量派发、worktree、复用等），收窄接口才能让"它只能干这些"可验证。
+type Dispatcher interface {
+	DispatchBoundTask(ctx context.Context, spec team.AutoTaskSpec) (agentID string, err error)
+}
+
+// Executor 工单执行器。
+type Executor struct {
+	core *Core
+	disp Dispatcher
+	// roster 用于把 BotID 解析成 BotSpec（拿 RoleID/人设/工具面）。
+	roster bot.Roster
+	// now 可注入，便于测试确定时间。
+	now func() time.Time
+}
+
+// ExecutorOption 可选配置。
+type ExecutorOption func(*Executor)
+
+// WithClock 注入时钟（测试用）。
+func WithClock(fn func() time.Time) ExecutorOption {
+	return func(e *Executor) {
+		if fn != nil {
+			e.now = fn
+		}
+	}
+}
+
+// NewExecutor 构造执行器。roster 可为 nil（此时只按 RoleID 派发，不做 Bot 解析）。
+func NewExecutor(core *Core, disp Dispatcher, roster bot.Roster, opts ...ExecutorOption) *Executor {
+	e := &Executor{core: core, disp: disp, roster: roster, now: time.Now}
+	for _, o := range opts {
+		o(e)
+	}
+	return e
+}
+
+// ErrExecutorNotReady 执行器未接线。
+var ErrExecutorNotReady = errors.New("superagent executor: not ready")
+
+// ErrBotUnavailable Bot 不存在 / 已停用。
+var ErrBotUnavailable = errors.New("superagent executor: bot unavailable")
+
+// RunRequest 一次执行请求。
+type RunRequest struct {
+	TicketID string
+	// SeedGoal 追加给 Worker 的种子（如复查意见、用户补充说明）。
+	// 为空时只用工单 Goal。
+	SeedGoal string
+	// Acceptance 验收标准（空则用工单自带）。
+	Acceptance []string
+}
+
+// RunResult 一次执行的结果。
+type RunResult struct {
+	TicketID  string
+	AttemptID string
+	AttemptNo int
+	AgentID   string
+	// Status 执行后的工单状态（实现上只会是 pending_acceptance 或 failed）。
+	Status ticket.Status
+}
+
+// Run 执行一次工单尝试。
+//
+// 调用前提：工单已是 assigned 或 ready。ready 会先自行推到 assigned，
+// 保证"派工"这一步在审计里可见（谁派的、什么时候）。
+//
+// 失败语义：**派工失败与执行失败都只落到 failed，不自动重试**。
+// 重摇是人工决定（failed → ready 且 attempt_no+1），因为盲目重试会把
+// 同一个错误烧 N 遍 token——基线数据显示单次调用上下文 4.5–8.8 万 token。
+func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
+	if e == nil || e.core == nil || e.disp == nil {
+		return nil, ErrExecutorNotReady
+	}
+	if strings.TrimSpace(req.TicketID) == "" {
+		return nil, fmt.Errorf("executor: ticket_id is required")
+	}
+
+	tk, err := e.core.Get(ctx, req.TicketID)
+	if err != nil {
+		return nil, err
+	}
+	status := ticket.Status(tk.Status)
+
+	// 允许从 ready 直接开跑（把 assigned 作为派工审计显式落一笔）。
+	if status == ticket.StatusReady {
+		tk, err = e.core.Transition(ctx, TransitionRequest{
+			TicketID: tk.ID, To: ticket.StatusAssigned, Actor: ticket.ActorRouter,
+			ActorID: "executor", Note: "执行器接手派工",
+		})
+		if err != nil {
+			return nil, fmt.Errorf("executor: assign: %w", err)
+		}
+		status = ticket.Status(tk.Status)
+	}
+	if status != ticket.StatusAssigned && status != ticket.StatusRunning {
+		return nil, fmt.Errorf("executor: ticket %s in status %s, cannot run", tk.ID, status)
+	}
+
+	// 解析 Bot → 角色岗位。BotID 为空时退化为"按角色派发"（兼容不挂 Bot 的工单）。
+	roleID := ""
+	var spec *bot.BotSpec
+	if bid := strings.TrimSpace(tk.BotID); bid != "" {
+		if e.roster == nil {
+			return nil, fmt.Errorf("%w: no roster wired (bot_id=%s)", ErrBotUnavailable, bid)
+		}
+		s, ok := e.roster.Get(bid)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrBotUnavailable, bid)
+		}
+		spec = s
+		roleID = s.RuntimeRoleID()
+	}
+
+	attemptNo := ticket.Ticket{AttemptNo: tk.AttemptNo}.EffectiveAttemptNo()
+	attemptID := fmt.Sprintf("%s-a%d", tk.ID, attemptNo)
+
+	// 建 attempt 行（UNIQUE(ticket_id, attempt_no) 兜底：重复派工会被库拦住）。
+	if err := store.InsertTicketAttempt(ctx, e.core.db, store.TicketAttemptRow{
+		ID: attemptID, TicketID: tk.ID, AttemptNo: attemptNo,
+		BotID: tk.BotID, SeedGoal: req.SeedGoal, Status: "dispatched",
+	}); err != nil {
+		if strings.Contains(err.Error(), "duplicate key") ||
+			strings.Contains(err.Error(), "unique") {
+			return nil, fmt.Errorf("%w: attempt %s", store.ErrTicketAttemptExists, attemptID)
+		}
+		return nil, fmt.Errorf("executor: create attempt: %w", err)
+	}
+
+	// 推到 running（派工审计与状态迁移分开落，便于区分"派了"与"跑起来了"）。
+	if status == ticket.StatusAssigned {
+		if _, err := e.core.Transition(ctx, TransitionRequest{
+			TicketID: tk.ID, To: ticket.StatusRunning, Actor: ticket.ActorBot,
+			ActorID: tk.BotID, Note: fmt.Sprintf("第 %d 次尝试开始", attemptNo),
+			Detail: map[string]any{"attempt_id": attemptID},
+		}); err != nil {
+			_ = store.FinishTicketAttempt(ctx, e.core.db, attemptID, "failed", "开跑失败: "+err.Error(), 0)
+			return nil, fmt.Errorf("executor: start: %w", err)
+		}
+	}
+
+	acceptance := req.Acceptance
+	if len(acceptance) == 0 && tk.Acceptance != "" {
+		acceptance = []string{tk.Acceptance}
+	}
+	seed := buildSeedGoal(tk.Goal, req.SeedGoal)
+
+	agentID, derr := e.disp.DispatchBoundTask(ctx, team.AutoTaskSpec{
+		SessionID: tk.SessionID,
+		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
+		TaskID: tk.ID, AttemptID: attemptID,
+		RoleID: roleID, Domain: botDisplayName(spec, tk.BotID),
+		Task: seed, Responsibility: tk.Title,
+		Mode: "execute", Acceptance: acceptance,
+		// Bot 模式四字段（本批扩展的正是它们）
+		WorkDir: tk.WorkDir, ProjectKey: tk.ProjectKey,
+		BotID: tk.BotID, ParentTicketID: tk.ParentID,
+	})
+
+	if derr != nil {
+		msg := derr.Error()
+		_ = store.FinishTicketAttempt(ctx, e.core.db, attemptID, "failed", msg, 0)
+		_ = store.SetTicketLastError(ctx, e.core.db, tk.ID, msg)
+		// 派工失败 → failed（不自动重试，见函数注释）
+		if _, terr := e.core.Transition(ctx, TransitionRequest{
+			TicketID: tk.ID, To: ticket.StatusFailed, Actor: ticket.ActorBot,
+			ActorID: tk.BotID, Note: "派工失败: " + msg,
+		}); terr != nil {
+			log.Printf("[superagent] executor: ticket=%s dispatch failed and transition failed: %v", tk.ID, terr)
+		}
+		return &RunResult{TicketID: tk.ID, AttemptID: attemptID, AttemptNo: attemptNo,
+			Status: ticket.StatusFailed}, derr
+	}
+
+	// 回填 agent 绑定（失败不致命：attempt 已存在，只是缺 agent_id）。
+	if err := store.AttachAttemptAgent(ctx, e.core.db, attemptID, agentID); err != nil {
+		log.Printf("[superagent] executor: ticket=%s attach agent %s: %v", tk.ID, agentID, err)
+	}
+
+	// 注意：这里**不等 Worker 跑完**。派工是异步的，Worker 在后台跑，
+	// 完成经 completion hook 回到 Core 把工单推到 pending_acceptance。
+	// 同步等待会把 HTTP 请求挂住几分钟（基线：M 档 11–15 分钟）。
+	return &RunResult{TicketID: tk.ID, AttemptID: attemptID, AttemptNo: attemptNo,
+		AgentID: agentID, Status: ticket.StatusRunning}, nil
+}
+
+// FinishAttempt 收尾一次尝试并推动工单到待验收/失败。
+//
+// 由 Worker 完成回调调用（装配期接 subagent 的完成通知）。
+// 这是**唯一**把工单从 running 推向 pending_acceptance 的地方。
+func (e *Executor) FinishAttempt(ctx context.Context, ticketID, attemptID, summary string, spentTokens int64, runErr error) error {
+	if e == nil || e.core == nil {
+		return ErrExecutorNotReady
+	}
+	if runErr != nil {
+		msg := runErr.Error()
+		_ = store.FinishTicketAttempt(ctx, e.core.db, attemptID, "failed", msg, spentTokens)
+		_ = store.SetTicketLastError(ctx, e.core.db, ticketID, msg)
+		if spentTokens > 0 {
+			_ = store.AddTicketSpent(ctx, e.core.db, ticketID, spentTokens)
+		}
+		_, terr := e.core.Transition(ctx, TransitionRequest{
+			TicketID: ticketID, To: ticket.StatusFailed, Actor: ticket.ActorBot,
+			ActorID: "worker", Note: "执行失败: " + msg,
+			Detail: map[string]any{"attempt_id": attemptID},
+		})
+		return terr
+	}
+
+	if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, "done", summary, spentTokens); err != nil {
+		return fmt.Errorf("executor: finish attempt: %w", err)
+	}
+	if spentTokens > 0 {
+		_ = store.AddTicketSpent(ctx, e.core.db, ticketID, spentTokens)
+	}
+	// 完成 → 待验收（**不是** done：执行完成不等于验收入账）
+	_, err := e.core.Transition(ctx, TransitionRequest{
+		TicketID: ticketID, To: ticket.StatusPendingAcceptance, Actor: ticket.ActorBot,
+		ActorID: "worker", Note: "执行完成，等待验收",
+		Detail: map[string]any{"attempt_id": attemptID, "summary": truncate(summary, 500)},
+	})
+	return err
+}
+
+// buildSeedGoal 拼 Worker 的种子目标。
+//
+// 返工时把上轮结果与用户意见一起给进去，否则 Worker 会从零开始重做一遍，
+// 拿不到"哪里不对"的信息——那等于把返工退化成重摇。
+func buildSeedGoal(goal, seed string) string {
+	goal = strings.TrimSpace(goal)
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return goal
+	}
+	return goal + "\n\n---\n补充要求（本次尝试必须满足）：\n" + seed
+}
+
+// botDisplayName Bot 展示名，回退到 BotID，再回退到角色名。
+func botDisplayName(spec *bot.BotSpec, botID string) string {
+	if spec != nil && strings.TrimSpace(spec.Name) != "" {
+		return spec.Name
+	}
+	if strings.TrimSpace(botID) != "" {
+		return botID
+	}
+	return "执行者"
+}
+
+// truncate 按 rune 截断（避免切坏多字节字符）。
+func truncate(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
