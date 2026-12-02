@@ -30,12 +30,18 @@ import (
 // 不需要能列举/改 Bot。窄接口让"工具只能干这些"这件事在类型上就成立。
 // nil 时跳过存在性校验（**仅用于单测**——生产必须接线）。
 type TicketToolDeps struct {
-	Core      *Core
+	Core *Core
+	// SessionID 显式绑定的会话（单测/单会话场景）。
+	// **生产为进程级单例 registry，必须留空**，让会话从 ctx 取——否则所有会话的
+	// 工单都会落到同一个快照 ID 上（跨会话串账）。
 	SessionID string
 	Owner     string
 	BotLookup func(ctx context.Context, botID string) (store.BotRow, bool, error)
 	// BotList 列举 Bot（list_bots 工具用）。nil 时该工具拒绝并提示未接线。
 	BotList func(ctx context.Context) ([]store.BotRow, error)
+	// Dispatch 真正把 Worker 拉起来（assign_ticket 标完 assigned 后调用）。
+	// nil 时只标状态不派工——单测可用，生产必须接线，否则工单永远停在 assigned。
+	Dispatch func(ctx context.Context, ticketID string) error
 }
 
 // NewTicketToolDeps 组装依赖。
@@ -137,7 +143,7 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
-		SessionID:  t.deps.SessionID,
+		SessionID:  t.deps.sessionOf(ctx),
 		Title:      title,
 		Goal:       goal,
 		Acceptance: argString(args, "acceptance"),
@@ -228,11 +234,30 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	if err != nil {
 		return failResult(t.Name(), err)
 	}
+	// 标完 assigned 必须真把 Worker 拉起来：只标状态会让工单永远停在 assigned
+	//（既没跑也没人管，看板上显示"已派工"却没有执行者）。
+	dispatched := false
+	if t.deps.Dispatch != nil {
+		if err := t.deps.Dispatch(ctx, row.ID); err != nil {
+			// 派发失败不回滚状态：assigned 是事实（已认领），失败原因落 last_error，
+			// 由人决定重摇还是换 Bot。回滚会让"谁认领过"这段审计消失。
+			_ = t.deps.Core.SetLastError(ctx, row.ID, "派发失败: "+err.Error())
+			return okJSON(t.Name(), map[string]any{
+				"ticket_id":  row.ID,
+				"status":     string(row.Status),
+				"bot_id":     row.BotID,
+				"dispatched": false,
+				"dispatch_error": err.Error(),
+			})
+		}
+		dispatched = true
+	}
 	return okJSON(t.Name(), map[string]any{
 		"ticket_id":  row.ID,
 		"status":     string(row.Status),
 		"bot_id":     row.BotID,
 		"attempt_no": row.AttemptNo,
+		"dispatched": dispatched,
 	})
 }
 
@@ -329,7 +354,7 @@ func (t *listTicketsTool) Execute(ctx context.Context, args map[string]any) *too
 		limit = 100
 	}
 	f := store.ListTicketsFilter{
-		SessionID: t.deps.SessionID,
+		SessionID: t.deps.sessionOf(ctx),
 		BotID:     argString(args, "bot_id"),
 		Limit:     limit,
 	}
@@ -510,7 +535,7 @@ func (t *splitTicketTool) Execute(ctx context.Context, args map[string]any) *too
 	workDir := orDefault(argString(args, "work_dir"), parent.WorkDir)
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
-		SessionID:  t.deps.SessionID,
+		SessionID:  t.deps.sessionOf(ctx),
 		Title:      title,
 		Goal:       goal,
 		Acceptance: argString(args, "acceptance"),
@@ -763,4 +788,15 @@ func mustJSON(v any) []byte {
 		return []byte("null")
 	}
 	return b
+}
+
+// sessionOf 决定工单归属的会话。
+//
+// 优先 ctx（Dispatch 时注入，见 registry 的 WithSessionID），回退显式绑定值。
+// 顺序不能反：registry 是进程级单例，若显式值优先，所有会话的工单会串到一起。
+func (d *TicketToolDeps) sessionOf(ctx context.Context) string {
+	if sid := tool.SessionIDFromContext(ctx); sid != "" {
+		return sid
+	}
+	return d.SessionID
 }

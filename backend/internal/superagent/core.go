@@ -187,6 +187,17 @@ func (c *Core) Get(ctx context.Context, ticketID string) (*store.TicketRow, erro
 	return store.GetTicket(ctx, c.db, ticketID)
 }
 
+// SetLastError 记录最近一次失败原因（不改状态）。
+//
+// 派发/执行失败时用它留痕：状态不变（assigned 是已发生的事实），但看板与
+// get_ticket 能看到"为什么没跑起来"。清空传空串。
+func (c *Core) SetLastError(ctx context.Context, ticketID, msg string) error {
+	if c == nil || c.db == nil {
+		return ErrCoreNotReady
+	}
+	return store.SetTicketLastError(ctx, c.db, ticketID, msg)
+}
+
 // UpdateTicketFields 更新工单元数据（title/goal/acceptance/work_dir/project_key）。
 //
 // 与 Transition 的分工：这里**不做状态判定**，只改内容。状态变更必须走

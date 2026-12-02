@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
+	toolpkg "github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/ticket"
 )
@@ -127,9 +129,10 @@ func TestAssignTicketTool_GoesThroughStateMachine(t *testing.T) {
 	if !r2.Success {
 		t.Fatalf("派工失败: %s", r2.Error)
 	}
-	got, _ := core.Get(context.Background(), created.TicketID)
-	// backlog --assign--> assigned 是合法边；再派一次就是 assigned --assign--> ？
-	// assigned 自迁不合法，必须被拒。
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
 	if got.Status != string(ticket.StatusAssigned) {
 		t.Errorf("状态 = %q, 期望 assigned", got.Status)
 	}
@@ -181,7 +184,10 @@ func TestAssignTicketTool_UnknownBotRejected(t *testing.T) {
 		t.Errorf("Category = %q, 期望 validation_rejected", r2.Category)
 	}
 	// 状态必须没变（拒绝要发生在写入之前）
-	got, _ := core.Get(context.Background(), created.TicketID)
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
 	if got.Status != string(ticket.StatusBacklog) {
 		t.Errorf("被拒后状态 = %q，期望仍是 backlog", got.Status)
 	}
@@ -248,14 +254,7 @@ func TestTicketToolsMatchRouterWhitelist(t *testing.T) {
 		}
 	}
 	for name := range implemented {
-		found := false
-		for _, w := range RouterTools {
-			if w == name {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(RouterTools, name) {
 			t.Errorf("实现了 %q 但不在 RouterTools 白名单里（工具存在却不可达）", name)
 		}
 	}
@@ -316,5 +315,56 @@ func TestAssignTicketTool_AuditChainHasBothSteps(t *testing.T) {
 	}
 	if !sawAssigned {
 		t.Error("缺 ready→assigned 审计行")
+	}
+}
+
+// 工单归属必须跟 ctx 走，不能跟创建时的快照走。
+//
+// 真 bug 级别：toolRegistry 是**进程级单例**，一次装配服务所有会话。
+// 若工具把 deps.SessionID（创建时快照）当权威，所有会话的工单会串到一起——
+// 用户 A 的工单出现在用户 B 的列表里，且事后无法靠读代码发现（代码看着很合理）。
+func TestTicketTool_SessionFollowsContext(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	// 显式绑定一个"旧"会话，模拟进程级单例的装配状态。
+	tool := &createTicketTool{deps: NewTicketToolDeps(core, "stale-session", nil)}
+
+	// 执行时 ctx 里带真实会话 → 必须用 ctx 的。
+	ctx := toolpkg.WithSessionID(context.Background(), "ctx-session")
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	res := tool.Execute(ctx, map[string]any{"title": "T", "goal": "G"})
+	if !res.Success {
+		t.Fatalf("建单: %s", res.Error)
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.SessionID != "ctx-session" {
+		t.Errorf("SessionID = %q, 期望 ctx-session（ctx 必须压过创建时快照，"+
+			"否则进程级单例会把所有会话的工单串到一起）", got.SessionID)
+	}
+
+	// ctx 里没有会话时，才回退显式绑定值（单测/单会话场景）。
+	res2 := tool.Execute(context.Background(), map[string]any{"title": "T2", "goal": "G2"})
+	var created2 struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res2.Output), &created2); err != nil {
+		t.Fatalf("解析2: %v", err)
+	}
+	got2, err := core.Get(context.Background(), created2.TicketID)
+	if err != nil {
+		t.Fatalf("Get2: %v", err)
+	}
+	if got2.SessionID != "stale-session" {
+		t.Errorf("无 ctx 会话时 SessionID = %q, 期望回退 stale-session", got2.SessionID)
 	}
 }

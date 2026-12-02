@@ -1608,6 +1608,18 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 			len(botRoster.List()), len(botRoster.Enabled()))
 	}
 
+	// 第十九步附b：SuperAgent 工单控制面（Bot 模式 Phase 2，2026-12-02）。
+	// 把 10 个工单工具注册进 Registry 并接线 Core/Executor。
+	// 失败只告警不阻断：工单能力缺失只影响 Bot 模式，既有会话与 AgentTeam 路径不受影响。
+	//
+	// **必须在 role_tool_gate 之前完成注册**（gate 的 resolver 是延迟取值，注册表
+	// 先于首次 Dispatch 齐备即可）；roles.yaml 里 bot_router 的白名单已含这些工具名，
+	// 注册晚一步 Router 首调就报"未知工具"。
+	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, botOwner)
+	if superWiring == nil {
+		log.Printf("[bootstrap] [WARN] SuperAgent 装配跳过（工单能力不可用，其余功能不受影响）")
+	}
+
 	// 第十九步附二：可视化编排引擎（2026-10-18，扣子/Dify 式节点图）+ HTTP 处理器。
 	var flowEngine *flow.Engine
 	var flowHandler *server.FlowHandler
