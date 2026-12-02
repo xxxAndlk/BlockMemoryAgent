@@ -484,3 +484,79 @@ func TestCreateTicketTool_PersistsGroupID(t *testing.T) {
 		t.Errorf("GroupID = %q，期望 g-abc（群归属必须落库）", got.GroupID)
 	}
 }
+
+// 新建工单要落「来源」类列：thread_id（线程=工单）、origin（从哪来）、risk。
+//
+// 为什么这些必须由建单路径当场写死：它们决定这张单将来在哪个面被看到
+// （群顶层流 / 私聊 / 工作台）、以及要不要人审。事后再补，等于"先干起来再补账"。
+func TestCreateTicketTool_PersistsOriginThreadRisk(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	deps := NewTicketToolDeps(core, "s-origin", nil)
+	deps.GroupID = "g-origin"
+	res := (&createTicketTool{deps: deps}).Execute(context.Background(), map[string]any{
+		"title": "删旧索引", "goal": "把不再使用的 idx_old 删掉",
+		"risk": "high", "priority": float64(3),
+	})
+	if !res.Success {
+		t.Fatalf("创建失败: %s", res.Error)
+	}
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.ThreadID != got.ID {
+		t.Errorf("ThreadID = %q，期望等于工单 ID %q（线程就是工单）", got.ThreadID, got.ID)
+	}
+	if got.Origin != "group" {
+		t.Errorf("Origin = %q，期望 group（建单时 ctx 里有群）", got.Origin)
+	}
+	if got.Risk != "high" {
+		t.Errorf("Risk = %q，期望 high", got.Risk)
+	}
+	if got.Priority != 3 {
+		t.Errorf("Priority = %d，期望 3", got.Priority)
+	}
+}
+
+// 没有群的上下文（私聊/定时）不猜来源：origin 留空待判定，而不是硬填 group。
+//
+// 猜错的代价比留空大——origin 决定这张单在哪个面被看到，
+// 填成 group 会让它出现在某个群的顶层流里，而它根本不属于那个群。
+func TestCreateTicketTool_NoGroupLeavesOriginEmpty(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	deps := NewTicketToolDeps(core, "s-nogroup", nil) // GroupID 不设
+	res := (&createTicketTool{deps: deps}).Execute(context.Background(), map[string]any{
+		"title": "T", "goal": "G",
+	})
+	if !res.Success {
+		t.Fatalf("创建失败: %s", res.Error)
+	}
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	got, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Origin != "" {
+		t.Errorf("Origin = %q，期望留空（没有群就不猜来源）", got.Origin)
+	}
+	if got.ThreadID != got.ID {
+		t.Errorf("ThreadID 应仍等于工单 ID，得到 %q", got.ThreadID)
+	}
+}

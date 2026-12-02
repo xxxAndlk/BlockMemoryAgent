@@ -112,7 +112,8 @@ func (t *createTicketTool) Description() string {
 	return "开一张工单：把一个完整的任务交给一个 Bot 端到端做完。" +
 		"参数：title=一句话标题（让人不点开就知道是什么事）；goal=完整目标（现状+期望）；" +
 		"acceptance=可验证的验收判据（可空，不许编）；bot_id=接单的 Bot（可空，稍后 assign_ticket）；" +
-		"work_dir=工作目录；project_key=git 仓库根。只建单不派工，派工用 assign_ticket。"
+		"work_dir=工作目录；project_key=git 仓库根；risk=low|medium|high（不可逆动作填 high，会要求人审）；" +
+		"priority=排队优先级（0 起，越大越先派）。只建单不派工，派工用 assign_ticket。"
 }
 
 func (t *createTicketTool) InputSchema() *jsonschema.Schema {
@@ -125,6 +126,8 @@ func (t *createTicketTool) InputSchema() *jsonschema.Schema {
 			"bot_id":      {Type: "string", Description: "接单 Bot 的 id（可空，稍后派工）"},
 			"work_dir":    {Type: "string", Description: "工作目录（写边界 + 活动范围）"},
 			"project_key": {Type: "string", Description: "git 仓库根（记忆/决策作用域）"},
+			"risk":        {Type: "string", Description: "风险等级 low|medium|high；删数据/改线上/动范围外文件填 high（空=low）"},
+			"priority":    {Type: "integer", Description: "排队优先级，越大越先派（空=0）"},
 		},
 		Required: []string{"title", "goal"},
 	}
@@ -150,6 +153,13 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		}
 	}
 
+	// 来源：有群就是群；没群（私聊/定时等）由调用方在 ctx 里标明，缺省留空待判定。
+	// **不猜**——origin 决定这张单将来在哪个面被看到，猜错的代价比留空大。
+	origin := "group"
+	if t.deps.groupOf(ctx) == "" {
+		origin = ""
+	}
+	risk := argString(args, "risk")
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
 		SessionID:  t.deps.sessionOf(ctx),
@@ -161,6 +171,9 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		BotID:      botID,
 		WorkDir:    argString(args, "work_dir"),
 		ProjectKey: argString(args, "project_key"),
+		Origin:     origin,
+		Risk:       risk,
+		Priority:   argInt(args, "priority", 0),
 	}
 	row, err := t.deps.Core.CreateTicket(ctx, tk)
 	if err != nil {

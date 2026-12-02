@@ -53,6 +53,16 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 			ask_count    INT  NOT NULL DEFAULT 0,
 			spent_tokens BIGINT NOT NULL DEFAULT 0,
 			last_error   TEXT NOT NULL DEFAULT '',
+			thread_id    TEXT NOT NULL DEFAULT '',
+			origin       TEXT NOT NULL DEFAULT '',
+			source_ref   TEXT NOT NULL DEFAULT '',
+			waiting_on   TEXT NOT NULL DEFAULT '',
+			risk         TEXT NOT NULL DEFAULT 'low',
+			priority     INT  NOT NULL DEFAULT 0,
+			budget_tokens BIGINT NOT NULL DEFAULT 0,
+			deadline_at  TIMESTAMPTZ,
+			mandate      JSONB NOT NULL DEFAULT '{}',
+			contract_id  TEXT NOT NULL DEFAULT '',
 			created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
 			updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
 			archived     BOOLEAN NOT NULL DEFAULT FALSE
@@ -103,6 +113,22 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 		// **CREATE TABLE IF NOT EXISTS 不会给已存在的表加列**——只改建表语句的话，
 		// 新装库有 group_id，老库永远没有，SELECT 里带 group_id 会直接报错。
 		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT ''`,
+
+		// 老库升级（migration 026）：工单的来源与契约列。
+		// 这些都不是可推导量（见 tickets_test.go 的 TestTicketExtendedColumns 注释），
+		// 工单跑起来之后补列会让存量行永远缺这些值。同样必须显式 ALTER。
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS thread_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source_ref TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS waiting_on TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS risk TEXT NOT NULL DEFAULT 'low'`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS budget_tokens BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS mandate JSONB NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS contract_id TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_thread ON tickets (thread_id) WHERE archived = FALSE AND thread_id <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_waiting ON tickets (waiting_on) WHERE archived = FALSE AND waiting_on <> ''`,
 	}
 	for i, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -114,26 +140,46 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 
 // TicketRow tickets 表一行。
 type TicketRow struct {
-	ID          string    `json:"id"`
-	Owner       string    `json:"owner"`
-	SessionID   string    `json:"session_id"`
-	GroupID     string    `json:"group_id"` // 所属群（项目边界）
-	Title       string    `json:"title"`
-	Goal        string    `json:"goal"`
-	Acceptance  string    `json:"acceptance"`
-	Status      string    `json:"status"`
-	BotID       string    `json:"bot_id"`
-	WorkDir     string    `json:"work_dir"`
-	ProjectKey  string    `json:"project_key"`
-	ParentID    string    `json:"parent_id"`
-	Depth       int       `json:"depth"`
-	AttemptNo   int       `json:"attempt_no"`
-	AskCount    int       `json:"ask_count"`
-	SpentTokens int64     `json:"spent_tokens"`
-	LastError   string    `json:"last_error"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	Archived    bool      `json:"archived"`
+	ID          string `json:"id"`
+	Owner       string `json:"owner"`
+	SessionID   string `json:"session_id"`
+	GroupID     string `json:"group_id"` // 所属群（项目边界）
+	Title       string `json:"title"`
+	Goal        string `json:"goal"`
+	Acceptance  string `json:"acceptance"`
+	Status      string `json:"status"`
+	BotID       string `json:"bot_id"`
+	WorkDir     string `json:"work_dir"`
+	ProjectKey  string `json:"project_key"`
+	ParentID    string `json:"parent_id"`
+	Depth       int    `json:"depth"`
+	AttemptNo   int    `json:"attempt_no"`
+	AskCount    int    `json:"ask_count"`
+	SpentTokens int64  `json:"spent_tokens"`
+	LastError   string `json:"last_error"`
+
+	// 来源与线程：这张工单从哪来、消息归到哪条线程。
+	// 开单时写一次，之后不经 UpdateTicketFields 修改（见白名单注释）。
+	ThreadID  string `json:"thread_id,omitempty"`
+	Origin    string `json:"origin,omitempty"` // group|private_chat|goal|dag|bot_routine|subticket
+	SourceRef string `json:"source_ref,omitempty"`
+
+	// 在等谁：human|bot|dependency|budget|router。由 Core 随状态迁移维护。
+	WaitingOn string `json:"waiting_on,omitempty"`
+
+	// 排队与预算：派工顺序、人审标记、预算上限、截止时间。
+	Risk         string     `json:"risk,omitempty"` // low|medium|high
+	Priority     int        `json:"priority"`
+	BudgetTokens int64      `json:"budget_tokens"` // 0 = 不限
+	DeadlineAt   *time.Time `json:"deadline_at,omitempty"`
+
+	// 授权快照与契约：开单那一刻授了什么权（事后补写就失去意义）。
+	Mandate    json.RawMessage `json:"mandate,omitempty"`
+	ContractID string          `json:"contract_id,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Archived  bool      `json:"archived"`
 }
 
 // TicketAttemptRow ticket_attempts 表一行。
@@ -168,14 +214,18 @@ type TicketEventRow struct {
 
 const ticketSelectSQL = `SELECT id, owner, session_id, group_id, title, goal, acceptance, status,
        bot_id, work_dir, project_key, parent_id, depth, attempt_no, ask_count,
-       spent_tokens, last_error, created_at, updated_at, archived
+       spent_tokens, last_error, thread_id, origin, source_ref, waiting_on, risk,
+       priority, budget_tokens, deadline_at, mandate, contract_id,
+       created_at, updated_at, archived
 FROM tickets`
 
 func scanTicketRow(s interface{ Scan(...any) error }) (*TicketRow, error) {
 	var r TicketRow
 	err := s.Scan(&r.ID, &r.Owner, &r.SessionID, &r.GroupID, &r.Title, &r.Goal, &r.Acceptance, &r.Status,
 		&r.BotID, &r.WorkDir, &r.ProjectKey, &r.ParentID, &r.Depth, &r.AttemptNo, &r.AskCount,
-		&r.SpentTokens, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Archived)
+		&r.SpentTokens, &r.LastError, &r.ThreadID, &r.Origin, &r.SourceRef, &r.WaitingOn, &r.Risk,
+		&r.Priority, &r.BudgetTokens, &r.DeadlineAt, &r.Mandate, &r.ContractID,
+		&r.CreatedAt, &r.UpdatedAt, &r.Archived)
 	if err != nil {
 		return nil, err
 	}
@@ -197,11 +247,15 @@ func InsertTicket(ctx context.Context, db *sql.DB, row TicketRow) error {
 	_, err := db.ExecContext(ctx, `
 INSERT INTO tickets (id, owner, session_id, group_id, title, goal, acceptance, status, bot_id,
                      work_dir, project_key, parent_id, depth, attempt_no, ask_count,
-                     spent_tokens, last_error)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+                     spent_tokens, last_error, thread_id, origin, source_ref, waiting_on,
+                     risk, priority, budget_tokens, deadline_at, mandate, contract_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
 		row.ID, row.Owner, row.SessionID, row.GroupID, row.Title, row.Goal, row.Acceptance, row.Status,
 		row.BotID, row.WorkDir, row.ProjectKey, row.ParentID, row.Depth, attemptNo,
-		row.AskCount, row.SpentTokens, row.LastError)
+		row.AskCount, row.SpentTokens, row.LastError,
+		row.ThreadID, row.Origin, row.SourceRef, row.WaitingOn,
+		riskOrDefault(row.Risk), row.Priority, row.BudgetTokens, row.DeadlineAt,
+		mandateOrDefault(row.Mandate), row.ContractID)
 	if err != nil {
 		return fmt.Errorf("insert ticket %s: %w", row.ID, err)
 	}
@@ -230,6 +284,9 @@ type ListTicketsFilter struct {
 	SessionID  string
 	BotID      string
 	ProjectKey string
+	GroupID    string // 群维度：会话重建后仍能列出该群的工单
+	ThreadID   string
+	WaitingOn  string // 工作台「等我处理」按它分组
 	Statuses   []string
 	Limit      int
 }
@@ -256,6 +313,15 @@ func ListTickets(ctx context.Context, db *sql.DB, f ListTicketsFilter) ([]Ticket
 	}
 	if f.ProjectKey != "" {
 		add(` AND project_key = $%d`, f.ProjectKey)
+	}
+	if f.GroupID != "" {
+		add(` AND group_id = $%d`, f.GroupID)
+	}
+	if f.ThreadID != "" {
+		add(` AND thread_id = $%d`, f.ThreadID)
+	}
+	if f.WaitingOn != "" {
+		add(` AND waiting_on = $%d`, f.WaitingOn)
 	}
 	if len(f.Statuses) > 0 {
 		args = append(args, f.Statuses)
@@ -614,11 +680,73 @@ func SetTicketLastError(ctx context.Context, db *sql.DB, ticketID, msg string) e
 // 黑名单漏一个就等于开了 SQL 注入。这里只放"元数据"列——状态、attempt_no、
 // ask_count、spent_tokens 一律不走这条路（它们由状态机与执行器维护）。
 var updateTicketAllowedCols = map[string]bool{
-	"title":       true,
-	"goal":        true,
-	"acceptance":  true,
-	"work_dir":    true,
-	"project_key": true,
+	"title":         true,
+	"goal":          true,
+	"acceptance":    true,
+	"work_dir":      true,
+	"project_key":   true,
+	"priority":      true,
+	"budget_tokens": true,
+	"deadline_at":   true,
+}
+
+// riskOrDefault 风险等级默认 low：空串会让 SQL 落成比 NULL 更难排查的值。
+func riskOrDefault(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "low"
+	}
+	return v
+}
+
+// mandateOrDefault 授权快照默认 {}：JSONB 列不接受空字节串。
+func mandateOrDefault(v json.RawMessage) json.RawMessage {
+	if len(v) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	return v
+}
+
+// SetTicketGroup 设置工单归属群。
+//
+// 为什么单独一个函数而不是放进 UpdateTicketFields 的白名单：群归属是**开单时的事实**，
+// 事后改会让已发生的派工与成员校验对不上。这里开放给"开单时传 ctx 里的群"
+// 这一个调用点，模型侧的工具面里没有它。
+func SetTicketGroup(ctx context.Context, db *sql.DB, ticketID, groupID string) error {
+	if db == nil {
+		return fmt.Errorf("set ticket group: db is nil")
+	}
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("set ticket group: ticket id is required")
+	}
+	return execTicketUpdate(ctx, db, `UPDATE tickets SET group_id = $1, updated_at = now() WHERE id = $2 AND archived = FALSE`,
+		groupID, ticketID)
+}
+
+// SetTicketWaitingOn 记录"在等谁"（human|bot|dependency|budget|router）。
+//
+// 由状态机迁移时统一维护：工作台的「等我处理」分组直接读它，
+// 所以不能让模型或工单工具随手改。
+func SetTicketWaitingOn(ctx context.Context, db *sql.DB, ticketID, waitingOn string) error {
+	if db == nil {
+		return fmt.Errorf("set ticket waiting_on: db is nil")
+	}
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("set ticket waiting_on: ticket id is required")
+	}
+	return execTicketUpdate(ctx, db, `UPDATE tickets SET waiting_on = $1, updated_at = now() WHERE id = $2 AND archived = FALSE`,
+		waitingOn, ticketID)
+}
+
+// execTicketUpdate 执行一条只影响单张工单的 UPDATE，并区分"没这张单"与执行错误。
+func execTicketUpdate(ctx context.Context, db *sql.DB, q string, args ...any) error {
+	res, err := db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("update ticket: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrTicketNotFound
+	}
+	return nil
 }
 
 // UpdateTicketFields 更新工单的元数据字段（不改状态、不碰计数）。

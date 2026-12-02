@@ -10,8 +10,10 @@ package superagent
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/ticket"
@@ -158,12 +160,20 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 		return nil, fmt.Errorf("create ticket: depth %d exceeds limit %d", t.Depth, c.limits.MaxDepth)
 	}
 
+	// 线程号默认等于工单 ID：线程就是工单，消息按它归集。
+	threadID := t.ThreadID
+	if threadID == "" {
+		threadID = t.ID
+	}
 	row := store.TicketRow{
 		ID: t.ID, Owner: t.Owner, SessionID: t.SessionID, GroupID: t.GroupID,
 		Title: t.Title, Goal: t.Goal,
 		Acceptance: t.Acceptance, Status: string(t.Status), BotID: t.BotID,
 		WorkDir: t.WorkDir, ProjectKey: t.ProjectKey, ParentID: t.ParentID, Depth: t.Depth,
 		AttemptNo: t.EffectiveAttemptNo(), AskCount: t.AskCount,
+		ThreadID: threadID, Origin: t.Origin, SourceRef: t.SourceRef,
+		Risk: t.Risk, Priority: t.Priority, BudgetTokens: t.BudgetTokens,
+		DeadlineAt: t.DeadlineAt, Mandate: mandateJSON(t.Mandate), ContractID: t.ContractID,
 	}
 	if err := store.InsertTicket(ctx, c.db, row); err != nil {
 		return nil, err
@@ -178,6 +188,18 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 		return nil, fmt.Errorf("create ticket %s: created but audit failed: %w", t.ID, err)
 	}
 	return store.GetTicket(ctx, c.db, t.ID)
+}
+
+// mandateJSON 把聚合层的授权快照文本转成 store 层的 JSONB 参数。
+//
+// 空串返回 nil（落库走默认 '{}'）；非法 JSON 也返回 nil——授权快照宁可缺省，
+// 也不能让一条脏字符串把建单整体搞失败（建单失败会连带丢审计行）。
+func mandateJSON(s string) json.RawMessage {
+	s = strings.TrimSpace(s)
+	if s == "" || !json.Valid([]byte(s)) {
+		return nil
+	}
+	return json.RawMessage(s)
 }
 
 // Get 读一个工单。

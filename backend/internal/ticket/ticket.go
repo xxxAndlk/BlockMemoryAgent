@@ -114,25 +114,59 @@ const (
 
 // Ticket 工单聚合。
 type Ticket struct {
-	ID          string    `json:"id"`
-	Owner       string    `json:"owner"`
-	SessionID   string    `json:"session_id"` // 所属大群会话
-	GroupID     string    `json:"group_id"`   // 所属群（项目边界；空=未挂群，老路径兼容）
-	Title       string    `json:"title"`
-	Goal        string    `json:"goal"`
-	Acceptance  string    `json:"acceptance"`
-	Status      Status    `json:"status"`
-	BotID       string    `json:"bot_id"`
-	WorkDir     string    `json:"work_dir"`    // 写边界 + 活动范围
-	ProjectKey  string    `json:"project_key"` // git 仓库根（记忆/决策作用域）
-	ParentID    string    `json:"parent_id"`   // 父工单（子工单场景）
-	Depth       int       `json:"depth"`       // 拆单深度，用于 subticket_max_depth
-	AttemptNo   int       `json:"attempt_no"`  // 第几次尝试（返工递增）
-	AskCount    int       `json:"ask_count"`   // 已提问次数（受 Bot 的 ask_budget 约束）
-	SpentTokens int64     `json:"spent_tokens"`
-	LastError   string    `json:"last_error"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string `json:"id"`
+	Owner       string `json:"owner"`
+	SessionID   string `json:"session_id"` // 所属大群会话
+	GroupID     string `json:"group_id"`   // 所属群（项目边界；空=未挂群，老路径兼容）
+	Title       string `json:"title"`
+	Goal        string `json:"goal"`
+	Acceptance  string `json:"acceptance"`
+	Status      Status `json:"status"`
+	BotID       string `json:"bot_id"`
+	WorkDir     string `json:"work_dir"`    // 写边界 + 活动范围
+	ProjectKey  string `json:"project_key"` // git 仓库根（记忆/决策作用域）
+	ParentID    string `json:"parent_id"`   // 父工单（子工单场景）
+	Depth       int    `json:"depth"`       // 拆单深度，用于 subticket_max_depth
+	AttemptNo   int    `json:"attempt_no"`  // 第几次尝试（返工递增）
+	AskCount    int    `json:"ask_count"`   // 已提问次数（受 Bot 的 ask_budget 约束）
+	SpentTokens int64  `json:"spent_tokens"`
+	LastError   string `json:"last_error"`
+
+	// ThreadID 线程号。默认等于工单 ID——**线程就是工单**：一条工单下的消息、
+	// 讨论、提问都归到这条线程，界面按它过滤。
+	ThreadID string `json:"thread_id,omitempty"`
+
+	// Origin 这张工单从哪来：group|private_chat|goal|dag|bot_routine|subticket。
+	// 空 = 未判定（由总管按 D25 的判定顺序补）。
+	Origin string `json:"origin,omitempty"`
+
+	// SourceRef 原始消息/事件引用（便于回溯"这句话是谁在什么时候说的"）。
+	SourceRef string `json:"source_ref,omitempty"`
+
+	// Risk 风险等级 low|medium|high：high 必须人审后才能执行不可逆动作。
+	Risk string `json:"risk,omitempty"`
+
+	// Priority 排队优先级，越大越先派。
+	Priority int `json:"priority"`
+
+	// BudgetTokens 本工单的 token 预算上限，0 = 不限。
+	BudgetTokens int64 `json:"budget_tokens"`
+
+	// DeadlineAt 截止时间，零值 = 不限。
+	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
+
+	// Mandate 开单那一刻的授权快照（JSON 文本）。事后补写就失去意义，所以随建单写入。
+	//
+	// 用 string 而不是 json.RawMessage：RawMessage 是 []byte，会让整个 Ticket 不可比较，
+	// 而"被拒时工单未被改动"这类断言依赖 ==（见 machine_test 的 TestApply_RejectsWithoutMutating）。
+	// 聚合层保持可比较是值得守住的性质。
+	Mandate string `json:"mandate,omitempty"`
+
+	// ContractID 关联的 workflow 契约。
+	ContractID string `json:"contract_id,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Validate 校验工单自身完整性。状态机迁移约束不在此（见 CanTransit）。
