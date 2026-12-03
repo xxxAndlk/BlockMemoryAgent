@@ -88,6 +88,11 @@ func NewDefaultRouter(app *App) *gin.Engine {
 		app.GroupHandler.RegisterRoutes(api)
 	}
 
+	// 工单只读端点（2026-12-04，批次 C1）：群页工单卡与工单详情页的数据源。
+	if app.TicketHandler != nil {
+		app.TicketHandler.RegisterRoutes(api)
+	}
+
 	// 会话指令模式端点（2026-10-18）：GET/PUT /sessions/:id/directive（goal/loop）。
 	if app.DirectiveHandler != nil {
 		app.DirectiveHandler.RegisterRoutes(api)

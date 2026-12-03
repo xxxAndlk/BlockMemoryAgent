@@ -32,11 +32,11 @@ function buildUploadForm(fields: Record<string, string>, images?: WireImage[], p
   return form
 }
 
-export function createSession(goal: string, images?: WireImage[], workDir?: string, gear?: SessionGear, thinking?: SessionThinking, plugins?: string[], files?: File[], directive?: SessionDirectiveSpec | null, model?: string, skills?: string[]): Promise<Session> {
+export function createSession(goal: string, images?: WireImage[], workDir?: string, gear?: SessionGear, thinking?: SessionThinking, plugins?: string[], files?: File[], directive?: SessionDirectiveSpec | null, model?: string, skills?: string[], kind?: string, groupId?: string, botId?: string): Promise<Session> {
   // 带文件附件（粘贴/上传 SQL/Excel 等）：multipart 提交，其余语义不变。
   // 会话指令（goal/loop）：multipart 以 directive 文本字段携带（SessionDirectiveSpec 的 JSON 串）。
   if (files?.length) {
-    return fetchForm('/sessions', buildUploadForm({ goal, work_dir: workDir || '', gear: gear || '', thinking: thinking || '', directive: directive ? JSON.stringify(directive) : '', model_id: model || '' }, images, plugins, skills, files))
+    return fetchForm('/sessions', buildUploadForm({ goal, work_dir: workDir || '', gear: gear || '', thinking: thinking || '', directive: directive ? JSON.stringify(directive) : '', model_id: model || '', kind: kind || '', group_id: groupId || '', bot_id: botId || '' }, images, plugins, skills, files))
   }
   const body: Record<string, unknown> = { goal }
   if (images?.length) body.images = images
@@ -53,6 +53,11 @@ export function createSession(goal: string, images?: WireImage[], workDir?: stri
   if (skills?.length) body.skills = skills
   // 会话指令模式（goal/loop）：仅非常模式携带；objective 由后端自动回落为消息内容，前端不传。
   if (directive) body.directive = directive
+  // 会话归属（2026-12-04，批次 C2）：群总管入口会话必须带 kind+group_id；
+  // 后端解析不到群会拒绝建会话（不自动建群/建目录）。
+  if (kind) body.kind = kind
+  if (groupId) body.group_id = groupId
+  if (botId) body.bot_id = botId
   return fetchJson('/sessions', { method: 'POST', body: JSON.stringify(body) })
 }
 

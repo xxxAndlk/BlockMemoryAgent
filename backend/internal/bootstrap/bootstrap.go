@@ -88,6 +88,7 @@ type App struct {
 	BotRoster           bot.Roster                    // Bot 名册（内存索引，SuperAgent 模式 Phase 1）
 	BotHandler          *server.BotHandler            // Bot HTTP 处理器（/api/bots/*）
 	GroupHandler        *server.GroupHandler          // 群 HTTP 处理器（/api/groups/*，项目边界）
+	TicketHandler       *server.TicketHandler         // 工单只读处理器（/api/tickets/*）
 	FlowEngine          *flow.Engine                  // 可视化编排引擎（2026-10-18）
 	FlowHandler         *server.FlowHandler           // 可视化编排 HTTP 处理器（/api/flow/*）
 	GoalManager         *goal.Manager                 // 指令模式管理器（goal 目标 / loop 循环，2026-10-18）
@@ -1634,6 +1635,13 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		}
 	}
 
+	// 第十九步附a3：工单只读端点（2026-12-04，批次 C1）。
+	// 列表与详情给群页/工单页；写入口仍在 superagent.Core，HTTP 不开口子。
+	var ticketHandler *server.TicketHandler
+	if pgStore != nil {
+		ticketHandler = &server.TicketHandler{DB: pgStore.DB(), Owner: botOwner}
+	}
+
 	// 第十九步附b：SuperAgent 工单控制面（Bot 模式 Phase 2，2026-12-02）。
 	// 把 10 个工单工具注册进 Registry 并接线 Core/Executor。
 	// 失败只告警不阻断：工单能力缺失只影响 Bot 模式，既有会话与 AgentTeam 路径不受影响。
@@ -1914,6 +1922,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		BotRoster:         botRoster,
 		BotHandler:        botHandler,
 		GroupHandler:      groupHandler,
+		TicketHandler:     ticketHandler,
 		FlowEngine:        flowEngine,
 		FlowHandler:       flowHandler,
 		GoalManager:       goalManager,

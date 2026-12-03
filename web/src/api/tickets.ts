@@ -1,0 +1,119 @@
+import { fetchJson } from './client'
+
+/** 工单状态（与后端 ticket 状态机一致）。 */
+export type TicketStatus =
+  | 'open'
+  | 'ready'
+  | 'assigned'
+  | 'running'
+  | 'pending_acceptance'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+
+/** 工单（与后端 store.TicketRow 对齐）。 */
+export interface TicketRow {
+  id: string
+  owner: string
+  session_id: string
+  /** 所属群（项目边界）。 */
+  group_id: string
+  title: string
+  goal: string
+  acceptance: string
+  status: TicketStatus | string
+  bot_id: string
+  work_dir: string
+  project_key: string
+  parent_id: string
+  depth: number
+  attempt_no: number
+  ask_count: number
+  spent_tokens: number
+  last_error: string
+  thread_id?: string
+  origin?: string
+  source_ref?: string
+  /** 在等谁：human|bot|dependency|budget|router。 */
+  waiting_on?: string
+  risk?: string
+  priority: number
+  budget_tokens: number
+  deadline_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface TicketEventRow {
+  id: number
+  ticket_id: string
+  owner: string
+  seq: number
+  kind: string
+  from_status: string
+  to_status: string
+  actor_type: string
+  actor_id: string
+  detail?: unknown
+  created_at: string
+}
+
+export interface TicketAttemptRow {
+  id: string
+  ticket_id: string
+  attempt_no: number
+  bot_id: string
+  agent_id: string
+  status: string
+  seed_goal: string
+  result_summary: string
+  spent_tokens: number
+  started_at?: string
+  finished_at?: string
+}
+
+export interface ListTicketsQuery {
+  group?: string
+  bot?: string
+  session?: string
+  project_key?: string
+  thread?: string
+  waiting_on?: string
+  /** 逗号分隔多值，如 `pending_acceptance,assigned`。 */
+  status?: string
+  limit?: number
+}
+
+function queryString(q: ListTicketsQuery): string {
+  const parts: string[] = []
+  const add = (k: string, v?: string | number) => {
+    if (v === undefined || v === null || v === '') return
+    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+  }
+  add('group', q.group)
+  add('bot', q.bot)
+  add('session', q.session)
+  add('project_key', q.project_key)
+  add('thread', q.thread)
+  add('waiting_on', q.waiting_on)
+  add('status', q.status)
+  add('limit', q.limit)
+  return parts.length ? `?${parts.join('&')}` : ''
+}
+
+export function listTickets(q: ListTicketsQuery = {}): Promise<{ tickets: TicketRow[] }> {
+  return fetchJson(`/tickets${queryString(q)}`)
+}
+
+export function getTicket(
+  id: string,
+  afterSeq = 0,
+): Promise<{
+  ticket: TicketRow
+  events: TicketEventRow[]
+  attempts: TicketAttemptRow[]
+  events_error?: string
+  attempts_error?: string
+}> {
+  return fetchJson(`/tickets/${id}${afterSeq > 0 ? `?after_seq=${afterSeq}` : ''}`)
+}

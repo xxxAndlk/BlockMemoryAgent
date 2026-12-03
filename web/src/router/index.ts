@@ -26,6 +26,32 @@ const routes: Array<RouteRecordRaw> = [
         component: () => import('@/views/projects/index.vue'),
         meta: { title: '工作目录', icon: 'FolderOpened' }
       },
+      // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
+      // 群页是项目边界（成员 + 工单 + 群会话入口）；群详情不进菜单，经 /groups/:id 进入。
+      {
+        path: 'groups',
+        name: 'Groups',
+        component: () => import('@/views/groups/index.vue'),
+        meta: { title: '群', icon: 'ChatLineSquare' }
+      },
+      {
+        path: 'groups/:id',
+        name: 'GroupDetail',
+        component: () => import('@/views/groups/detail.vue'),
+        meta: { title: '群详情', icon: 'ChatLineSquare' }
+      },
+      {
+        path: 'bots',
+        name: 'Bots',
+        component: () => import('@/views/bots/index.vue'),
+        meta: { title: 'Bot 花名册', icon: 'Avatar' }
+      },
+      {
+        path: 'tickets',
+        name: 'Tickets',
+        component: () => import('@/views/tickets/index.vue'),
+        meta: { title: '工单', icon: 'Tickets' }
+      },
       {
         path: 'skills',
         name: 'Skills',

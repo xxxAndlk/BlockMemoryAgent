@@ -119,6 +119,15 @@ onMounted(loadStatus)
 // /projects、/session 路由仍可用（后者由目录树与首页的跳转进入）。
 const menuGroups = [
   {
+    // SuperAgent / Bot 模式（2026-12-04，批次 C）：群是项目边界，Bot 是群里的人，工单是执行单元。
+    title: '协作',
+    items: [
+      { path: '/groups', title: '群', icon: 'ChatLineSquare' },
+      { path: '/bots', title: 'Bot 花名册', icon: 'Avatar' },
+      { path: '/tickets', title: '工单', icon: 'Tickets' },
+    ],
+  },
+  {
     // 「工作目录」页不只是目录清单：项目偏好、测试助手、目录增删都在这，侧栏树再方便也替代不了
     title: '资源库',
     items: [

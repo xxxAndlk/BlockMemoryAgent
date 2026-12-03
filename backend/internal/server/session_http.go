@@ -245,6 +245,10 @@ type sessionSummary struct {
 	Gear      string     `json:"gear,omitempty"`
 	Thinking  string     `json:"thinking,omitempty"`
 	TrustMode string     `json:"trust_mode,omitempty"`
+	// 会话归属（2026-12-04，批次 C2）：群页据此认领「这个群的群会话」，不必另存映射。
+	Kind    string `json:"kind,omitempty"`
+	GroupID string `json:"group_id,omitempty"`
+	BotID   string `json:"bot_id,omitempty"`
 }
 
 // toSessionSummary 把会话 DTO 投影成列表摘要（EndedAt 零值表示未结束，不下发）。
@@ -261,6 +265,9 @@ func toSessionSummary(s *agent.Session) sessionSummary {
 		Gear:      s.Gear,
 		Thinking:  s.Thinking,
 		TrustMode: s.TrustMode,
+		Kind:      s.Kind,
+		GroupID:   s.GroupID,
+		BotID:     s.BotID,
 	}
 	if !s.EndedAt.IsZero() {
 		end := s.EndedAt

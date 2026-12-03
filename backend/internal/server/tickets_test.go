@@ -1,0 +1,175 @@
+// tickets_test.go 工单只读端点测试。
+//
+// 不连库：handler 的查询函数可注入，这里只覆盖 HTTP 层语义——
+// 参数解析（group/status 多值/limit 截断）、404 映射、事件流/attempt 的降级返回。
+// SQL 真伪由 store 包的 tickets 测试覆盖。
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+)
+
+// fakeTicketStore 记录最后一次筛选条件，返回固定行。
+type fakeTicketStore struct {
+	gotFilter  store.ListTicketsFilter
+	rows       []store.TicketRow
+	events     []store.TicketEventRow
+	attempts   []store.TicketAttemptRow
+	eventsErr  error
+	attemptsEr error
+	getErr     error
+	called     bool
+}
+
+func (f *fakeTicketStore) list(ctx context.Context, db *sql.DB, filter store.ListTicketsFilter) ([]store.TicketRow, error) {
+	f.called = true
+	f.gotFilter = filter
+	return f.rows, nil
+}
+
+func (f *fakeTicketStore) get(ctx context.Context, db *sql.DB, id string) (*store.TicketRow, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return &store.TicketRow{ID: id, Title: "t"}, nil
+}
+
+func (f *fakeTicketStore) eventsFn(ctx context.Context, db *sql.DB, id string, afterSeq int64, limit int) ([]store.TicketEventRow, error) {
+	return f.events, f.eventsErr
+}
+
+func (f *fakeTicketStore) attemptsFn(ctx context.Context, db *sql.DB, id string) ([]store.TicketAttemptRow, error) {
+	return f.attempts, f.attemptsEr
+}
+
+func newTicketRouter(f *fakeTicketStore) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &TicketHandler{
+		DB:           &sql.DB{}, // 非 nil 即视为已接线；查询函数全部注入，不会真用
+		Owner:        "u1",
+		ListTickets:  f.list,
+		GetTicket:    f.get,
+		ListEvents:   f.eventsFn,
+		ListAttempts: f.attemptsFn,
+	}
+	h.RegisterRoutes(r.Group("/api"))
+	return r
+}
+
+func TestTicketListParsesFilters(t *testing.T) {
+	f := &fakeTicketStore{rows: []store.TicketRow{{ID: "t1"}}}
+	r := newTicketRouter(f)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/tickets?group=g1&bot=bot_a&session=s1&status=pending_acceptance,running&limit=9999&waiting_on=human", nil)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !f.called {
+		t.Fatal("list 未被调用")
+	}
+	got := f.gotFilter
+	if got.Owner != "u1" || got.GroupID != "g1" || got.BotID != "bot_a" || got.SessionID != "s1" || got.WaitingOn != "human" {
+		t.Fatalf("筛选字段解析错误: %+v", got)
+	}
+	if len(got.Statuses) != 2 || got.Statuses[0] != "pending_acceptance" || got.Statuses[1] != "running" {
+		t.Fatalf("status 多值解析错误: %v", got.Statuses)
+	}
+	// limit 超过 200 被截断（防止一次拉全库把页面拖死）。
+	if got.Limit != 200 {
+		t.Fatalf("limit 应截断到 200，实际 %d", got.Limit)
+	}
+
+	var resp struct {
+		Tickets []store.TicketRow `json:"tickets"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if len(resp.Tickets) != 1 || resp.Tickets[0].ID != "t1" {
+		t.Fatalf("响应工单错误: %+v", resp.Tickets)
+	}
+}
+
+func TestTicketListEmptyReturnsArray(t *testing.T) {
+	f := &fakeTicketStore{}
+	r := newTicketRouter(f)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tickets", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	// 前端 v-for 遇到 null 会报错；空列表必须序列化成 []，不能是 null。
+	var resp map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if string(resp["tickets"]) != "[]" {
+		t.Fatalf("空列表应为 []，实际 %s", resp["tickets"])
+	}
+}
+
+func TestTicketGetNotFound(t *testing.T) {
+	f := &fakeTicketStore{getErr: store.ErrTicketNotFound}
+	r := newTicketRouter(f)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tickets/t404", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("不存在工单应 404，实际 %d", w.Code)
+	}
+}
+
+func TestTicketGetDegradesHistoryErrors(t *testing.T) {
+	f := &fakeTicketStore{
+		getErr:     nil,
+		eventsErr:  context.DeadlineExceeded,
+		attemptsEr: context.Canceled,
+	}
+	r := newTicketRouter(f)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tickets/t1?after_seq=7", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("历史读取失败不应阻断详情，实际 %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Ticket        store.TicketRow          `json:"ticket"`
+		Events        []store.TicketEventRow   `json:"events"`
+		Attempts      []store.TicketAttemptRow `json:"attempts"`
+		EventsError   string                   `json:"events_error"`
+		AttemptsError string                   `json:"attempts_error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if resp.Ticket.ID != "t1" {
+		t.Fatalf("主体工单应在响应里: %+v", resp.Ticket)
+	}
+	if resp.EventsError == "" || resp.AttemptsError == "" {
+		t.Fatalf("降级原因应透出: %+v", resp)
+	}
+	if string(mustRaw(t, w.Body.Bytes(), "events")) != "[]" {
+		t.Fatalf("事件读取失败时 events 应为 []")
+	}
+}
+
+func mustRaw(t *testing.T, body []byte, key string) json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	return m[key]
+}
