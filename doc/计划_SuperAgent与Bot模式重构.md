@@ -279,6 +279,123 @@
 
 **为什么私聊里的活也开工单，而不是让 Bot 在聊天里直接干**：一是一件活一个干净上下文，干完结算、下次同仓库能接上；二是聊天上下文不被杂事撑大；三是和总管用同一条铁律，只有一套规则。代价是多一跳（对话上下文 → 工单上下文），对杂事可以接受。
 
+#### 2.6.1 Bot 的定义与整体流程（D27 提案，2026-12-02，**待确认**）
+
+**一句话**：Bot 不是「某个角色的化身」，而是 **domain 类型 + 一份给定的职责**。
+预置的 8 个和你新建的是同一种东西，只有数据不同。
+
+**现状为什么不对（按角色）**
+
+| 问题 | 表现 |
+|---|---|
+| 定义散在三处 | `config/roles.yaml`（工具、模型）、`pkg/prompts/fixed_roles.go`（职责提示词，编译进二进制）、`internal/bot/builtin.go`（名字、人设、选人描述）。改一个预置 Bot 的职责要改代码重新发版 |
+| 双轨 | `role_id` 非空走「内置岗位」，为空走「自定义岗位」：两套校验、两套提示词拼装；自定义 Bot 还拿不到公共纪律段 |
+| 身份被角色绑死 | 想给代码助手加个联网工具得改 yaml；想再建一个「只负责支付模块的代码助手」只能从零写 |
+| 两套 ID 指同一个东西 | `code_assistant` 与 `bot:bot_code_assistant` 并存；旧 meta/domain 仍可直接派前者 |
+| `model_id` 是死字段 | 只在存储与接口之间原样往返，没人拿它选模型：预置 Bot 靠值拷贝角色的模型配置，自定义 Bot 用零值回落 |
+| 职责边界来源错位 | 派发时内核要的 `responsibility`（防长循环里角色漂移）传的是**工单标题**，不是这个 Bot 的职责 |
+
+**Grok Bot 的做法**（[创建与管理](https://docs.x.ai/grok-bot/bots)、[工作原理](https://docs.x.ai/grok-bot/how-grok-bot-works)）
+
+| Grok Bot | 做法 | 对 BMA 的启发 |
+|---|---|---|
+| Bot 是什么 | 长期共事的队友：名字 + 头像 + 一句话岗位 + **一份明确的职责** + 自己的对话与记忆 | 身份与职责都属于 Bot 这一行数据 |
+| 怎么建 | **不选类型**：起个名，第一条消息告诉它「职责、信息来源、哪些操作要批准」 | 建 Bot = 起名 + 写职责 + 勾工具，没有「选角色」这一步 |
+| 一个 Bot 一件事 | 「说不出一句话的职责，就是两个 Bot」 | 职责是一段必填说明，不是一个枚举 |
+| 主 Bot | 主要联系人，协调其他 Bot；活从它进，可以转给专职 Bot | = 总管（只转，不干） |
+| 何时单开 Bot | 同类请求反复出现、有自己的来源 / 规则 / 日程 | 新建走界面，不改配置文件 |
+| 能力形状 | Grok Build 的子类型只有 `general-purpose` / `explore` / `plan`，是**默认工具集**不是身份 | 工具面显式存在 Bot 上；预置 Bot 兼作模板（复制一个来改） |
+| 人设 | 只是行为叠加层（语气、关注点），与能力分开 | `persona` 保留为可选 |
+| 复用 | 复制 Bot（带配置不带历史）、分享为模板 | 复制 = 复制职责 + 工具 + 模型 |
+
+**新定义**（一个 Bot 一行）
+
+```yaml
+id: bot_code_assistant
+name: 代码助手            # 名字
+duties: |                 # 给定的职责（必填）：做什么、做到什么程度、不碰什么
+  负责新增功能、改业务逻辑、重构、修 bug。
+  改完要自己验证：能跑测试就跑测试，跑不了至少编译/执行一次。
+description: 写实现的人……   # 给总管看的一句话：什么活找他（选人依据）
+persona: ……               # 怎么说话（可选）
+tools: [ReadFile, WriteFile, EditFile, RunCommand, ……]   # 显式工具面
+skills: []
+model: {ref: ark-deepseek-v4-flash, thinking: medium}   # 这个 Bot 自己的模型
+wall_clock_min: 0         # 每单默认时限；0 = 全局默认
+max_parallel: 1
+ask_budget: 3
+```
+
+- **没有 `type`，没有 `role_id`**：类型恒为 domain，由代码合成时写死。
+- **原来的双轨合并**：`role_id` + `custom_post{title, prompt, tools}` + `tools` → `duties` + `tools`。
+  预置的 8 个和你新建的是同一种行，只是预置行自带了职责 / 工具 / 模型。
+- **工具面显式**：运行时只认 `tools`。新建时从目录里勾，或者「复制一个预置 Bot 来改」。
+- **预置行可以改**：`builtin` 只表示「启动时补缺」与「不物理删除」，职责 / 工具 / 模型都能在界面上改。
+
+**提示词拼装**（所有 Bot 一条路径）
+
+```
+【Worker 通用纪律】  ← 新增 prompts.BotWorker：承接一整张工单怎么干（自己查、自己改、自己验证、对验收标准负责、不派兵）
+【你的职责】        ← duties
+【人设】            ← persona（可选）
+```
+
+预置 8 个的职责段**照搬现在 `fixed_roles.go` 里的内容**（都是跑过真实任务的），只是从
+「编译进二进制」变成「种子数据」。通用纪律段不照搬旧的 `LeafCommonBlock`——那一段是
+「规格已给死的叶子」口径（不探索直接写、集成由上级负责），与 Bot 的位置不符，按 Bot 重写。
+新增提示词段属语义变更，`prompts.Version` 要 bump。
+
+**整体流程**
+
+```
+① 建 Bot   预置 8 个启动播种（只补缺不覆盖）；自己建的走界面：
+           起名 → 写职责 → 勾工具（或复制一个预置的）
+           ↓ 写 bots 表（带 owner）→ 注册运行时角色 bot:<id>（恒 domain，Parents=[bot_router]）
+② 建群     绑定一个已存在的工作目录 → 拉 Bot 进群
+③ 下指令   你对总管说 → 总管判定进哪个群 → 读群成员 Bot 的 description → 开单 / 拆单 / 派单
+           ↓ responsibility 传 Bot 的职责（不再传工单标题）
+④ 执行     assign_ticket → 新起一个隔离的子 Agent（角色 bot:<id>）
+           提示词 = Worker 通用纪律 + 这个 Bot 的职责 + 人设；工具 = Bot.tools；模型 = Bot.model
+           Bot 自己把活干完（不派兵）→ pending_acceptance
+⑤ 验收     通过 → done，回执回到群；不通过 → 打回 / 重摇
+⑥ 改 Bot   界面上改职责 / 工具 / 模型 → 热重载，下一单生效（进行中的不受影响）
+```
+
+**迁移**
+
+- `bots` 表：`role_id`、`custom_post` 退役（留列、停读写）；新增 `duties`、`thinking`、`temperature`、
+  `wall_clock_min`；`description`、`tools`、`model_id`、`skills` 直接复用。
+- 已播种的 8 行：一次性补齐 `duties` / `tools` / `model_id`（只补空字段）。
+- `roles.yaml` 的 8 个固定角色：Bot 不再引用；留给旧 meta/domain 路径，批次 K 随旧路径一起删。
+
+**与 Grok 刻意不同的两点**
+
+1. **总管不干活**（D1）：Grok 的主 Bot 自己也能干；这里一律开工单，账本才完整。
+2. **一单一隔离**：Grok 的 Bot 有跨任务的对话与记忆；这里每张工单是新的干净上下文。
+   Bot 的长期记忆（Grok 的「规则 + 工作日志」）是后续批次，用记忆层做，不靠复用会话。
+
+   顺带发现一处要修的：Bot 改成 domain 之后，`dispatchOne` 里三项**只为旧 DomainAgent 续作
+   设计**的行为会落到每一张工单上（以下是读代码的结论，尚未实跑）：
+
+   | 行为 | 位置 | 对工单的影响 |
+   |---|---|---|
+   | 同名热驻槽复用 | `resolveIdleSiblingReuse` | 同一个 Bot 的下一单可能接进还热驻着的上一单会话 |
+   | 领域档案冷复活 | `applyDomainProfileSeed`（hook 已在 `bootstrap.go` 接线） | 命中旧档案时改写工单正文，并把 Bot 的显示名换成档案正名 |
+   | 热驻派发 | `dispatchHotDomain`（`domain_hot_resident_enabled: true`） | 走常驻 goroutine；它与工单绑定的回写能否对上，从没实跑过 |
+
+   **Bot 派发跳过这三项**（一单一隔离是既定原则）。做法是在 `DispatchBoundTask` 里带一个
+   显式标记，只影响受控入口，旧调用方行为不变；B0 实跑必须验这一条。
+
+**实施顺序**（确认后约 1–1.5 天）
+
+| # | 做什么 | 要点 |
+|---|---|---|
+| 1 | 数据模型 | `BotSpec` 去掉 `RoleID` / `CustomPost`，加 `Duties` / `Thinking` / `Temperature` / `WallClockMin`；`Validate` 改为「职责必填 + 工具逐个过目录」；migration 027 与 `EnsureBotsSchema` 同步 |
+| 2 | 角色合成 | `RoleFor` 收成一条路径（恒 domain）；新增 `prompts.BotWorker`，bump `Version` |
+| 3 | 种子 | 预置 8 个自带职责 / 工具 / 模型；存量行只补空字段 |
+| 4 | 派发 | `Executor` 的 `Responsibility` 改取 Bot 的职责；`DispatchBoundTask` 对 Bot 跳过热驻、同名复用、领域档案冷复活（显式标记，旧调用方不变） |
+| 5 | 接口与清理 | API 字段同步；删 `BuiltinRoleIDs` / `ResolveBuiltin`；测试先红后绿；文档 |
+
 ### 2.7 记忆模型：按作用域存放，每个工单开工时重新装配
 
 **原则**：记忆不放在上下文里，按"跟谁走"分层存放；每单开工给 Worker 编一个干净的窗口；工单结束时做一次"记忆结算"。
@@ -493,6 +610,7 @@
 | D14 | 聊天与干活 | **聊天上下文只读，落盘走工单** | 总管、Bot 对话上下文同一规则；代码约束 |
 | D15 | 执行面与问答面 | **群的两个面** | 稳定 Bot 名寻址；线程既是执行现场也是讨论现场 |
 | D26 | **角色类型体系**（2026-12-02 定稿） | **Router = Meta / Bot = Domain / 叶子 = Fixed** | 不是风格选择，是 `role.Registry.CanCall` 的硬前置：规则 3 写明「目标为 domain 时调用方必须是 meta」，Domain→Domain 一律拒绝（内核防同级乱派）。所以「Bot 是 domain」和「总管是 meta」绑定——写错一个，整条派工链在权限门静默失败，报错文案还是 `cannot be called by`（看着像工具面问题）。<br>• **Router（`bot_router`）**：yaml `type: meta`，12 个工单工具，零执行工具。Meta 类型同时让 `IsMetaRole` 的 ~20 处「会话顶层」判定正确（不注册 activity 心跳、不可直连、agentID==sessionID）。<br>• **Bot（`bot:<id>`）**：合成 `Type = domain`（不是 dynamic）。Bot 是「承接一整块活的 Worker」，domain 才是这个语义；dynamic 是「不可再派发」的叶子语义。<br>• **叶子助手（scout / light）**：`type: fixed`、`CanBeCalled = true`、**`Parents` 必须为空**。Parents 里写的是**字面量角色 ID**（`meta`/`domain`），不是类型——Bot 的 ID 形如 `bot:bot_code_assistant`，永远匹配不上，非空会让**任何** Bot 都派不动叶子，且静默无报错。<br>• **Bot 不派兵**：8 个内置岗位的工具面全部没有 `call_sub_agent`，由测试锁住。工单是唯一执行单元；Bot 内派兵会让工单状态机/预算/验收看不到中间层。拆活是 Router 的职责（`split_ticket` + 多张工单）。<br>• **小角色不是 Bot 的下属**：scout/light 自己也是 Bot（8 个内置名册成员），由 Router 按任务描述选中、直接开工单。Bot 之间平级，靠工单解耦 |
+| D27 | **Bot 的定义**（2026-12-02 提案，**待确认**） | **Bot = domain 类型 + 一份给定的职责**，不再映射 `roles.yaml` 的固定角色（取代 D7 的「一一对应」与 D18 的「岗位」双轨） | 职责、工具面、模型都是 Bot 这一行上的数据，预置的 8 个与用户新建的是同一种行；参考 Grok Bot（建 Bot 不选类型，只给职责）。详见 §2.6.1 |
 | D25 | 入口 | **没有「大群」这个统一入口**（2026-12-02 用户第三次改定，取代 D1 的「唯一总体大群」） | 平时直接对总管（Router）下指令；总管按内容判定该进哪个群（已绑定工作区的群），把工单落在那个群里。群退化为**工作区边界 + 工单归属 + 成员范围**，不再是「必须先进入的页面/会话」。判定顺序（代码实现，不靠模型自由发挥）：① 工单明确给了 `group_id` 就用它；② 否则按工作目录找已绑定该目录的群（`bot_groups.work_dir`）；③ 都没有 → 问用户一次（选已有目录）或建议建群。不猜、不自动建群、不自动 `mkdir` |
 | D16 | 存量会话 | **直接清除，不留**（用户已定） | 保留工作目录、画像、记忆、技能；旧会话里的决定不导出不迁移 |
 | D17 | `.bma` | **整个不进 git**（用户已定） | `.gitignore` 改为任意层级 |
