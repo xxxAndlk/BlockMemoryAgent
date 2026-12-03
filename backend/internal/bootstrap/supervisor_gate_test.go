@@ -7,7 +7,10 @@ package bootstrap
 // 会让每个新会话都变成总管，用户第一句话就被要求"先建群"，却没有任何地方能建。
 // 所以默认关闭，与 superagent 接线/B0 实跑解耦。
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestShouldInjectSupervisor(t *testing.T) {
 	cases := []struct {
@@ -32,18 +35,9 @@ func TestShouldInjectSupervisor(t *testing.T) {
 		if !c.want {
 			if reason == "" {
 				t.Errorf("%s: 不注入时必须给出原因（要进启动日志）", c.name)
-			} else if c.contains != "" && !contains(reason, c.contains) {
+			} else if c.contains != "" && !strings.Contains(reason, c.contains) {
 				t.Errorf("%s: 原因 %q 应含 %q", c.name, reason, c.contains)
 			}
 		}
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
