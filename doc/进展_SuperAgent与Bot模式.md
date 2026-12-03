@@ -1,6 +1,6 @@
 # SuperAgent 与 Bot 模式 — 进展与下一阶段
 
-> **快照：2026-12-03，代码 `3c039e3`。** 本文只回答两件事：现在做到哪了，接下来做什么。
+> **快照：2026-12-04，代码 `45de388`。** 本文只回答两件事：现在做到哪了，接下来做什么。
 >
 > 设计与取舍不在这里重复，见[总计划](计划_SuperAgent与Bot模式重构.md)（v0.8）、[详设](设计文档_SuperAgent与Bot模式.md)（v0.8）、[后续执行计划](计划_SuperAgent后续执行计划.md)（批次详单）。逐项改动见[变更](变更.md)第十六至十九批。
 >
@@ -8,25 +8,30 @@
 
 ## 0. 一页结论
 
-**零件齐了，链路没通。**
+**链路接上了：Worker 干完，工单会到「待验收」。**
 
-工单状态机、Core、Executor、工单工具、总管的角色与提示词、群的两张表与 9 个端点、Bot 的新定义，都已提交并有测试，全量 44 个包通过。但到今天为止**没有一张工单被真正跑完过**：派发这一段没用真实模型实跑；Worker 干完之后，也没有任何代码把工单推到「待验收」。
+上一轮的唯一硬断点（`Executor.FinishAttempt` 没有调用方）已由 B3 接上：子 Agent 终态出口
+回调工单执行器，`done`/`unverified` → `pending_acceptance`，`failed` → `failed`。同时补了
+群归属（会话带 `group_id`，工单落到群、成员校验生效）、总管每轮的【群成员名册】与
+【工单索引】、以及两项硬门（Bot 并发上限、工单目录必须在群目录内）。`prompts.Version`
+升到 `20261204-1`。
 
 ```
 你说话
-  → 总管开单          有测试。提示词没跟上 D25
-  → 派给群里的 Bot    有测试。成员校验在总管入口下不生效
-  → Worker 干活       有测试，没用真实模型实跑
-  → 完成              断：没有代码调用 FinishAttempt，工单停在「进行中」
-  → 待验收、回执      没做
+  → 总管开单          有测试。提示词已对齐 D25（群=项目边界 / 目录匹配 / 群内挑人 / 先看工单索引）
+  → 派给群里的 Bot    有测试。群 ID 随会话 runCtx 注入，成员校验不再空转
+  → Worker 干活       有测试，仍未用真实模型实跑（B0）
+  → 完成              已接通（B3）：终态回调把工单推到「待验收」，带尝试号 fence
+  → 待验收、回执      工单状态能到，但**回投群消息没做**（B4）；控制命令没接线（B5）
 ```
 
-以上「有测试」指的是单元测试和真库测试。**这一轮没有起过服务**，接口和启动播种都没有在跑起来的进程里验证过。
+以上「有测试」仍指单元测试与真库测试（本批新增的真库用例已写但本机无 DSN，没跑）。
+**这一轮仍未起过服务**，接口与启动播种没有在跑起来的进程里验证过；B0 实跑仍是第一件事。
 
 | | 今天的状态 |
 |---|---|
-| 你能做的 | 开关关着（默认），一切与改造前一致。后端有建 Bot、建群、拉 Bot 入群的接口，有测试 |
-| 你还不能做的 | 页面上没有群、Bot、工单的任何界面。打开开关后总管能开单派工，Worker 会真跑，但工单会一直停在「进行中」（按代码走读的结论，未实跑） |
+| 你能做的 | 开关关着（默认），一切与改造前一致。后端有建 Bot、建群、拉 Bot 入群、建总管入口会话（`kind=superagent_home` + `group_id`）的接口，有测试 |
+| 你还不能做的 | 页面上没有群、Bot、工单的任何界面。打开开关后总管能开单派工、Worker 真跑完会到「待验收」，但**结果卡不会回到群里**（回投是 B4）、**控制命令还不能用**（B5） |
 | 下一步 | 先用真实模型把一张工单跑通（半天），再补完成回调与总管的群解析，然后做界面。界面做完之前，开关不要默认打开 |
 
 ## 1. 已交付
@@ -41,6 +46,7 @@
 | `f5d8df4` | 工单派发入口 `DispatchWorkerTask`：跳过允许名单、同名查重、依赖门、热驻。旧入口不变 |
 | `3b7d577` | D27：Bot = domain 副本 + 职责；`role_id` / `custom_post` 退役（migration 027）；`prompts.BotWorker`；播种只补缺；派发时的职责边界取 Bot 的职责 |
 | `905f27b` `3c039e3` | 入口开关 `agent.bot_mode_enabled`（默认关）与启用判定 |
+| `45de388` | 批次 B 前半：B3 完成回调（`TaskBinding.TicketDispatch` + `WithTicketFinisher` + `FinishAttemptByStatus`）；B1 会话群作用域（`session_history` 增 owner/kind/group_id/bot_id，migration 028）；B2 总管尾部上下文（【群成员名册】+【工单索引】、`list_bots` 只列群成员、提示词对齐 D25）；B6 两项硬门（Bot 并发上限、工单目录必须在群目录内） |
 
 ## 2. 定稿口径
 
@@ -57,19 +63,19 @@
 
 | 环节 | 状态 | 依据 |
 |---|---|---|
-| 总管开单 | 写完，有测试。**提示词没跟上 D25**：仍写「这个大群的入口」，没有「按目录匹配群、都没有就问一次」的规则 | `pkg/prompts/fixed_roles.go` 的 `BotRouter` |
-| 群边界 | 写完，有测试。**只在会话带群时生效**：`create_ticket` 的入参不带群，群只来自会话上下文；取不到群时成员校验直接跳过。总管入口的会话不带群 | `superagent/tickets_tool.go` 的 `IsGroupMember` |
+| 总管开单 | 写完，有测试。**提示词已对齐 D25**：群=项目边界、目录不匹配就问一次、只在群成员里挑人、开工单前先看【工单索引】 | `pkg/prompts/fixed_roles.go` 的 `BotRouter`（v `20261204-1`） |
+| 群边界 | 写完，有测试。**总管入口会话现在带群**（`CreateRequest.GroupID` → 会话 → `tool.WithGroupID` → create_ticket/assign_ticket），成员校验不再空转；群不存在则建会话失败 | `agent/service_react.go`、`superagent/tickets_tool.go` 的 `groupOf` |
 | 派发 | 写完，有测试，**没实跑**。读代码找到的四处拦截都已解决 | `DispatchWorkerTask`（`f5d8df4`） |
 | Worker | 写完，**没实跑**。提示词是 Worker 纪律 + 职责 + 人设，工具是 Bot 自己的工具面 | `superagent/executor.go` |
-| 完成 | **断**。`Executor.FinishAttempt` 是唯一把工单从「进行中」推到「待验收」的地方，生产代码里没有调用方 | 全仓库搜 `.FinishAttempt(`，非测试零命中 |
-| 回执 | **没做**。没有回投，前端也没有工单卡 | 批次 B4、C2 |
+| 完成 | **已接通（B3）**。子 Agent 终态出口经 `Dispatcher.WithTicketFinisher` 回调 `Executor.FinishAttemptByStatus`：done/unverified → `pending_acceptance`，failed → `failed`+last_error，cancelled → `cancelled`；旧尝试与已退工/已取消的迟到完成只收尾 attempt 行 | `subagent/continuation.go`、`superagent/executor.go`、`bootstrap/superagent_wire.go` |
+| 回执 | **没做**。没有回投群消息，前端也没有工单卡 | 批次 B4、C2 |
 | 控制命令 | Gate 写完，有测试，生产零调用 | 批次 B5 |
 
-另有三处「写了但没生效」：
+另有三处「写了但没生效」，本批消掉两处：
 
-- Bot 的 `wall_clock_min` 存了、校验了，但 Executor 没把它传给派发。
-- 总管看不到【工单索引】和【群成员名册】；`list_bots` 列的是全部 Bot，不是群成员。
-- Bot 的并发上限 `max_parallel`，Core 没有校验（现在只管提问预算和拆单深度）。
+- ~~总管看不到【工单索引】和【群成员名册】；`list_bots` 列的是全部 Bot~~——已注入并按群过滤。
+- ~~Bot 的并发上限 `max_parallel`，Core 没有校验~~——已在 `ready→assigned` 判。
+- **存量未消**：Bot 的 `wall_clock_min` 存了、校验了，但 `Executor` 没把它传给派发。
 
 ## 4. 打开开关会发生什么
 
@@ -78,7 +84,8 @@
 - 启动日志出现 `supervisor: 会话顶层入口 = bot_router（工单 10 个工具已就绪）`。不满足条件时打印 `supervisor 入口未启用:` 加原因。
 - **所有会话**的顶层都变成总管，包括续跑的旧会话。顶层角色是每一轮解析的，不是只在建会话时决定。关掉开关重启即恢复。
 - 总管的工具面是 12 个名字：10 个工单工具，加 `ask_user` 和 `send_message`。`WriteFile` 这类执行工具会被硬门拒绝。
-- 按代码走读，Worker 会被拉起来跑；但工单停在「进行中」，页面上看不到工单卡。总管入口下派工不校验群成员。
+- 按代码走读，Worker 会被拉起来跑；跑完经 B3 回调把工单推到 `pending_acceptance`（或 `failed`）；**页面上看不到工单卡**（界面是批次 C），**结果也不会自动贴回群里**（回投是 B4）。
+- 只有 **带 `group_id` 的会话**才做群成员校验与【名册/工单索引】注入；普通会话的工单不挂群（老路径），只适合试验。
 
 所以现在打开，只适合看着日志和数据库做实跑，不适合日常使用。
 
@@ -86,25 +93,21 @@
 
 按这个次序，前一项完成再做后一项：
 
-1. **实跑一张工单**（后续执行计划的 B0，时间盒半天）。前置条件是配好真实模型 Key。做法：用接口建群、拉 Bot 入群，打开开关并重启，对总管说一句话，看日志和 `tickets` 表。要回答七件事：
+1. **实跑一张工单**（后续执行计划的 B0，时间盒半天）。前置条件是配好真实模型 Key。做法：建群、拉 Bot 入群、建 `kind=superagent_home` + `group_id` 的总管会话，打开开关并重启，对总管说一句话，看日志和 `tickets` 表。要回答七件事：
    1. 派发能不能过权限门（总管 meta 派 Bot domain）。
    2. `assign_ticket` 之后，会话树上有没有 Worker 节点，`task_id` 是否等于 `ticket_id`。
    3. Worker 的系统提示词是「纪律 + 职责」，不含 `call_sub_agent`。
-   4. 同一个 Bot 连派两张单，第二张不应被内核的同名查重拒掉。
+   4. 同一个 Bot 连派两张单，第二张应被 **Core 的并发上限**拒（`max_parallel=1`），而不是被内核同名查重拒。
    5. 中文领域名校验对 Bot 的显示名是否通过。
-   6. `auto_dispatch_enabled: false` 与 `logical_task_mode: shadow` 对受控入口有没有副作用。
+   6. `auto_dispatch_enabled: false` 与 `logical_task_mode: shadow` 对受控入口有没有副作用（B3 已让工单回写不依赖 `attemptFinish`）。
    7. 重启之后，播种日志里没有新的补齐动作。
+   8. **新加**：Worker 结束后工单到 `pending_acceptance`，`ticket_attempts` 行状态为 `done`/`unverified`，summary 带内容；总管的下一轮能看到【工单索引】里这张单的新状态。
 
    时间盒到了还有新的拦点，就停下来把清单发给你，不闷头改内核。
-2. **完成回调**（B3）。把 `Executor.FinishAttempt` 接到子 Agent 的终态上。这是让链路闭合最短的一刀。验收：Worker 正常结束，工单到 `pending_acceptance`；异常结束，工单到 `failed` 且 `last_error` 有内容。
-3. **总管入口的群解析**（B1、B2）。把 D25 的三条落到代码和提示词：工单带群；成员校验按工单所属的群；总管提示词去掉「大群」，加上目录匹配与「问一次」（要 bump `prompts.Version`）；【工单索引】【群成员名册】注入总管上下文；`list_bots` 只列群成员。
-4. **回执与控制命令**（B4、B5）。状态迁移和「回投一条消息」同事务记账，重启后补投；`/cancel` `/accept` `/return` `/status` 不进模型，直接落状态机；启动时做一次会话树与工单的对账。
-5. **Core 两项校验**（B6）：Bot 并发上限；工单目录必须在群目录内。
-6. **界面**（批次 C）：群列表与建群、群页的工单卡、Bot 花名册与编辑器、工单列表。这一批做完，才把开关改成默认打开。
-7. **基线**（批次 F）：8 个冻结任务，用现役模式跑，可与上面并行，硬截止在删旧路径之前。现有的历史数据基线（19 个会话，首次正确交付率 94.7%）只能定预算量级，替代不了对照实验。需要真实模型 Key。
-8. **旧角色退役**（批次 K）：8 个旧角色的字面量在生产代码里还有 38 处，分布在 9 个文件（`prompts.go`、`config.go`、`service_react.go`、`dispatcher.go`、`acceptance.go`、`ready_scheduler.go`、`claim_service.go`、`demo.go`、`idle_pool.go`），另有 `config.yaml` 的 `auto_dispatch_roles`、`self_claim_roles`、`judge_role`。门禁：基线达标，且总计划 §9.2 六条全部满足。
-
-再往后的线程与问答（D）、私聊（E）、记忆（G）、事件驱动（H）、验收工作台（I）、例行任务（J）见后续执行计划，合计约 15 周。
+2. **回执与控制命令**（B4、B5）：状态迁移和「回投一条消息」同事务记账（`outbox` 表），重启后补投；`/cancel` `/accept` `/return` `/status` 不进模型，直接落状态机；启动时做一次会话树与工单的对账。另：开工单前的同任务查重（提示词已提示，代码要兜）。
+3. **界面**（批次 C）：群列表与建群、群页的工单卡、Bot 花名册与编辑器、工单列表。这一批做完，才把开关改成默认打开。
+4. **基线**（批次 F）：8 个冻结任务，用现役模式跑，可与上面并行，硬截止在删旧路径之前。需要真实模型 Key。
+5. **旧角色退役**（批次 K）：8 个旧角色的字面量在生产代码里还有 38 处，分布在 9 个文件。门禁：基线达标，且总计划 §9.2 六条全部满足。
 
 ## 6. 需要你拍板的事
 
@@ -128,11 +131,12 @@ go build ./... && go vet ./...
 go test ./internal/... ./pkg/... -count=1 -p 1
 ```
 
-- 两个 DSN 不设，真库测试自动跳过。全量一律加 `-p 1`。
-- 测试资产（顶层测试函数数）：`superagent` 59、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）。全量 44 个包通过（`905f27b` 时点实测；`3c039e3` 只动了一个测试助手，`bootstrap` 包单独复跑通过）。
-- 已知不稳定、与本重构无关的测试：`workflow.TestEngineCircuitBreaker`、`checkpoint.TestConcurrentCaptureSameWorkspace`、`agent.TestAskUserBatchFlow`、`TestDispatch_L0*`。红了先单独重跑，确认是这几条再判断。
-- `migrations/027_bot_duties.sql` 作为迁移脚本没有单独执行过。新列是启动时 `EnsureBotsSchema` 补的，真库测试走的就是这条路。
-- 提示词版本 `pkg/prompts.Version` 现为 `20261202-2`。
+- 两个 DSN 不设，真库测试自动跳过（`superagent` 的工具类用例会因此报 `core: not ready`——这是旧环境现象，不是回归）。全量一律加 `-p 1`。
+- 测试资产（顶层测试函数数）：`superagent` 61、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）。本批新增 5 条纯函数/接线用例 + 3 条真库用例（需设 DSN）。
+- 已实测通过（本机无 DSN）：`agent` / `domain/subagent` / `bootstrap` / `team` / `server` / `plugins` / `bot` / `ticket` / `store` 全量。
+- 已知不稳定/环境性、与本重构无关的测试：`workflow.TestEngineCircuitBreaker`、`checkpoint.TestConcurrentCaptureSameWorkspace`、`agent.TestAskUserBatchFlow`、`TestDispatch_L0*`；本机另缺 `@vue/compiler-sfc`，`domain/edit` 与 `domain/tool` 的两条语义编辑用例在 HEAD 上也红。红了先单独重跑确认。
+- `migrations/028_session_scope.sql` 作为迁移脚本没有单独执行过。新列是启动时 `EnsureSessionHistorySchema` 补的（真库测试走的就是这条路）。
+- 提示词版本 `pkg/prompts.Version` 现为 `20261204-1`。
 
 ## 8. 工作区状态与遗留
 
