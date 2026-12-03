@@ -16,9 +16,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/blockmemory/agent/backend/pkg/enums"
 	"github.com/blockmemory/agent/backend/pkg/prompts"
-	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // RouterRoleID Router 的角色 ID。
@@ -63,26 +61,16 @@ var RouterToolSet = func() map[string]bool {
 // IsRouterTool 是否属于 Router 工具面。
 func IsRouterTool(name string) bool { return RouterToolSet[name] }
 
-// RouterDefinition 构造 Router 的角色定义。
+// Router 的角色定义**不在这里** —— 它在 config/roles.yaml 的 fixed_roles 里
+// （id: bot_router，type: fixed，can_be_called: false，tools: 12 个工单/消息类工具）。
 //
-// Type 取 Dynamic 而非 Domain：IsOrchestratorRole 按 Type 判定，
-// Domain 类型会被当成编排者，从而**绕过** DispatchBoundTask 的执行角色门禁。
-// Router 不该具备"能被当成执行者派发"的身份，也不该具备编排者的特权，
-// 它就是一张固定的表——Dynamic + 显式工具白名单是最贴合的表述。
-func RouterDefinition() *types.RoleDefinition {
-	return &types.RoleDefinition{
-		ID:           RouterRoleID,
-		Name:         "总管",
-		Type:         enums.RoleTypeDynamic,
-		Description:  "大群入口。把用户消息拆成工单并派给合适的 Bot；自己不执行任何任务。",
-		SystemPrompt: RouterPrompt(),
-		Tools:        append([]string(nil), RouterTools...),
-		// Router 由大群直接驱动，不被任何角色"派发调用"。
-		CanBeCalled: false,
-		// 不许被谁调用——它是入口，不是被调方。
-		Parents: nil,
-	}
-}
+// 这里曾经有一个 RouterDefinition() 返回合成定义（type: dynamic），但**没有任何
+// 生产调用方**：bootstrap 走的是 LoadRoleConfig → role.Registry，读的就是 yaml。
+// 保留它只会制造一个与真实配置并存的复制品，而且类型已经和 yaml 漂移了
+// （代码 dynamic / 配置 fixed）——有人照着它改逻辑就会得到与运行时不同的结论。
+// 现在两份清单的一致性由 router_yaml_test.go 对拍守护。
+//
+// RouterRoleID 仍然是本包唯一的权威常量，bootstrap 与 yaml 都以它为准。
 
 // RouterPrompt 返回 Router 的系统提示词。
 //

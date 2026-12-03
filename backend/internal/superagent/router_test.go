@@ -9,8 +9,6 @@ package superagent
 import (
 	"strings"
 	"testing"
-
-	"github.com/blockmemory/agent/backend/pkg/enums"
 )
 
 // execToolPrefixes 执行类工具的特征前缀/关键词。
@@ -74,38 +72,10 @@ func TestRouterToolSetConsistent(t *testing.T) {
 	}
 }
 
-// TestRouterDefinition Router 角色定义的关键属性。
-func TestRouterDefinition(t *testing.T) {
-	rd := RouterDefinition()
-	if rd == nil {
-		t.Fatal("nil")
-	}
-	if rd.ID != RouterRoleID {
-		t.Errorf("ID got %q", rd.ID)
-	}
-	// Type 必须是 Dynamic：Domain/Meta 会被 IsOrchestratorRole 判为编排者，
-	// 从而绕过 DispatchBoundTask 的执行角色门禁。
-	if rd.Type != enums.RoleTypeDynamic {
-		t.Errorf("Type 应为 Dynamic, got %q（Domain/Meta 会被当成编排者）", rd.Type)
-	}
-	// Router 是入口，不被任何角色派发调用
-	if rd.CanBeCalled {
-		t.Error("Router 不该可被调用")
-	}
-	if strings.TrimSpace(rd.SystemPrompt) == "" {
-		t.Error("缺系统提示词")
-	}
-	if len(rd.Tools) != len(RouterTools) {
-		t.Errorf("定义里的工具面应等于 RouterTools")
-	}
-	// 定义里的工具面必须是拷贝，不能共享底层数组（否则外部改一处污染两处）
-	if len(rd.Tools) > 0 {
-		rd.Tools[0] = "WriteFile"
-		if RouterTools[0] == "WriteFile" {
-			t.Error("Tools 与 RouterTools 共享底层数组，改一处会污染全局")
-		}
-	}
-}
+// Router 角色定义不再是代码合成的对象——它是 config/roles.yaml 里的固定角色。
+// 原先这里断言 RouterDefinition() 返回 dynamic 类型，但那个函数没有生产调用方，
+// 且类型已与 yaml（fixed）漂移。现在改由 router_yaml_test.go 直接对拍真实配置：
+// 工具面逐项一致、无执行工具、can_be_called=false。
 
 // TestRouterPromptHardRules 提示词必须含三条硬纪律（防止有人精简掉）。
 func TestRouterPromptHardRules(t *testing.T) {

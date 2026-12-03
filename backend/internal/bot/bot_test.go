@@ -78,8 +78,17 @@ func TestRoleFor_BuiltinOverridesIdentityOnly(t *testing.T) {
 	if !strings.Contains(got.SystemPrompt, "## 人设") || !strings.Contains(got.SystemPrompt, "说话简短") {
 		t.Errorf("人设应拼进提示词，got %q", got.SystemPrompt)
 	}
-	if got.Type != enums.RoleTypeFixed {
-		t.Errorf("Type 不应被改，got %q", got.Type)
+	// Type 必须变成 dynamic（2026-12-02 修正，批次 A1）。
+	//
+	// 原来这里断言"Type 不应被改"（保持 fixed）。但 role.Registry.Register 只收
+	// dynamic/domain 两种类型——fixed 角色只能来自 roles.yaml。保持 fixed 意味着
+	// 合成结果永远注册不进注册表，而 Executor 派工用的正是 bot:<id> 这个 ID。
+	// 所以"可注册"是硬约束，Type 必须脱掉 fixed。
+	//
+	// 副作用是想要的：IsOrchestratorRole 对 Dynamic 返回 false，Worker 因此不会
+	// 自行派子 Agent——工单才是执行单元（D14 聊天只读、落盘走工单）。
+	if got.Type != enums.RoleTypeDynamic {
+		t.Errorf("Type 应为 dynamic（否则无法注册），got %q", got.Type)
 	}
 	if !got.CanBeCalled {
 		t.Error("合成角色应可被调用")

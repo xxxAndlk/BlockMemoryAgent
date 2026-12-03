@@ -1595,7 +1595,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 
 	// 第十九步附a：Bot 名册（SuperAgent 与 Bot 模式重构 Phase 1，2026-12-01）。
 	// 播种 8 个内置 Bot；失败只告警不阻断（名册缺失只影响派工，不影响已有会话）。
-	botRoster, botStore, botErr := buildBotRoster(ctx, pgStore, roleRegistry, botOwner)
+	botRoster, botStore, botErr := buildBotRoster(ctx, pgStore, roleRegistry, &botToolCatalog{reg: toolRegistry}, botOwner)
 	var botHandler *server.BotHandler
 	if botErr != nil {
 		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)

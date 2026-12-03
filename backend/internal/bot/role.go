@@ -13,6 +13,7 @@ package bot
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/blockmemory/agent/backend/pkg/enums"
@@ -53,6 +54,10 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 		out.SystemPrompt = appendPersona(base.SystemPrompt, s.Persona)
 		// Tools 刻意不动：权限只认基础角色，Bot 不得扩权。
 		out.CanBeCalled = true
+		out.Parents = withRouterParent(base.Parents)
+		// Type 必须是 dynamic：role.Registry.Register 只收 dynamic/domain
+		// （固定角色只能来自 roles.yaml）。值拷贝会把 fixed 带过来，这里脱掉。
+		out.Type = enums.RoleTypeDynamic
 		return &out, nil
 	}
 
@@ -81,7 +86,32 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 		Tools:        append([]string(nil), s.CustomPost.Tools...),
 		Skills:       append([]string(nil), s.Skills...),
 		CanBeCalled:  true,
+		Parents:      withRouterParent(nil),
 	}, nil
+}
+
+// RouterRoleID 总管的角色 ID。与 superagent.RouterRoleID 同值——这里不能 import
+// superagent（bot 是中立层，superagent 反过来依赖 bot），所以各写一份常量，
+// 由 bootstrap 的装配期测试锁住两边一致。
+const RouterRoleID = "bot_router"
+
+// withRouterParent 在父级白名单里补上总管，保持其余父级与顺序不变。
+//
+// 为什么必须补：基础角色（侦察员、速修手等）声明的是 parents: [meta, domain]，
+// 里面没有总管。role.Registry.CanCall 的第 4 条规则是「目标 Parents 非空时，
+// 调用方必须在其中」——照抄基础角色的 Parents 会让总管的派工在权限门上被拒，
+// 而报错文案是「cannot be called by」，很容易误判成工具面问题。
+//
+// 幂等：已有就不重复追加（RoleFor 可能被反复调用）。
+// 保持原顺序并在尾部追加，让日志里的父级列表稳定可读。
+func withRouterParent(parents []string) []string {
+	if slices.Contains(parents, RouterRoleID) {
+		return append([]string(nil), parents...)
+	}
+	out := make([]string, 0, len(parents)+1)
+	out = append(out, parents...)
+	out = append(out, RouterRoleID)
+	return out
 }
 
 // appendPersona 把人设拼到系统提示词尾部。人设为空时原样返回（不产生多余空行）。

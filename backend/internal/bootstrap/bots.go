@@ -12,10 +12,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
 	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // botStoreAdapter 把 store 层的函数式 API 适配成 bot 包需要的接口。
@@ -154,7 +156,7 @@ func nonNil(v []string) []string {
 //
 // 播种失败**不阻断启动**：Bot 名册缺失只影响派工，不影响已有会话与页面。
 // 但会明确告警——把它当"可降级"而非"可忽略"。
-func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *role.Registry, owner string) (bot.Roster, *botStoreAdapter, error) {
+func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *role.Registry, catalog bot.ToolCatalog, owner string) (bot.Roster, *botStoreAdapter, error) {
 	if pgStore == nil {
 		return nil, nil, fmt.Errorf("bot roster: pg store is nil")
 	}
@@ -180,7 +182,57 @@ func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *
 	if err := roster.Reload(ctx); err != nil {
 		return nil, nil, fmt.Errorf("bot roster: reload: %w", err)
 	}
+	// 注册 bot:<id> 运行时角色。**必须在 Reload 之后**：名册这时才完整。
+	if err := registerBotRoles(roster, roleReg, catalog); err != nil {
+		// 注册失败不阻断启动：单个 Bot 的岗位配置有问题不该让整个后端起不来。
+		// 但要点名是哪些 Bot——否则派工失败时只能看到"角色不存在"这种间接症状。
+		log.Printf("[bootstrap] [WARN] Bot 运行时角色注册不完整（这些 Bot 派工会失败）: %v", err)
+	}
 	return roster, adapter, nil
+}
+
+// registerBotRoles 把名册里每个 Bot 合成为运行时角色并注册。
+//
+// 这是 Executor 派工能成立的前提：派发用的目标角色 ID 是 bot:<BotID>
+// （bot.BotSpec.RuntimeRoleID），注册表里没有这个 ID 时 DispatchBoundTask
+// 会在权限门上报「角色不存在」。
+//
+// 逐个注册而不是全体失败：一个 Bot 的自定义岗位引用了不存在的工具，
+// 不该让它连累其他 Bot 派不了工。聚合错误一起告警。
+func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.ToolCatalog) error {
+	if roleReg == nil {
+		return fmt.Errorf("role registry is nil")
+	}
+	if roster == nil {
+		return fmt.Errorf("bot roster is nil")
+	}
+	var errs []string
+	for _, spec := range roster.List() {
+		var base *types.RoleDefinition
+		if !spec.IsCustomPost() {
+			base = roleReg.Get(spec.RoleID)
+			if base == nil {
+				errs = append(errs, fmt.Sprintf("%s: 基础角色 %q 不存在", spec.ID, spec.RoleID))
+				continue
+			}
+		}
+		def, err := spec.RoleFor(base, catalog)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
+			continue
+		}
+		// 已注册过就跳过：热重载会重复走到这里，不该因此报错。
+		if roleReg.Get(def.ID) != nil {
+			continue
+		}
+		if err := roleReg.Register(def); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%d 个失败: %s", len(errs), strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // botToolCatalog 把工具注册表适配成 bot.ToolCatalog。
