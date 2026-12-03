@@ -141,11 +141,19 @@ A3 的实现二选一，做的时候定：① 对总管所在的会话强制按�
 
 B0 还要顺手确认三件没实测过的事：`auto_dispatch_enabled: false` 与 `logical_task_mode: shadow` 对受控入口有没有影响；中文领域名校验对 Bot 的显示名是否通过；完成回写里的 `attemptID` 是否就是工单的尝试号（`Executor` 把它放进了 `TaskBinding.AttemptID`，但没人验证过回写确实带回来）。
 
+**B0 待验的第四件事（D27，`3b7d577`）**：工单派发现在传 `Responsibility = Bot 的 duties`（无 Bot 的老路径退回工单标题），
+且 `DispatchWorkerTask` 跳过允许名单/同父同名查重/依赖门/热驻。实跑时要看：
+
+1. 同一 Bot 连派两张单（`max_parallel=1`）→ 第二张**不应**被 `dispatchOne` 的同名查重拒掉（串行由 Core 拦，报错要来自 Core 而不是内核）；
+2. 子 Agent 的系统提示词里是「Worker 通用纪律 + 职责」，且**没有** `call_sub_agent`；
+3. Worker 完成后 `pending_acceptance` 的 summary 里 `attempt_id` 与工单尝试号一致；
+4. 杀掉进程重启：名册补齐日志里**没有**新的补齐动作（说明 `FillBotGaps` 幂等）。
+
 #### B1–B6
 
 | # | 做什么 | 锚点 |
 |---|---|---|
-| B1 | **群的顶层会话**：`session_history` 增 `owner / kind / bot_id`（总计划 5.2）；`CreateRequest` 增 `Kind`（`superagent_home`）与 `GroupID`；`resolveGearMetaRole` 对该 kind 返回 `bot_router`；会话创建即把群 ID 放进工单工具的 ctx（`tool.WithGroupID`）。群比会话长命：会话归档或重建不动群与工单 | `agent/types.go` `CreateRequest`；`agent/service_react.go` `resolveGearMetaRole`（存取方式照 `session_react.go` 的 `currentGear`）；`store/session_store.go` |
+| B1 | **群的顶层会话**：`session_history` 增 `owner / kind / bot_id`（总计划 5.2）；`CreateRequest` 增 `Kind`（`superagent_home`）与 `GroupID`；会话创建即把群 ID 放进工单工具的 ctx（`tool.WithGroupID`）。群比会话长命：会话归档或重建不动群与工单。**顶层角色已解决**（`3b7d577`）：`ReactService.SetSupervisorRole` 注入后 `resolveGearMetaRole` 恒返回 `bot_router`，B1 不必再改这一处——剩下的只是「哪种会话算总管入口」的 kind 标记与群 ctx | `agent/types.go` `CreateRequest`；`store/session_store.go` |
 | B2 | **总管运行时**：复用 ReAct 主循环，不另写循环。【工单索引】与【群成员名册】经尾部 system 块注入（与决策账本块同构：不压缩、不裁剪、确定性装配）。`list_bots` 在群里**只列成员**——现在列全部 Bot，模型看得到却派不出去，白费一轮 | 决策账本的尾部块注入（`WithDirectiveBlock`，见 CLAUDE.md「上下文治理」）；`bootstrap/superagent_wire.go` 的 `BotList` |
 | B3 | **完成回调**：把 `Executor.FinishAttempt` 接到子 Agent 终态回写处 | `subagent.Dispatcher.WithAttemptFinisher`（`bootstrap.go` 现接 `autoAttemptStore.MarkTerminal`） |
 | B4 | **结果回投 + Outbox 最小版**：`outbox` 表（总计划 5.6）；状态迁移与「回投群消息」同事务记账；启动重放 pending；先只处理回投这一类 | 新建 `internal/superagent/outbox.go`；`store` |

@@ -44,60 +44,100 @@ internal/superagent   （控制面）router / core / gate / outbox / executor / 
 ### 2.1 `internal/bot`
 
 ```go
-// BotSpec Bot 的完整定义（对应 bots 表一行 + custom_post JSONB）。
+// BotSpec 一个 Bot：domain 类型 + 一份给定的职责（D27 定稿，2026-12-02）。
+// 预置的 8 个和用户新建的是同一种行，只有数据不同；没有 type，没有 role_id。
 type BotSpec struct {
-    ID          string       // bot_<随机>，稳定不变
-    Name        string       // 展示名，用户可改
-    Avatar      string       // 头像标识（内置图标名或上传路径）
-    Persona     string       // 人设，拼进系统提示词
-    Description string       // 一句话说明，Router 据此决定派给谁
-    RoleID      string       // 内置岗位的角色 ID（8 个固定角色之一），空=用 CustomPost
-    CustomPost  *CustomPost  // 自定义岗位
-    Tools       []string     // 工具面（仅自定义岗位生效；内置岗位取角色白名单）
-    ModelID     string       // 模型覆盖，空=跟随会话/全局
-    Skills      []string     // 技能绑定
-    MaxParallel int          // 同时最多几张工单，默认 1
-    AskBudget   int          // 单工单提问预算，默认 3
-    Enabled     bool
-}
-
-// CustomPost 自定义岗位：职责说明 + 从内置目录挑选的工具面。
-type CustomPost struct {
-    Title  string   `json:"title"`   // 岗位名，如「杂事助手」
-    Prompt string   `json:"prompt"`  // 职责说明，注入系统提示词
-    Tools  []string `json:"tools"`   // 从 catalog 挑选的工具名
+    ID     string   // bot_<随机>，稳定不变
+    Owner  string   // 归属用户（多租户预留）
+    Name   string   // 展示名，用户可改
+    Avatar string   // 头像标识（内置图标名或上传路径）
+    Duties      string   // 给定的职责（必填）：做什么 / 做到什么程度 / 不碰什么
+    Description string   // 给总管看的一句话：什么活找他（选人依据）
+    Persona     string   // 人设，可选（只是说话风格，与能力分开）
+    Tools       []string // 显式工具面：运行时只认这一份，逐个过目录校验
+    Skills      []string
+    ModelID      string  // config/models.json 的条目 id；空 = 继承 domain 的模型配置
+    Thinking     string  // off|low|medium|high；空 = 模型默认 / 继承 domain
+    Temperature  float64 // 0 是合法值（基本确定），不是「未设」
+    WallClockMin int     // 每单默认时限（分钟）；0 = 全局默认（内核取较小值）
+    MaxParallel  int     // 同一 Bot 同时几张工单，默认 1
+    AskBudget    int     // 单工单提问预算，默认 3
+    Builtin      bool    // 启动补缺 + 不物理删除；职责/工具/模型都能改
+    Enabled      bool
 }
 
 // Roster 内存索引，支持热重载。
 type Roster interface {
-    Get(botID string) (*BotSpec, bool)
+    Get(botID string) (BotSpec, bool)
     List() []BotSpec
     Enabled() []BotSpec
     Reload(ctx context.Context) error
 }
 
-// Store 持久化。
-type Store interface {
-    Upsert(ctx context.Context, spec BotSpec) error
-    Get(ctx context.Context, botID string) (*BotSpec, bool, error)
-    List(ctx context.Context, owner string) ([]BotSpec, error)
-    Delete(ctx context.Context, botID string) error
+// SeedStore 播种：不存在才插入，已存在的行只补空字段。
+type SeedStore interface {
+    BotExists(ctx context.Context, botID string) (bool, error)
+    InsertBotIfAbsent(ctx context.Context, spec BotSpec) (bool, error)
+    FillBotGaps(ctx context.Context, fill BotSpec) ([]string, error)
 }
 ```
 
 **`RoleFor()` 是关键接缝**：把 `BotSpec` 变成 `types.RoleDefinition`。
 
 ```go
-// RoleFor 合成运行时角色定义（内置与自定义岗位一律 type=domain）。
-// 返回的角色由 Registry.Register 注册（ID = RuntimeRoleID() = "bot:" + bot.ID，
-// 避免与固定角色撞名）。
+// RoleFor 由 domain 角色复制出这个 Bot 的运行时角色（复制 + 改六处）。
+// 返回的角色由 Registry.Register 注册（ID = RuntimeRoleID() = "bot:" + bot.ID）。
 func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*types.RoleDefinition, error)
 ```
 
-- 内置岗位（`RoleID != ""`）：直接返回 `registry.Get(RoleID)` 的副本，仅覆盖 `Name`、`SystemPrompt`（拼人设）与 `Type`，**不覆盖工具面**——工具面仍由原角色的白名单决定，避免自定义 Bot 借内置岗位提权。
-- 自定义岗位（`RoleID == ""`）：合成 `Type: domain`、`CanBeCalled: true`、`Tools: CustomPost.Tools`。工具面**必须**再做一次目录校验（`/api/bots/catalog` 提供的集合），不在目录里的直接拒注册。
-- **`Type` 必须改成 `domain`**：`role.Registry.Register` 只收 dynamic/domain（固定角色只能来自 yaml），值拷贝会把 `fixed` 带过来；而 `dynamic` 是「不可再派发」的叶子语义，与 Bot 的位置不符。见 §2.1.1。
-- **`Parents` 追加 `bot_router`**：基础角色声明的是 `[meta, domain]`，里面没有总管；`CanCall` 规则 4 要求「目标 Parents 非空时调用方必须在其中」，照抄会让总管派工在权限门被拒。
+用户定稿口径是「**domain 复制做实事**」：Bot 是 domain 的一份副本，独立接工单干实事。
+`RoleFor` 就是一次值拷贝，再改掉「这个人是谁、干什么、能碰什么」：
+
+| 改动 | 为什么 |
+|---|---|
+| `ID` = `bot:<id>`；`Name`/`Description` = Bot 的 | 身份属于 Bot 这一行，不跟角色走 |
+| `SystemPrompt` = `WorkerPrompt(duties, persona)` | domain 的原文是「可下拆的编排者」口径，Bot 没这个能力 |
+| `Tools` = Bot 的 `tools` | 权限边界显式存在 Bot 上；不继承 domain 的 `call_sub_agent` |
+| `ModelConfig` = Bot 的（未指定则继承 domain） | 「模型沿用提前设定好的配置，可一键替换」 |
+| `CanBeCalled = true` | 总管要能派活给它 |
+| `Parents` = `withRouterParent(base.Parents)` | `CanCall` 规则 4：目标 Parents 非空时调用方必须在其中。补上`bot_router`后旧 meta 派不动它 |
+| **不动 `Type`** | `base` 是 domain，副本继承。`Register` 只收 dynamic/domain；`dynamic` 是「不可再派发」的叶子语义，与 Bot 的位置不符。见 §2.1.1 |
+
+**不继承的两处（`TestRoleFor_DoesNotInheritDomainPowers` 锁住）**：domain 的派发工具与编排提示词。
+继承了工具面 = Bot 能绕开工单在内部再派兵；继承了提示词 = 让一个没有 `call_sub_agent`
+的执行者反复去调它没有的工具。
+
+**提示词单一路径**（所有 Bot 同一条，预置与新建无差别）：
+
+```
+prompts.BotWorker          ← Worker 通用纪律（承接整张工单怎么干）
+【你的职责】 + duties
+【人设】   + persona（可选，空则整段不出现）
+```
+
+`BotWorker` 按 Bot 的位置重写，**不照搬** `LeafCommonBlock`——后者是「规格已写死的叶子」口径
+（不探索直接写、集成由上级负责），与「接整张工单、自己对验收标准负责」的 Bot 不符。
+`pkg/prompts` 有守护测试：禁词（`call_sub_agent`/下拆/叶子/上级/MetaAgent/兄弟/`submit_plan` 等）
+与必保留纪律段双向断言。
+
+#### 2.1.0 会话顶层入口（2026-12-02）
+
+Bot 模式下**会话顶层恒为总管 `bot_router`**（D25：没有「大群」统一入口，平时直接在总管入口下指令）。
+它由 bootstrap 在 superagent 接线成功后注入，不是硬编码：
+
+```go
+if err := agentSvc.SetSupervisorRole(bot.RouterRoleID); err != nil { /* 只告警 */ }
+```
+
+- **注入位置**：`agent.ReactService.resolveGearMetaRole` 的首段短路；空值 = 未启用，走档位映射
+  （fast→`doc_assistant` / daily→`domain` / cluster→`meta`），旧路径与测试行为完全不变。
+- **为什么必须注入而不是写死**：总管工具面只有 12 个工单工具。工单工具没注册（superagent 接线
+  失败）时写死会让每个会话第一次调 `create_ticket` 就撞「工具不存在」；注入失败只告警并保持
+  旧映射，是「宁可走旧路径，也不让所有会话起不来」。
+- **校验在注入侧**：角色必须存在且 `Type == meta`（会话顶层语义 + `CanCall` 规则 3 都依赖它）。
+  写错名字/类型要在启动日志里立刻看到，而不是等某个会话起跑后悄悄退回 meta。
+- **注入后与档位无关**：Bot 模式下顶层职责只剩「拆工单 + 派活」，谁跑什么由工单决定，
+  档位无从区分。档位字段保留只为兼容既有会话与 API。
 
 #### 2.1.1 角色类型体系（2026-12-02 定稿，D26）
 
@@ -106,8 +146,8 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 | 层 | 角色 ID | 类型 | 工具面 | 关键约束 |
 |---|---|---|---|---|
 | 总管 | `bot_router`（yaml 固定角色） | **meta** | 12 个工单/消息工具，零执行 | `can_be_called: false`；`IsMetaRole` 为真，因此享受「会话顶层」语义（不注册 activity 心跳、不可直连、agentID==sessionID） |
-| Bot | `bot:<id>`（运行时合成） | **domain** | 内置岗位取 yaml 白名单；自定义岗位取 `custom_post.tools`（逐个过目录） | `Parents` 含 `bot_router`；**工具面不含 `call_sub_agent`**（测试锁住） |
-| 叶子 | `scout` / `light`（yaml 固定角色） | **fixed** | 5 / 13 个只读或轻量工具 | `CanBeCalled: true`；**`Parents` 必须为空** |
+| Bot | `bot:<id>`（运行时合成） | **domain** | Bot 行上的 `tools`（逐个过目录校验） | `Parents` 含 `bot_router`；**工具面不含 `call_sub_agent`**（测试锁住） |
+| 旧叶子 | `scout` / `light`（yaml 固定角色） | **fixed** | 5 / 13 个只读或轻量工具 | **2026-12-02 起废弃**：它们的职责已搬成两个预置 Bot（`bot_scout` / `bot_light`），这里只剩旧 meta/domain 路径在用，批次 K 删除 |
 
 **为什么总管必须是 meta**：`CanCall` 规则 3 —— 「目标为 domain 时调用方必须是 meta」，`Domain→Domain` 一律拒绝。Bot 是 domain，所以总管只能是 meta。写 `fixed` 或 `domain` 都会让派工在权限门被拒，报错文案是 `cannot be called by`，极易误判成工具面问题。
 
@@ -117,7 +157,7 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 
 **Bot 不派兵**：8 个内置岗位的工具面全部不含 `call_sub_agent` / `call_sub_agents`，由 `TestBotToolFace_NoDispatchTools` 锁住。工单是唯一执行单元；Bot 内派兵会让工单状态机、`spent_estimate` 预算与验收都看不到中间层。拆活是 Router 的职责（`split_ticket` + 多张工单）。
 
-**小角色的定位**：`scout` / `light` **自己也是 Bot**（8 个内置名册成员），由 Router 按任务描述选中、直接开工单——不是「Bot 的下属」。Bot 之间平级，靠工单解耦，不靠调用链。它们同时保留 `CanBeCalled`，因此任何编排者都能把它们作为子 Agent 调起做快速摸底；`Parents` 为空正是为此。
+**小角色的定位（D27 之后）**：侦察兵 / 轻骑**自己就是 Bot**（`bot_scout` / `bot_light`，两个预置名册成员），由总管按任务描述选中、直接开工单——不是「Bot 的下属」。Bot 之间平级，靠工单解耦，不靠调用链。旧的 `scout` / `light` 固定角色已废弃（批次 K 删）。
 
 ### 2.2 `internal/ticket`
 
