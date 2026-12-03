@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/blockmemory/agent/backend/internal/bot"
@@ -311,4 +312,44 @@ func repoRolesYAMLForTest(t *testing.T) string {
 		t.Fatalf("找不到 %s（仓库布局变了要同步改这里）: %v", p, err)
 	}
 	return p
+}
+
+// TestBotToolFace_NoDispatchTools Bot 的工具面不得出现派发类工具。
+//
+// 为什么这是硬约束：工单是**唯一执行单元**（D1/D14）。Router 拆活、开工单、
+// 派给 Bot；Bot 自己干完、回执、等验收。如果 Bot 也能派子 Agent，活就会在
+// Bot 内部无限嵌套——工单状态机看不到中间层，预算 spent_estimate 统计不到，
+// 验收也只验最后回执，整条账本就断了。
+//
+// 这条同时解释「其他小角色怎么用」：scout/light 不是 Bot 的下属，它们**自己也是
+// Bot**（8 个内置名册成员），由 Router 按任务描述选中、直接开工单。Bot 之间平级，
+// 靠工单解耦，不靠调用链。
+//
+// 用真实 roles.yaml 检查：内置岗位的工具面全部来自 yaml，改 yaml 就该被发现。
+func TestBotToolFace_NoDispatchTools(t *testing.T) {
+	cfg, err := config.LoadRoleConfig(repoRolesYAMLForTest(t))
+	if err != nil {
+		t.Fatalf("加载 roles.yaml: %v", err)
+	}
+	dispatchTools := []string{
+		"call_sub_agent", "call_sub_agents", "map_sub_agents",
+		"WriteSpec", "WriteSharedMemory", // 派发的前置（spec 强制），Bot 也不该有
+	}
+	checked := 0
+	for i := range cfg.FixedRoles {
+		r := &cfg.FixedRoles[i]
+		if r.ID == botRouterRoleIDForTest {
+			continue // Router 不派 Agent，它开工单；单独由 superagent 的 yaml 测试守护
+		}
+		checked++
+		for _, banned := range dispatchTools {
+			if slices.Contains(r.Tools, banned) {
+				t.Errorf("岗位 %q 的工具面含派发类工具 %q——Bot 是 Worker 不是编排者，"+
+					"Bot 内派兵会让工单状态机与预算统计看不到中间层", r.ID, banned)
+			}
+		}
+	}
+	if checked != 8 {
+		t.Fatalf("只检查了 %d 个内置岗位，期望 8 个（roles.yaml 的 fixed_roles 变了要同步）", checked)
+	}
 }
