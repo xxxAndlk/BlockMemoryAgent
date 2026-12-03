@@ -374,17 +374,22 @@ ask_budget: 3
 2. **一单一隔离**：Grok 的 Bot 有跨任务的对话与记忆；这里每张工单是新的干净上下文。
    Bot 的长期记忆（Grok 的「规则 + 工作日志」）是后续批次，用记忆层做，不靠复用会话。
 
-   顺带发现一处要修的：Bot 改成 domain 之后，`dispatchOne` 里三项**只为旧 DomainAgent 续作
-   设计**的行为会落到每一张工单上（以下是读代码的结论，尚未实跑）：
+   顺带查实一处（读代码 + 测试复现；尚未用真实模型实跑）：Bot 是 domain 类型，于是派发
+   内核里「按 domain 类型生效」的规则本来会落到每一张工单上。它们全是写给 LLM 编排者看的
+   （拒绝文案在教调用方怎么改口），工单执行器读不了，被拒一次这张工单就 failed：
 
-   | 行为 | 位置 | 对工单的影响 |
+   | 规则 | 位置 | 对工单的影响 |
    |---|---|---|
-   | 同名热驻槽复用 | `resolveIdleSiblingReuse` | 同一个 Bot 的下一单可能接进还热驻着的上一单会话 |
-   | 领域档案冷复活 | `applyDomainProfileSeed`（hook 已在 `bootstrap.go` 接线） | 命中旧档案时改写工单正文，并把 Bot 的显示名换成档案正名 |
-   | 热驻派发 | `dispatchHotDomain`（`domain_hot_resident_enabled: true`） | 走常驻 goroutine；它与工单绑定的回写能否对上，从没实跑过 |
+   | 允许名单 `auto_dispatch_roles` | `DispatchBoundTask` | **线上配置下任何 Bot 都派不出去**：名单是三个固定叶角色，`bot:<id>` 永远不在里面 |
+   | 同父同名活跃查重 | `dispatchOne` | 同一个 Bot 并行接第二张单被拒，`max_parallel > 1` 永远不生效 |
+   | 热驻槽复用守卫 / 热驻派发 | `dispatchOne`（`domain_hot_resident_enabled: true`） | 上一单的热驻槽还在时下一单被拒一次；进了热驻就沿旧会话续作，且不处理工单绑定 |
+   | 依赖门 | `dispatchOne` | 按 LLM 计划看板判依赖，工单不在看板里 |
 
-   **Bot 派发跳过这三项**（一单一隔离是既定原则）。做法是在 `DispatchBoundTask` 里带一个
-   显式标记，只影响受控入口，旧调用方行为不变；B0 实跑必须验这一条。
+   **更正**：早先版本把「同名热驻槽复用」「领域档案冷复活」也算进来，实际它们在
+   `call_sub_agent` 工具路径里，工单派发不经过。
+
+   **做法（已落地）**：新增 `DispatchWorkerTask`（工单入口），与 `DispatchBoundTask` 共用
+   `dispatchOne` 主链，只跳过上面四项；旧入口与 LLM 派发路径行为不变。三条测试先红后绿。
 
 **实施顺序**（确认后约 1–1.5 天）
 
@@ -393,7 +398,7 @@ ask_budget: 3
 | 1 | 数据模型 | `BotSpec` 去掉 `RoleID` / `CustomPost`，加 `Duties` / `Thinking` / `Temperature` / `WallClockMin`；`Validate` 改为「职责必填 + 工具逐个过目录」；migration 027 与 `EnsureBotsSchema` 同步 |
 | 2 | 角色合成 | `RoleFor` 收成一条路径（恒 domain）；新增 `prompts.BotWorker`，bump `Version` |
 | 3 | 种子 | 预置 8 个自带职责 / 工具 / 模型；存量行只补空字段 |
-| 4 | 派发 | `Executor` 的 `Responsibility` 改取 Bot 的职责；`DispatchBoundTask` 对 Bot 跳过热驻、同名复用、领域档案冷复活（显式标记，旧调用方不变） |
+| 4 | 派发 | `Executor` 的 `Responsibility` 改取 Bot 的职责、传 Bot 的默认时限；工单入口 `DispatchWorkerTask`（**已落地**，跳过允许名单/同名查重/依赖门/热驻，旧入口不变） |
 | 5 | 接口与清理 | API 字段同步；删 `BuiltinRoleIDs` / `ResolveBuiltin`；测试先红后绿；文档 |
 
 ### 2.7 记忆模型：按作用域存放，每个工单开工时重新装配

@@ -13,8 +13,13 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/blockmemory/agent/backend/internal/agent"
+	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
+	"github.com/blockmemory/agent/backend/internal/domain/tool"
+	"github.com/blockmemory/agent/backend/internal/mailbox"
 	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/pkg/config"
 	"github.com/blockmemory/agent/backend/pkg/enums"
@@ -81,5 +86,105 @@ func TestDispatchTarget_ClaimedSameRule(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "executor roles only") {
 		t.Fatalf("自认领也应拒绝总管，得到: %v", err)
+	}
+}
+
+// ---- 工单派发入口（DispatchWorkerTask，2026-12-02 D27）----
+//
+// Bot 是 domain 类型，于是 dispatchOne 里每一条「按 domain 类型生效」的编排续作规则
+// 都会落到工单上。它们是为 LLM 编排者设计的：拒绝文案是写给能读懂并改口的调用方看的
+// （「请细分命名」「请用 reuse_agent_id」）。工单执行器读不了——被拒一次，这张工单就
+// 直接 failed。下面三条逐个钉住。
+
+// workerCtx 按生产形态构造调用方：总管就是会话顶层（agentID == sessionID），
+// 它的角色经 sessionRoleFn 解析——不是树上的子节点。
+func workerCtx() context.Context {
+	return tool.WithSessionID(agent.WithAgentID(context.Background(), "s1"), "s1")
+}
+
+func botWorkerSpec(taskID string) team.AutoTaskSpec {
+	return team.AutoTaskSpec{
+		// 受控入口要求 TaskID/AttemptID 非空做 fence（迟到结果不串单）。
+		TaskID: taskID, AttemptID: "att_" + taskID,
+		RoleID: "bot:bot_code_assistant", Domain: "代码助手",
+		Task: "把 login.go 里的变量名改成 userName", Responsibility: "负责实现与自验",
+	}
+}
+
+// newWorkerDispatchEnv 能真跑起子 Agent 的最小环境（与 idle_pool_test 同构）：
+// 过了门禁之后 dispatchOne 会在 goroutine 里起子 Agent，依赖给全，收尾路径才不会二次 panic。
+func newWorkerDispatchEnv(t *testing.T, reg *role.Registry) *Dispatcher {
+	t.Helper()
+	d := NewDispatcher(reg, &mockModelFactory{provider: &scriptProvider{lines: []string{"done"}}},
+		tool.NewBuiltinRegistry(t.TempDir(), nil, nil), mailbox.New(), agent.NopMemoryPipeline{})
+	d.WithLoopConfigByRole(func(string) agent.LoopConfig { return agent.LoopConfig{MaxIterations: 5} })
+	tr := orchestrator.NewTree("s1", nil)
+	d.WithTree(func(string) *orchestrator.Tree { return tr })
+	// 会话顶层 = 总管（bot_router，meta 类型）。
+	d.WithSessionRoleResolver(func(string) string { return "bot_router" })
+	return d
+}
+
+// TestWorkerDispatch_IgnoresLegacyAllowlist 允许名单（config auto_dispatch_roles）是 C-03
+// 给固定叶角色冷启动用的，按角色 ID 枚举；Bot 的运行时角色 ID 是 bot:<id>，名单里永远没有它。
+// 线上配置 auto_dispatch_roles: [code_assistant, test_assistant, scout] 下，任何 Bot 都派不出去。
+func TestWorkerDispatch_IgnoresLegacyAllowlist(t *testing.T) {
+	d := newWorkerDispatchEnv(t, newDispatchTargetRegistry(t)).
+		WithAutoDispatchRoles([]string{"code_assistant", "test_assistant", "scout"})
+
+	_, err := d.DispatchBoundTask(workerCtx(), botWorkerSpec("tk_a"))
+	if err == nil || !strings.Contains(err.Error(), "not in allowed set") {
+		t.Fatalf("旧入口应仍受允许名单约束（C-03 行为不变），得到: %v", err)
+	}
+	if _, err := d.DispatchWorkerTask(workerCtx(), botWorkerSpec("tk_a")); err != nil {
+		t.Fatalf("工单入口不该受允许名单约束，得到: %v", err)
+	}
+}
+
+// TestWorkerDispatch_SkipsSiblingDomainDedupe 同父同名活跃 domain 查重：同名并行会让回灌
+// 摘要分不清责任域。Bot 的展示名就是 domain 名，同一个 Bot 并行接两张单
+// （max_parallel > 1）会被它拒掉；并发上限的权威在工单侧，不在这里。
+func TestWorkerDispatch_SkipsSiblingDomainDedupe(t *testing.T) {
+	d := newWorkerDispatchEnv(t, newDispatchTargetRegistry(t))
+	d.treeFn("s1").Register(orchestrator.Node{
+		ID: "s1/bot-1", ParentID: "s1",
+		Role: "bot:bot_code_assistant", Domain: "代码助手", Status: orchestrator.StatusRunning,
+	})
+
+	_, err := d.DispatchBoundTask(workerCtx(), botWorkerSpec("tk_a"))
+	if err == nil || !strings.Contains(err.Error(), "同名活跃实例") {
+		t.Fatalf("旧入口应保留同名查重，得到: %v", err)
+	}
+	if _, err := d.DispatchWorkerTask(workerCtx(), botWorkerSpec("tk_a")); err != nil {
+		t.Fatalf("工单入口不该被同名查重拒绝，得到: %v", err)
+	}
+}
+
+// TestWorkerDispatch_DoesNotEnterHotPool 热驻槽沿上一单的会话续作，且不处理工单绑定；
+// 一单一隔离的 Bot 不进热驻池。对照组先证明这个环境里旧入口确实走热驻。
+func TestWorkerDispatch_DoesNotEnterHotPool(t *testing.T) {
+	d := newWorkerDispatchEnv(t, newDispatchTargetRegistry(t))
+	d.WithDomainHotResident(domainHotConfig{
+		Enabled: true, BaseTTL: time.Hour, ExtendPerReuse: time.Hour,
+		MaxTTL: time.Hour, MaxPerSession: 4, TaskQueueLen: 4,
+	})
+
+	hotID, err := d.DispatchBoundTask(workerCtx(), botWorkerSpec("tk_hot"))
+	if err != nil {
+		t.Fatalf("对照组：旧入口派发失败: %v", err)
+	}
+	waitForCond(t, "对照组进入热驻池", func() bool { return d.pool.slot("s1", hotID) != nil })
+
+	isoID, err := d.DispatchWorkerTask(workerCtx(), botWorkerSpec("tk_iso"))
+	if err != nil {
+		t.Fatalf("工单入口不该被热驻槽复用守卫拒绝: %v", err)
+	}
+	// 等这一单跑完再断言：真走了热驻的话，槽在收尾前就已经建好。
+	waitForCond(t, "工单子 Agent 收尾", func() bool {
+		n, ok := d.treeFn("s1").Get(isoID)
+		return ok && n.Status != orchestrator.StatusRunning
+	})
+	if s := d.pool.slot("s1", isoID); s != nil {
+		t.Fatal("工单派发进了热驻池，违背一单一隔离")
 	}
 }

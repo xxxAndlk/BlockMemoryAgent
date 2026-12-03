@@ -55,6 +55,20 @@ type AutoTaskSpec struct {
 	// 这一次执行事实，工单树才是业务权威（与 D4 一致：LogicalTaskContract
 	// 降级为单次尝试契约）。这里只是让执行侧能把尝试挂回正确工单做审计。
 	ParentTicketID string
+	// WallClockMin 本次尝试的默认时限（分钟）。>0 时作为显式墙钟传入；
+	// 内核取它与全局默认的较小值（既有口径），0 = 用全局默认。
+	// 来源是 Bot 自己的配置：侦察类 5 分钟、速修类 10 分钟这类差异以前挂在
+	// 固定角色的 spec_exempt 上，Bot 不再映射角色后由 Bot 自己声明。
+	WallClockMin int
+}
+
+// WorkerTaskDispatcher Bot 模式工单派发接口；subagent.Dispatcher 实现。
+//
+// 与 BoundTaskDispatcher 分开：两者共用 dispatchOne 主链，但工单派发不做
+// 「按 domain 类型生效」的编排续作（允许名单/同名查重/依赖门/热驻），
+// 见 subagent.DispatchWorkerTask 的注释。
+type WorkerTaskDispatcher interface {
+	DispatchWorkerTask(ctx context.Context, spec AutoTaskSpec) (agentID string, err error)
 }
 
 // BoundTaskDispatcher 受控派发接口；subagent.Dispatcher 实现。

@@ -28,10 +28,14 @@ import (
 
 // Dispatcher 受控派发入口（subagent.Dispatcher 实现）。
 //
-// 只要这两个方法，不要整个 *Dispatcher——executor 不该看见派发内核的
+// 只要这一个方法，不要整个 *Dispatcher——executor 不该看见派发内核的
 // 其余能力（批量派发、worktree、复用等），收窄接口才能让"它只能干这些"可验证。
+//
+// 走 DispatchWorkerTask 而不是 DispatchBoundTask（2026-12-02）：后者是 C-03 给固定
+// 叶角色的入口，带允许名单与「按 domain 类型生效」的编排续作（同名查重/依赖门/热驻），
+// Bot 的工单会被它们拒掉。接口上就只暴露工单入口，接错都接不了。
 type Dispatcher interface {
-	DispatchBoundTask(ctx context.Context, spec team.AutoTaskSpec) (agentID string, err error)
+	team.WorkerTaskDispatcher
 }
 
 // Executor 工单执行器。
@@ -176,7 +180,7 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 	}
 	seed := buildSeedGoal(tk.Goal, req.SeedGoal)
 
-	agentID, derr := e.disp.DispatchBoundTask(ctx, team.AutoTaskSpec{
+	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
 		SessionID: tk.SessionID,
 		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
 		TaskID: tk.ID, AttemptID: attemptID,

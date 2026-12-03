@@ -27,7 +27,7 @@ type fakeDispatcher struct {
 	agentID string
 }
 
-func (f *fakeDispatcher) DispatchBoundTask(_ context.Context, spec team.AutoTaskSpec) (string, error) {
+func (f *fakeDispatcher) DispatchWorkerTask(_ context.Context, spec team.AutoTaskSpec) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.specs = append(f.specs, spec)

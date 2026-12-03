@@ -71,19 +71,45 @@ func (d *Dispatcher) isControlledDispatchTarget(roleID string) bool {
 	return !d.registry.IsSessionTopOrchestrator(roleID)
 }
 
+// DispatchWorkerTask Bot 模式工单派发入口（2026-12-02，D27）。
+//
+// 与 DispatchBoundTask 共用 dispatchOne 主链：权限门（CanCall）、工具硬门、并发池、
+// 树登记、台账、attempt 终态回写，一样不少。差别只有一类——**不做「按 domain 类型
+// 生效」的编排续作**。Bot 是 domain 类型（D26），下面这些规则本来会落到每一张工单上，
+// 而它们全是写给 LLM 编排者看的（拒绝文案在教调用方怎么改口），工单执行器读不了，
+// 被拒一次这张工单就 failed：
+//
+//   - 允许名单 autoDispatchRoles：C-03 给固定叶角色冷启动用的，按角色 ID 枚举；
+//     Bot 的运行时角色 ID 是 bot:<id>，名单里永远没有它（线上配置
+//     auto_dispatch_roles: [code_assistant, test_assistant, scout] 下任何 Bot 都派不出去）。
+//   - 依赖门 / 同父同名活跃查重 / 热驻槽复用守卫 / 热驻派发：见 dispatchOne 里的
+//     isWorker 分支。并发上限的权威在工单侧（Bot.max_parallel），不在同名查重；
+//     热驻槽沿上一单的会话续作，与一单一隔离相悖，且不处理工单绑定。
+//
+// 旧调用方（ReadyScheduler 的 C-03 路径）走 DispatchBoundTask，行为不变。
+func (d *Dispatcher) DispatchWorkerTask(ctx context.Context, spec team.AutoTaskSpec) (string, error) {
+	return d.dispatchBound(ctx, spec, true)
+}
+
 // DispatchBoundTask C-03 受控自动派发入口：只接受冻结任务契约 + task/attempt 绑定，
 // 不走调用方临时提权；沿用 dispatchOne 的权限/预算/并发/树/台账。
 func (d *Dispatcher) DispatchBoundTask(ctx context.Context, spec team.AutoTaskSpec) (string, error) {
+	return d.dispatchBound(ctx, spec, false)
+}
+
+func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, worker bool) (string, error) {
 	roleID := strings.TrimSpace(spec.RoleID)
 	// 只允许执行型角色：**会话顶层编排者**不参与受控自动派发。
 	// 2026-12-01：从 ID 白名单改为按类型判定——Bot 模式的顶层编排角色 ID 任意命名，
 	// 旧的 ID 比较会让它绕过本门禁被自动派发成终端执行者。
 	// 2026-12-02（D26）：Bot 定为 domain 类型后不能再用 IsOrchestratorRole——那会把
-	// 工单的执行单元自己挡在门外。改判「会话顶层」：Meta 类型 + 合成的 domain。
+	// 工单的执行单元自己挡在门外。改用 Registry.IsSessionTopOrchestrator
+	// （会话顶层：Meta 类型 + 内置合成的 domain，Bot 不在其中）。
 	if !d.isControlledDispatchTarget(roleID) {
 		return "", fmt.Errorf("auto dispatch: role %q not allowed (executor roles only)", roleID)
 	}
-	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
+	// 允许名单只约束 C-03 的固定叶角色冷启动（见 DispatchWorkerTask）。
+	if !worker && len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
 		return "", fmt.Errorf("auto dispatch: role %q not in allowed set", roleID)
 	}
 	// Bot 模式（2026-12-02）：WorkDir 非空时注入 ctx，让本次尝试在工单自己的工作目录里执行。
@@ -100,9 +126,14 @@ func (d *Dispatcher) DispatchBoundTask(ctx context.Context, spec team.AutoTaskSp
 		BotID: spec.BotID, ProjectKey: spec.ProjectKey, ParentTicketID: spec.ParentTicketID,
 	}
 	ctx = withTaskBinding(ctx, *binding)
+	// Bot 自己声明的默认时限（以前挂在固定角色的 spec_exempt 上）。
+	var wallClock time.Duration
+	if worker && spec.WallClockMin > 0 {
+		wallClock = time.Duration(spec.WallClockMin) * time.Minute
+	}
 	id, res := d.dispatchOne(ctx, roleID, spec.Domain, spec.Task, spec.Responsibility,
-		spec.Mode, spec.VerifyKind, spec.ToolsHint, spec.SkillsHint, nil, "", 0, "", "",
-		&dispatchOpts{binding: binding})
+		spec.Mode, spec.VerifyKind, spec.ToolsHint, spec.SkillsHint, nil, "", wallClock, "", "",
+		&dispatchOpts{binding: binding, worker: worker})
 	if res != nil {
 		return "", fmt.Errorf("%s", res.Error)
 	}

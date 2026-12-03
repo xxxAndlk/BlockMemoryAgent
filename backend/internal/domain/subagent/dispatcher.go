@@ -3742,7 +3742,14 @@ type dispatchOpts struct {
 	// binding 精确任务绑定（C-03）：非 nil 时依赖门/看板 Assign/终态回写
 	// 只操作指定 task_id，并写入 attempt_id 做迟到结果 fence。
 	binding *team.TaskBinding
+	// worker 为 true 表示 Bot 模式的工单派发（DispatchWorkerTask）：跳过 dispatchOne 里
+	// 「按 domain 类型生效」的编排续作——依赖门、同父同名活跃查重、热驻槽复用守卫、
+	// 热驻派发。理由见 DispatchWorkerTask。只有受控入口会置位；LLM 派发路径恒为 false。
+	worker bool
 }
+
+// isWorker 是否为 Bot 模式工单派发。nil 接收者安全：dispatchOne 的 opts 可变参数允许不传。
+func (o *dispatchOpts) isWorker() bool { return o != nil && o.worker }
 
 // int64Arg 读取数值参数（JSON 解码为 float64；兼容 int/int64），缺失/非法返回 0。
 func int64Arg(args map[string]any, key string) int64 {
@@ -3965,7 +3972,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// 派发依赖门（TODO #22 Phase 1）：计划中该领域子任务的 depends_on 未全部完成时拒绝，
 	// 提示等谁（实证：MetaAgent 未等回传重复派发渲染引擎×3 互相覆盖——依赖门治本）。
 	// 无计划（board nil/领域未覆盖）零行为变化；拒绝不烧派发配额。
-	if d.registry.IsDomainRole(roleID) {
+	if d.registry.IsDomainRole(roleID) && !opt.isWorker() {
 		if gate := d.checkDepGate(ctx, parentID, domain); gate != "" {
 			d.registerDepWaiter(parentID, domain, gate)
 			return "", &tool.Result{Error: gate + "；依赖完成时会自动通知你，勿重复尝试派发", Category: tool.ResultCategoryValidationRejected}
@@ -4093,7 +4100,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 
 	// 热驻模式 domain 派发：走 supervisor 常驻 goroutine（idle_pool.go）。
 	// ctx 不带 deadline（墙钟由 slot timer 管理，挂起可停表）。
-	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) {
+	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) && !opt.isWorker() {
 		id, res := d.dispatchHotDomain(ctx, parentID, subAgentID, *roleDef, domain, task, responsibility, effectiveTimeout, taskBrief, started)
 		if res != nil {
 			return id, res
