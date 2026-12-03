@@ -404,6 +404,33 @@ func (r *Registry) IsMetaRole(roleID string) bool {
 	return roleID == "meta"
 }
 
+// IsSessionTopOrchestrator 判断角色是否为**会话顶层编排者**。
+//
+// 包含两类：Meta 类型（旧 meta 与总管 bot_router）、内置合成的 domain 角色
+// （会话顶层直跑形态，ID 恒为 "domain"——reservedRoleIDs 保证注册层不会覆盖它）。
+//
+// 与 IsOrchestratorRole 的区别：后者按类型判定「是否承担派发职责」，**包含 Bot 的
+// 合成 domain 角色**（Bot 承接一整块活、必要时自己再拆）；本方法用于「这个角色能
+// 不能作为受控派发的执行单元」这类**位置**判定——Bot 虽然是 domain 类型，却是工单
+// 的执行单元，必须放行。
+//
+// 为什么这个字面量比较留在这里：本文件是 roletype_guard_test 的白名单文件，
+// 内置合成角色本来就按固定 ID 分发（见文件顶部的 switch）。散到其他包才会
+// 让 Bot 模式的任意命名顶层角色绕过判定。
+func (r *Registry) IsSessionTopOrchestrator(roleID string) bool {
+	if r == nil {
+		return roleID == "meta" || roleID == "domain"
+	}
+	rd := r.Get(roleID)
+	if rd == nil {
+		return false
+	}
+	if rd.Type == enums.RoleTypeMeta {
+		return true
+	}
+	return rd.Type == enums.RoleTypeDomain && rd.ID == "domain"
+}
+
 // IsOrchestratorRole 判断 roleID 是否承担派发职责（Meta 或 Domain 类型）。
 // 对应 CanCall 规则 1「仅编排者承担派发职责」的类型判定版。
 func (r *Registry) IsOrchestratorRole(roleID string) bool {

@@ -49,14 +49,38 @@ func (d *Dispatcher) WithAutoDispatchRoles(roles []string) *Dispatcher {
 	return d
 }
 
+// isControlledDispatchTarget 判定角色能否作为受控派发（工单执行）的目标。
+//
+// 这道门禁真正要拒绝的是**会话顶层编排者**，不是"所有编排者类型"：
+//   - Meta 类型：旧 meta 与总管 `bot_router`，由用户/网关驱动，不该被当成执行者派活；
+//   - 合成的 domain 角色（ID 恰为 "domain"）：会话顶层直跑形态。
+//
+// Bot 的合成角色（`bot:<id>`）**虽然是 domain 类型**，却是工单的执行单元——
+// 2026-12-02 把 Bot 定为 domain（D26）之后，原先按 IsOrchestratorRole 判定的门禁
+// 会把自己的执行单元挡在门外，工单永远派不出去。
+//
+// 叶子角色（fixed/dynamic）照旧放行。
+func (d *Dispatcher) isControlledDispatchTarget(roleID string) bool {
+	if roleID == "" {
+		return false
+	}
+	if d.registry == nil {
+		// 无注册表时没有类型信息，只能按 ID 保守拒绝两个内置顶层角色。
+		return roleID != "meta" && roleID != "domain" // rolid-ok: nil registry 时的兜底
+	}
+	return !d.registry.IsSessionTopOrchestrator(roleID)
+}
+
 // DispatchBoundTask C-03 受控自动派发入口：只接受冻结任务契约 + task/attempt 绑定，
 // 不走调用方临时提权；沿用 dispatchOne 的权限/预算/并发/树/台账。
 func (d *Dispatcher) DispatchBoundTask(ctx context.Context, spec team.AutoTaskSpec) (string, error) {
 	roleID := strings.TrimSpace(spec.RoleID)
-	// 只允许执行型角色：编排者（Meta/Domain 类型）不参与受控自动派发。
+	// 只允许执行型角色：**会话顶层编排者**不参与受控自动派发。
 	// 2026-12-01：从 ID 白名单改为按类型判定——Bot 模式的顶层编排角色 ID 任意命名，
 	// 旧的 ID 比较会让它绕过本门禁被自动派发成终端执行者。
-	if roleID == "" || d.registry.IsOrchestratorRole(roleID) {
+	// 2026-12-02（D26）：Bot 定为 domain 类型后不能再用 IsOrchestratorRole——那会把
+	// 工单的执行单元自己挡在门外。改判「会话顶层」：Meta 类型 + 合成的 domain。
+	if !d.isControlledDispatchTarget(roleID) {
 		return "", fmt.Errorf("auto dispatch: role %q not allowed (executor roles only)", roleID)
 	}
 	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
@@ -95,8 +119,8 @@ func (d *Dispatcher) WithClaimFinisher(fn func(ctx context.Context, b team.Claim
 // 权限/工具/预算/并发/树/台账全部沿用；claim 不绕过任何既有门。
 func (d *Dispatcher) DispatchClaimed(ctx context.Context, claim team.Claim) (string, error) {
 	roleID := strings.TrimSpace(claim.Task.RoleID)
-	// 口径同 DispatchBoundTask：按角色类型判定，编排者不参与自认领执行。
-	if roleID == "" || d.registry.IsOrchestratorRole(roleID) {
+	// 口径同 DispatchBoundTask：只拒会话顶层编排者，Bot 是执行单元。
+	if !d.isControlledDispatchTarget(roleID) {
 		return "", fmt.Errorf("self claim: role %q not allowed (executor roles only)", roleID)
 	}
 	if len(d.autoDispatchRoles) > 0 && !d.autoDispatchRoles[roleID] {
