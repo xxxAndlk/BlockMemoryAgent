@@ -198,6 +198,9 @@ type Dispatcher struct {
 	claimFinish func(ctx context.Context, b team.ClaimBinding, status, summary, resultID string)
 	// attemptFinish C-03 attempt 终态回写（bootstrap 接 AttemptStore.MarkTerminal）。
 	attemptFinish func(ctx context.Context, attemptID, status, resultID, errText string)
+	// ticketFinish 工单执行终态回写（B3，bootstrap 接 Executor.FinishAttemptByStatus）。
+	// 仅对 TaskBinding.TicketDispatch 的派发生效；nil 时零行为。
+	ticketFinish func(ctx context.Context, b team.TaskBinding, status, summary, errText string)
 	// candidateSink C-05 团队经验候选出口（bootstrap 接 MemoryPromotionService）；
 	// 仅在带 task_id 绑定且 B-03 报告 passed 时触发，默认 shadow 不入现行记忆。
 	candidateSink func(ctx context.Context, c TeamCandidateInput)

@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"path/filepath"
 	"strings"
 
 	"github.com/blockmemory/agent/backend/internal/store"
@@ -101,6 +103,10 @@ func (c *Core) Transition(ctx context.Context, req TransitionRequest) (*store.Ti
 			// 非法迁移 / 预算耗尽 / 深度超限：都是确定性的，重试没用。
 			return row, err
 		}
+		if err := c.checkBotConcurrency(ctx, row, req); err != nil {
+			// 并发上限也属于确定性拒绝：重读重试只会重复从库里数一遍，不会变空。
+			return row, err
+		}
 
 		detail := req.Detail
 		if out.Note != "" {
@@ -164,6 +170,31 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 	threadID := t.ThreadID
 	if threadID == "" {
 		threadID = t.ID
+	}
+	// 群目录约束（batch B6，计划 D24）：工单必挂一个存在的群；目录默认取群目录，
+	// 可以在群目录内收窄，不能跑到外面。群边界不是分类标签——否则“踢出群”
+	// 只影响派工名单，不影响产出落地位置。
+	if gid := strings.TrimSpace(t.GroupID); gid != "" {
+		g, ok, err := store.GetBotGroup(ctx, c.db, t.Owner, gid)
+		if err != nil {
+			return nil, fmt.Errorf("create ticket: get group %s: %w", gid, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("create ticket: group %s not found（工单必须挂到一个存在的群）", gid)
+		}
+		groupDir := strings.TrimSpace(g.WorkDir)
+		if groupDir == "" {
+			return nil, fmt.Errorf("create ticket: group %s has no work_dir（群没有目录就不能开单）", gid)
+		}
+		if strings.TrimSpace(t.WorkDir) == "" {
+			t.WorkDir = groupDir
+		}
+		if inside, err := withinDir(groupDir, t.WorkDir); err != nil || !inside {
+			if err != nil {
+				return nil, fmt.Errorf("create ticket: work_dir %q: %w", t.WorkDir, err)
+			}
+			return nil, fmt.Errorf("create ticket: work_dir %q 不在群目录 %q 内", t.WorkDir, groupDir)
+		}
 	}
 	row := store.TicketRow{
 		ID: t.ID, Owner: t.Owner, SessionID: t.SessionID, GroupID: t.GroupID,
@@ -230,7 +261,97 @@ func (c *Core) UpdateTicketFields(ctx context.Context, ticketID string, patch ma
 	if c == nil || c.db == nil {
 		return ErrCoreNotReady
 	}
+	// 更新目录时同样受群边界约束（batch B6）：只改内容不改状态，但“收窄目录”
+	// 也不能收到群外去。其他字段不动群归属，不校验。
+	if wd, ok := patch["work_dir"]; ok {
+		row, err := store.GetTicket(ctx, c.db, ticketID)
+		if err != nil {
+			return err
+		}
+		if gid := strings.TrimSpace(row.GroupID); gid != "" {
+			s, _ := wd.(string)
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return fmt.Errorf("update ticket %s: work_dir 不能置空（群内工单必须保留目录）", ticketID)
+			}
+			g, found, err := store.GetBotGroup(ctx, c.db, row.Owner, gid)
+			if err != nil {
+				return fmt.Errorf("update ticket: get group %s: %w", gid, err)
+			}
+			if !found {
+				return fmt.Errorf("update ticket %s: group %s not found", ticketID, gid)
+			}
+			if inside, err := withinDir(g.WorkDir, s); err != nil || !inside {
+				return fmt.Errorf("update ticket %s: work_dir %q 不在群目录 %q 内", ticketID, s, g.WorkDir)
+			}
+		}
+	}
 	return store.UpdateTicketFields(ctx, c.db, ticketID, patch)
+}
+
+// checkBotConcurrency Bot 并发上限（batch B6）。
+//
+// 只在 ready→assigned（真派工）那一步判：已开跑的工单不会因为后来新增的
+// 工单被挤掉。Bot 行不存在（未接线/未种子）时不判——不能让“查不到”变成
+// 拒绝派工的理由。超额是**拒绝**而不是入队：入队会让工单停在 assigned，
+// 而 assigned 已经开始占槽，看起来像“已经派出去但没人跑”。
+func (c *Core) checkBotConcurrency(ctx context.Context, row *store.TicketRow, req TransitionRequest) error {
+	if row == nil || req.To != ticket.StatusAssigned || ticket.Status(row.Status) != ticket.StatusReady {
+		return nil
+	}
+	botID := strings.TrimSpace(row.BotID)
+	if botID == "" {
+		return nil
+	}
+	max, found, err := store.BotMaxParallel(ctx, c.db, botID)
+	if err != nil {
+		// shadow-first：并发校验是新增硬门，查询故障（含老库没建 bots 表）
+		// 先告警放行，不把一个辅助约束变成“工单全派不出去”的单点。
+		log.Printf("[superagent] core: bot %s 并发上限查询失败，跳过校验: %v", botID, err)
+		return nil
+	}
+	if !found {
+		return nil
+	}
+	if max <= 0 {
+		max = 1 // 与 bot.EffectiveMaxParallel 同语义：0 = 默认 1（同一 Bot 工单串行）
+	}
+	n, err := store.CountActiveTicketsForBot(ctx, c.db, botID, row.ID)
+	if err != nil {
+		return err
+	}
+	if n >= max {
+		return fmt.Errorf("ticket: bot %s 并发上限 %d 已满（在办 %d 张）", botID, max, n)
+	}
+	return nil
+}
+
+// withinDir 判断 child 是否在 parent 内（含 parent 本身）。
+//
+// 两边先转绝对路径再求相对路径：用字符串前缀会在 `D:\\proj` 与 `D:\\proj2` 上误判
+// （后者以 parent 为前缀却不属于它）；Windows 大小写不敏感交给 filepath.Rel 处理。
+func withinDir(parent, child string) (bool, error) {
+	parent = strings.TrimSpace(parent)
+	child = strings.TrimSpace(child)
+	if parent == "" || child == "" {
+		return false, nil
+	}
+	p, err := filepath.Abs(parent)
+	if err != nil {
+		return false, fmt.Errorf("abs %q: %w", parent, err)
+	}
+	c, err := filepath.Abs(child)
+	if err != nil {
+		return false, fmt.Errorf("abs %q: %w", child, err)
+	}
+	rel, err := filepath.Rel(p, c)
+	if err != nil {
+		return false, nil
+	}
+	if rel == "." {
+		return true, nil
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), nil
 }
 
 // List 列出工单。

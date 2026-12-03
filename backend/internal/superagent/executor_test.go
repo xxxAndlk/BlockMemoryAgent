@@ -383,6 +383,107 @@ func TestExecutorFinishAttemptFailure(t *testing.T) {
 	}
 }
 
+// TestExecutorFinishAttemptByStatus 内核终态（B3）映射：done/unverified → 待验收，failed → 失败。
+func TestExecutorFinishAttemptByStatus(t *testing.T) {
+	e, c, _ := newTestExecutor(t, makeBotRoster())
+	ctx := context.Background()
+
+	// done → pending_acceptance
+	row := newCoreTestTicket(t, c, ticket.StatusRunning)
+	attemptID := row.ID + "-a1"
+	if err := store.InsertTicketAttempt(ctx, c.db, store.TicketAttemptRow{
+		ID: attemptID, TicketID: row.ID, AttemptNo: 1, BotID: "bot_ok",
+	}); err != nil {
+		t.Fatalf("prep: %v", err)
+	}
+	b := team.TaskBinding{TaskID: row.ID, AttemptID: attemptID, BotID: "bot_ok", TicketDispatch: true}
+	if err := e.FinishAttemptByStatus(ctx, b, "done", "做完了", ""); err != nil {
+		t.Fatalf("finish done: %v", err)
+	}
+	got, err := c.Get(ctx, row.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != string(ticket.StatusPendingAcceptance) {
+		t.Errorf("done 应 pending_acceptance, got %s", got.Status)
+	}
+
+	// unverified 也进待验收（执行完成 ≠ 机器验收通过，但要交给人看）
+	row2 := newCoreTestTicket(t, c, ticket.StatusRunning)
+	attemptID2 := row2.ID + "-a1"
+	if err := store.InsertTicketAttempt(ctx, c.db, store.TicketAttemptRow{
+		ID: attemptID2, TicketID: row2.ID, AttemptNo: 1, BotID: "bot_ok",
+	}); err != nil {
+		t.Fatalf("prep2: %v", err)
+	}
+	b2 := team.TaskBinding{TaskID: row2.ID, AttemptID: attemptID2, TicketDispatch: true}
+	if err := e.FinishAttemptByStatus(ctx, b2, "unverified", "没跑测试", ""); err != nil {
+		t.Fatalf("finish unverified: %v", err)
+	}
+	got2, _ := c.Get(ctx, row2.ID)
+	if got2.Status != string(ticket.StatusPendingAcceptance) {
+		t.Errorf("unverified 应 pending_acceptance, got %s", got2.Status)
+	}
+
+	// failed → failed + last_error
+	row3 := newCoreTestTicket(t, c, ticket.StatusRunning)
+	attemptID3 := row3.ID + "-a1"
+	if err := store.InsertTicketAttempt(ctx, c.db, store.TicketAttemptRow{
+		ID: attemptID3, TicketID: row3.ID, AttemptNo: 1, BotID: "bot_ok",
+	}); err != nil {
+		t.Fatalf("prep3: %v", err)
+	}
+	b3 := team.TaskBinding{TaskID: row3.ID, AttemptID: attemptID3, TicketDispatch: true}
+	if err := e.FinishAttemptByStatus(ctx, b3, "failed", "", "模型调用失败"); err != nil {
+		t.Fatalf("finish failed: %v", err)
+	}
+	got3, _ := c.Get(ctx, row3.ID)
+	if got3.Status != string(ticket.StatusFailed) || !strings.Contains(got3.LastError, "模型调用失败") {
+		t.Errorf("failed 映射不符: status=%s last_error=%q", got3.Status, got3.LastError)
+	}
+}
+
+// TestExecutorFinishAttemptByStatusStale 旧尝试或已退出执行态的工单不接受迟到完成。
+func TestExecutorFinishAttemptByStatusStale(t *testing.T) {
+	e, c, _ := newTestExecutor(t, makeBotRoster())
+	ctx := context.Background()
+	row := newCoreTestTicket(t, c, ticket.StatusRunning)
+	attemptID := row.ID + "-a1"
+	if err := store.InsertTicketAttempt(ctx, c.db, store.TicketAttemptRow{
+		ID: attemptID, TicketID: row.ID, AttemptNo: 1, BotID: "bot_ok",
+	}); err != nil {
+		t.Fatalf("prep: %v", err)
+	}
+	// 旧尝试号：不推动状态。
+	stale := team.TaskBinding{TaskID: row.ID, AttemptID: row.ID + "-a0", TicketDispatch: true}
+	if err := e.FinishAttemptByStatus(ctx, stale, "done", "旧尝试", ""); err != nil {
+		t.Fatalf("stale finish: %v", err)
+	}
+	got, _ := c.Get(ctx, row.ID)
+	if got.Status != string(ticket.StatusRunning) {
+		t.Errorf("旧尝试不应推动工单, got %s", got.Status)
+	}
+	// 已退回返工（ready）后迟到的完成：不再推回待验收。
+	if _, err := c.Transition(ctx, TransitionRequest{
+		TicketID: row.ID, To: ticket.StatusFailed, Actor: ticket.ActorBot, ActorID: "worker",
+	}); err != nil {
+		t.Fatalf("prep fail: %v", err)
+	}
+	if _, err := c.Transition(ctx, TransitionRequest{
+		TicketID: row.ID, To: ticket.StatusReady, Actor: ticket.ActorRouter, ActorID: "router",
+	}); err != nil {
+		t.Fatalf("prep ready: %v", err)
+	}
+	cur := team.TaskBinding{TaskID: row.ID, AttemptID: attemptID, TicketDispatch: true}
+	if err := e.FinishAttemptByStatus(ctx, cur, "done", "迟到", ""); err != nil {
+		t.Fatalf("late finish: %v", err)
+	}
+	got2, _ := c.Get(ctx, row.ID)
+	if got2.Status != string(ticket.StatusReady) {
+		t.Errorf("退工后迟到完成不应改变工单, got %s", got2.Status)
+	}
+}
+
 // TestExecutorFullLoop 完整闭环：ready→running→pending_acceptance→done。
 func TestExecutorFullLoop(t *testing.T) {
 	e, c, _ := newTestExecutor(t, makeBotRoster())

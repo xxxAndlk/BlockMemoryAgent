@@ -240,6 +240,61 @@ func TestFinishDispatchAttemptHook(t *testing.T) {
 	}
 }
 
+// TestFinishTicketHook 工单入口的终态必须回写工单（B3）。
+//
+// 与 TestFinishDispatchAttemptHook 的区别：这条不依赖 attemptFinish 接线
+// （auto_dispatch 默认关闭，C-03 的 attempt 回写未启用时工单仍必须闭合）。
+func TestFinishTicketHook(t *testing.T) {
+	d := NewDispatcher(nil, nil, nil, nil, nil)
+	ticketCalled, attemptCalled := 0, 0
+	var got team.TaskBinding
+	var gotStatus, gotSummary, gotErr string
+	d.WithAttemptFinisher(func(_ context.Context, _, _, _, _ string) { attemptCalled++ })
+	d.WithTicketFinisher(func(_ context.Context, b team.TaskBinding, status, summary, errText string) {
+		ticketCalled++
+		got, gotStatus, gotSummary, gotErr = b, status, summary, errText
+	})
+
+	ctx := withTaskBinding(context.Background(), team.TaskBinding{
+		TaskID: "tk1", AttemptID: "tk1-a1", TicketDispatch: true,
+	})
+	d.finishDispatchAttemptIfNeeded(ctx, "s1/bot-1", "交付了", nil)
+	if ticketCalled != 1 || got.TaskID != "tk1" || gotStatus != "done" || gotSummary != "交付了" || gotErr != "" {
+		t.Fatalf("ticket not finalized: called=%d b=%+v status=%s summary=%q err=%q",
+			ticketCalled, got, gotStatus, gotSummary, gotErr)
+	}
+	if attemptCalled != 1 {
+		t.Fatalf("attempt finisher should still fire: %d", attemptCalled)
+	}
+
+	// 暂停不是终态：不写工单（那会把还在跑的任务标成待验收）。
+	d.finishDispatchAttemptIfNeeded(ctx, "s1/bot-1", "暂停", errPaused)
+	if ticketCalled != 1 {
+		t.Fatalf("paused must not finalize ticket: %d", ticketCalled)
+	}
+
+	// 非工单绑定（C-03 / C-06）不得触发工单回写。
+	plain := withTaskBinding(context.Background(), team.TaskBinding{TaskID: "t2", AttemptID: "t2-a1"})
+	d.finishDispatchAttemptIfNeeded(plain, "s1/code-1", "ok", nil)
+	if ticketCalled != 1 {
+		t.Fatalf("non-ticket dispatch must not finalize ticket: %d", ticketCalled)
+	}
+}
+
+// TestFinishTicketHookWithoutAttemptFinisher 只接工单回写也能工作（auto_dispatch 关闭的线上默认）。
+func TestFinishTicketHookWithoutAttemptFinisher(t *testing.T) {
+	d := NewDispatcher(nil, nil, nil, nil, nil)
+	var gotStatus string
+	d.WithTicketFinisher(func(_ context.Context, _ team.TaskBinding, status, _, _ string) {
+		gotStatus = status
+	})
+	ctx := withTaskBinding(context.Background(), team.TaskBinding{TaskID: "tk2", AttemptID: "tk2-a1", TicketDispatch: true})
+	d.finishDispatchAttemptIfNeeded(ctx, "s1/bot-2", "bad", errVerifyMissing)
+	if gotStatus != "unverified" {
+		t.Fatalf("ticket status = %q, want unverified", gotStatus)
+	}
+}
+
 // TestAutoResumeModeNormalize off/shadow/enforce 归一化，非法值回落 shadow。
 func TestAutoResumeModeNormalize(t *testing.T) {
 	cases := map[string]string{"": AutoResumeShadow, "off": AutoResumeOff, "shadow": AutoResumeShadow, "ENFORCE": AutoResumeEnforce, "bogus": AutoResumeShadow}

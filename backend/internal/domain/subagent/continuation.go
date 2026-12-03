@@ -124,6 +124,9 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 		// Bot 模式：BotID 进绑定，供 attempt 终态回写时落到正确的 Bot 账上。
 		// ProjectKey 同样透传，结算时按它选记忆作用域。
 		BotID: spec.BotID, ProjectKey: spec.ProjectKey, ParentTicketID: spec.ParentTicketID,
+		// 工单入口（DispatchWorkerTask，worker=true）标记来源，供终态回写路由到
+		// 工单执行器；C-03 受控派发（worker=false）保持 false。
+		TicketDispatch: worker,
 	}
 	ctx = withTaskBinding(ctx, *binding)
 	// Bot 自己声明的默认时限（以前挂在固定角色的 spec_exempt 上）。
@@ -138,6 +141,16 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 		return "", fmt.Errorf("%s", res.Error)
 	}
 	return id, nil
+}
+
+// WithTicketFinisher 注入工单执行终态回写（B3，Bot 模式）。
+//
+// 与 WithAttemptFinisher 分开：那条写的是 C-03 的 dispatch_attempts 行，
+// 这条写的是 SuperAgent 的 ticket_attempts 行 + 工单状态。两者由
+// TaskBinding.TicketDispatch 分流，互不干扰。
+func (d *Dispatcher) WithTicketFinisher(fn func(ctx context.Context, b team.TaskBinding, status, summary, errText string)) *Dispatcher {
+	d.ticketFinish = fn
+	return d
 }
 
 // WithClaimFinisher 注入 C-06 自认领终态回写。
@@ -190,7 +203,7 @@ func (d *Dispatcher) finishDispatchAttemptNow(ctx context.Context, subAgentID, s
 }
 
 func (d *Dispatcher) finishDispatchAttempt(ctx context.Context, subAgentID, summary string, runErr error, force bool) {
-	if d.attemptFinish == nil {
+	if d.attemptFinish == nil && d.ticketFinish == nil {
 		return
 	}
 	bnd, ok := taskBindingFromContext(ctx)
@@ -220,7 +233,16 @@ func (d *Dispatcher) finishDispatchAttempt(ctx context.Context, subAgentID, summ
 	if runErr != nil {
 		errText = runErr.Error()
 	}
-	d.attemptFinish(ctx, bnd.AttemptID, status, resultID, errText)
+	// attemptFinish 只写 C-03 的 dispatch_attempts；未接线（auto_dispatch 关闭）时跳过，
+	// 但工单回写仍须执行——两者不是同一个开关。
+	if d.attemptFinish != nil {
+		d.attemptFinish(ctx, bnd.AttemptID, status, resultID, errText)
+	}
+	// 工单入口（TaskBinding.TicketDispatch）额外回写工单 attempt 与状态：
+	// 这是把 running 推到 pending_acceptance 的唯一路径（B3）。
+	if d.ticketFinish != nil && bnd.TicketDispatch {
+		d.ticketFinish(ctx, bnd, status, summary, errText)
+	}
 }
 
 // finishClaimIfNeeded 在 runSubAgentOnce 出口把认领结果写回 ClaimService。

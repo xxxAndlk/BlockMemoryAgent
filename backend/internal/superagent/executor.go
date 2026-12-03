@@ -269,6 +269,91 @@ func (e *Executor) FinishAttempt(ctx context.Context, ticketID, attemptID, summa
 	return err
 }
 
+// FinishAttemptByStatus 按执行内核回写的终态收尾一次工单尝试（B3）。
+//
+// 与 FinishAttempt 的分工：FinishAttempt 接 error（Run 自己的派工失败路径）；
+// 本函数接子 Agent 的终态字符串（done / unverified / failed / cancelled），由 bootstrap
+// 经 Dispatcher.WithTicketFinisher 接入——这是让「Worker 干完 → 工单待验收」闭合的那一刀。
+//
+// 双重 fence：
+//   - 工单必须还在执行态（running / discussing / awaiting_router）。已退回返工、已取消、
+//     已验收的工单不再接受这次完成——否则迟到的回调会把新一轮尝试或终态改回去；
+//   - attempt_id 必须是工单当前尝试号。「旧尝试只标不删」，但旧尝试的完成不许驱动新尝试。
+//
+// 被 fence 掉时仍然收尾 attempt 行（保留真实执行轨迹），只是不推动工单状态。
+func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding, status, summary, errText string) error {
+	if e == nil || e.core == nil {
+		return ErrExecutorNotReady
+	}
+	ticketID := strings.TrimSpace(b.TaskID)
+	attemptID := strings.TrimSpace(b.AttemptID)
+	if ticketID == "" || attemptID == "" {
+		return fmt.Errorf("executor: finish requires task_id and attempt_id")
+	}
+
+	tk, err := e.core.Get(ctx, ticketID)
+	if err != nil {
+		return err
+	}
+	cur := ticket.Status(tk.Status)
+	executing := cur == ticket.StatusRunning || cur == ticket.StatusDiscussing || cur == ticket.StatusAwaitingRouter
+	attemptStatus := attemptStatusFor(status)
+	if !executing || attemptID != fmt.Sprintf("%s-a%d", ticketID, ticket.Ticket{AttemptNo: tk.AttemptNo}.EffectiveAttemptNo()) {
+		// 迟到的完成：只收尾 attempt 行，不碰工单。
+		if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, 0); err != nil {
+			log.Printf("[superagent] executor: ticket=%s attempt=%s stale finish: %v", ticketID, attemptID, err)
+		}
+		return nil
+	}
+
+	if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, 0); err != nil {
+		// attempt 行缺失（进程重启后丢行等）不阻断状态推进：工单状态才是业务权威。
+		log.Printf("[superagent] executor: ticket=%s attempt=%s finish: %v", ticketID, attemptID, err)
+	}
+
+	detail := map[string]any{"attempt_id": attemptID, "summary": truncate(summary, 500)}
+	switch status {
+	case "done", "unverified":
+		note := "执行完成，等待验收"
+		if status == "unverified" {
+			detail["unverified"] = true
+			note = "执行完成（未通过机器验收），等待人工验收"
+		}
+		_, terr := e.core.Transition(ctx, TransitionRequest{
+			TicketID: ticketID, To: ticket.StatusPendingAcceptance, Actor: ticket.ActorBot,
+			ActorID: "worker", Note: note, Detail: detail,
+		})
+		return terr
+	case "cancelled":
+		_, terr := e.core.Transition(ctx, TransitionRequest{
+			TicketID: ticketID, To: ticket.StatusCancelled, Actor: ticket.ActorBot,
+			ActorID: "worker", Note: "执行已取消", Detail: detail,
+		})
+		return terr
+	default: // failed
+		msg := strings.TrimSpace(errText)
+		if msg == "" {
+			msg = "执行失败（内核未给出原因）"
+		}
+		_ = store.SetTicketLastError(ctx, e.core.db, ticketID, msg)
+		_, terr := e.core.Transition(ctx, TransitionRequest{
+			TicketID: ticketID, To: ticket.StatusFailed, Actor: ticket.ActorBot,
+			ActorID: "worker", Note: "执行失败: " + msg, Detail: detail,
+		})
+		return terr
+	}
+}
+
+// attemptStatusFor 把内核终态映回 ticket_attempts.status（保留 unverified/cancelled 的区别，便于审计）。
+func attemptStatusFor(status string) string {
+	switch status {
+	case "done", "unverified", "cancelled":
+		return status
+	default:
+		return "failed"
+	}
+}
+
 // buildSeedGoal 拼 Worker 的种子目标。
 //
 // 返工时把上轮结果与用户意见一起给进去，否则 Worker 会从零开始重做一遍，

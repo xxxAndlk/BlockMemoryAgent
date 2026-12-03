@@ -286,6 +286,29 @@ type ReactService struct {
 	// acceptanceCtl 验收控制面（2026-11-24 WP0）：skip/off/停止围栏与代际隔离的
 	// 会话侧入口。nil 时仅保持历史三态开关语义（旧行为，灰度回退）。
 	acceptanceCtl *acceptctl.Controller
+
+	// groupInfoFn 群信息解析（2026-12-04，batch B1）：groupID -> (workDir, 是否存在)。
+	// 创建总管入口会话时用：校验群存在、WorkDir 为空则回落到群目录。
+	// nil 时不做群校验（单测/未接线场景）。bootstrap 接 store.GetBotGroup。
+	groupInfoFn func(ctx context.Context, groupID string) (workDir string, exists bool, err error)
+	// supervisorBlockFn 总管入口的尾部上下文块（【工单索引】+【群成员名册】，batch B2）。
+	// 每轮随决策账本同槽位注入（不压缩、不裁剪）；nil 或返回空串时零注入。
+	supervisorBlockFn func(ctx context.Context, sessionID, groupID string) string
+}
+
+// SetGroupInfoProvider 注入群信息解析（2026-12-04，batch B1）。
+//
+// 用来做两件事：创建超级入口会话时校验群存在；WorkDir 未指定时回落群目录。
+// nil 关闭校验（测试/未接线场景保持旧行为）。
+func (s *ReactService) SetGroupInfoProvider(fn func(ctx context.Context, groupID string) (string, bool, error)) {
+	s.groupInfoFn = fn
+}
+
+// SetSupervisorBlockProvider 注入总管入口每轮尾部上下文（batch B2）：
+// 【工单索引】+【群成员名册】。与决策账本同槽位（不压缩、不裁剪）。
+// nil 或返回空串时零注入。
+func (s *ReactService) SetSupervisorBlockProvider(fn func(ctx context.Context, sessionID, groupID string) string) {
+	s.supervisorBlockFn = fn
 }
 
 // SetSkillCatalog 注入全局技能池：MetaAgent 会话系统提示追加【可用技能】目录块
@@ -1044,10 +1067,11 @@ func (s *ReactService) sessionDirectiveBlock(session *reactInternalSession) stri
 	// 逻辑任务合同（Harness 根治 WP1，2026-11-18）：与决策账本同槽位（请求尾部 system 块），
 	// 不进压缩段、不被 windowMessages 裁掉——I-STATE-1「当前合同与活跃不变量永不参与
 	// 有损摘要」。只注入当前 revision 的合同与 active 不变量，历史/撤销项不注入。
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	for _, blk := range []string{
 		strings.TrimSpace(s.logicalTaskBlock(session)),
 		strings.TrimSpace(s.decisionBlock(session)),
+		strings.TrimSpace(s.supervisorBlock(session)),
 		strings.TrimSpace(s.longTermMemoryBlock(session.currentWorkDir())),
 	} {
 		if blk != "" {
@@ -1055,6 +1079,18 @@ func (s *ReactService) sessionDirectiveBlock(session *reactInternalSession) stri
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// supervisorBlock 总管入口的每轮尾部上下文（batch B2：【工单索引】+【群成员名册】）。
+// 只有挂了群或标记为超级入口的会话才注入；其他会话零注入（旧行为）。
+func (s *ReactService) supervisorBlock(session *reactInternalSession) string {
+	if s.supervisorBlockFn == nil || session == nil {
+		return ""
+	}
+	if session.groupID == "" && session.kind != KindSuperagentHome {
+		return ""
+	}
+	return s.supervisorBlockFn(sessionContext(session), session.ID, session.groupID)
 }
 
 // 历史：metaPersonaLite（续轮仅 soul 的轻量注入器，TODO 第八项 P0-2 省 ~4K runes/呼）
@@ -1644,8 +1680,35 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	if len(videoNotes) > 0 {
 		goal = goal + "\n" + strings.Join(videoNotes, "\n")
 	}
+	// 群归属解析（2026-12-04，batch B1）：超级入口会话绑定一个已存在的群。
+	// 群 = 项目边界：WorkDir 未指定时回落群目录（不再让总管手拍目录）；
+	// 群不存在直接拒绝建会话（不自动建群、不自动建目录——DD25）。
+	effWorkDir := req.WorkDir
+	kind := strings.TrimSpace(req.Kind)
+	groupID := strings.TrimSpace(req.GroupID)
+	botID := strings.TrimSpace(req.BotID)
+	if kind == KindSuperagentHome && groupID == "" {
+		return nil, fmt.Errorf("超级入口会话必须绑定一个群（group_id 为空）")
+	}
+	if groupID != "" && s.groupInfoFn != nil {
+		groupDir, ok, err := s.groupInfoFn(ctx, groupID)
+		if err != nil {
+			return nil, fmt.Errorf("resolve group %s: %w", groupID, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("群 %s 不存在（先建群再建会话）", groupID)
+		}
+		if effWorkDir == "" {
+			effWorkDir = groupDir
+		}
+	}
 	// 在内存中创建会话对象（携带每会话工作目录，空=进程默认）。
-	sess := s.store.createSession(goal, req.WorkDir)
+	sess := s.store.createSession(goal, effWorkDir)
+	// 会话归属与用途（batch B1）：创建后不变；persistHistory 每轮带进库，
+	// buildRestoredSession 从这里恢复（老会话续跑仍是总管入口）。
+	sess.kind = kind
+	sess.groupID = groupID
+	sess.botID = botID
 	// 无人值守会话（DAG 定时派发）：ask_user 不挂起等用户，直接返回"自行决策"。
 	sess.nonInteractive = req.NonInteractive
 	// 显式初始档位（TODO #14 新会话页选档）：合法枚举覆盖 store 默认档，其余回落默认。
@@ -4489,6 +4552,11 @@ func (s *ReactService) runSession(session *reactInternalSession) { // 获取会�
 	runCtx := tool.WithSessionID(ctx, session.ID)
 	// 注入每会话工作目录（空则原样返回，回落 Executor 默认目录）。
 	runCtx = tool.WithWorkDir(runCtx, session.currentWorkDir())
+	// 群作用域（batch B1）：总管入口会话必须把群 ID 带进工具 ctx，否则 create_ticket
+	// 取不到群（工单落不到群）、assign_ticket 的成员校验也会直接跳过。
+	if session.groupID != "" {
+		runCtx = tool.WithGroupID(runCtx, session.groupID)
+	}
 	// 注入会话级 stopCtx（TODO 第10④）：子派发以此取消基底，stop 窗口期新派发即刻终止。
 	runCtx = tool.WithStopContext(runCtx, session.stopCtx)
 	// 注入信任模式读取器（TODO 第10⑥）：闭包实时读会话 atomic 值，HTTP/TUI 中途切换
@@ -4758,6 +4826,10 @@ func (s *ReactService) resumeSession(session *reactInternalSession) {
 	runCtx := tool.WithSessionID(ctx, session.ID)
 	// 注入每会话工作目录（空则原样返回，回落 Executor 默认目录）。
 	runCtx = tool.WithWorkDir(runCtx, session.currentWorkDir())
+	// 群作用域（batch B1）：续跑路径同 runSession，否则重启后的总管会话丢失群归属。
+	if session.groupID != "" {
+		runCtx = tool.WithGroupID(runCtx, session.groupID)
+	}
 	// 注入会话级 stopCtx（TODO 第10④）：续跑路径同 runSession，子派发以此取消基底。
 	runCtx = tool.WithStopContext(runCtx, session.stopCtx)
 	// 注入信任模式读取器（TODO 第10⑥）：同 runSession，中途切换下一工具调用生效。
@@ -6652,6 +6724,9 @@ func toReactAgentSession(s *reactInternalSession) *Session {
 		PinnedSkills:   s.currentPinnedSkills(),
 		WidgetData:     widgetData,
 		Title:          s.currentTitle(),
+		Kind:           s.kind,
+		GroupID:        s.groupID,
+		BotID:          s.botID,
 	}
 }
 

@@ -12,7 +12,7 @@ import "fmt"
 // Version 内置提示词集版本钉（TODO #15 T15）。任何提示词常量的语义性改动
 // （措辞微调不算）都应 bump，让启动日志可对照"线上跑的是哪一版提示词"，
 // 也方便提示词工程实验（#15 计量）前后归因。bootstrap 启动日志输出该值。
-const Version = "20261202-2" // 2026-12-02-2：新增 BotWorker（Bot 通用纪律，由 DomainAgent 复制而来）
+const Version = "20261204-1" // 2026-12-04-1：总管提示词对齐 D25（群=项目边界、目录匹配、只在群成员里挑人、先看工单索引）
 
 // registry roleID → 内置提示词。键与运行时角色 ID 对齐：
 // "meta"/"domain"（MetaAgentConfig/DomainAgentConfig 专用段）、fixed_roles[].id。

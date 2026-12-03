@@ -121,6 +121,10 @@ func ParseWireVideos(vs []WireVideo, maxBytes int64) ([]WireVideo, error) {
 	return out, nil
 }
 
+// KindSuperagentHome 总管入口会话的 kind 标记（2026-12-04，batch B1）。
+// 会话必须绑定一个群（GroupID 必填），顶层角色由 SetSupervisorRole 注入的 bot_router 接管。
+const KindSuperagentHome = "superagent_home"
+
 // CreateRequest 表示创建新会话的请求。
 // Goal 是会话的目标或任务描述，Meta 用于携带额外的元数据。
 type CreateRequest struct {
@@ -163,6 +167,14 @@ type CreateRequest struct {
 	// Directive 指令模式（goal 目标 / loop 循环，2026-10-18）：非 nil 时创建即生效。
 	// objective 为空由 CreateSession 回落为 Goal 文本。
 	Directive *DirectiveSpec
+	// Kind 会话用途标记（2026-12-04，SuperAgent 批次 B1）：只有 superagent_home
+	// （总管入口）一种。空 = 普通会话（旧行为）。HTTP 层负责枚举校验。
+	Kind string
+	// GroupID 总管入口绑定的群（群=项目边界）：非空时必须能解析到群；WorkDir
+	// 为空时回落群目录；工单工具从会话 ctx 拿到群 ID（派工边界 + 结果回投）。
+	GroupID string
+	// BotID 私聊会话所属 Bot（批次 E 预留；目前只做标记与透出）。
+	BotID string
 }
 
 // ResumeRequest 表示恢复一个此前暂停或已结束的会话。
@@ -427,6 +439,12 @@ type Session struct {
 	WidgetData map[string]string
 	// Title 会话短标题（2026-11-26，轻量模型异步生成）；空串 = 未生成（前端回落 Goal）。
 	Title string
+	// Kind 会话用途标记（2026-12-04，batch B1）：superagent_home = 总管入口；空 = 普通会话。
+	Kind string
+	// GroupID 会话所属群（群=项目边界）；空 = 不挂群。
+	GroupID string
+	// BotID 私聊会话所属 Bot（batch E）；空 = 不是私聊。
+	BotID string
 }
 
 // Event 是会话事件的 DTO，按字段逐一对齐 server.SessionEvent。

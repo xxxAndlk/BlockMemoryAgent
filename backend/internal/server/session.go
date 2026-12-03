@@ -66,6 +66,12 @@ type Session struct {
 	WidgetData map[string]string `json:"widget_data,omitempty"`
 	// Title 会话短标题（2026-11-26，轻量模型异步生成）；空串 = 未生成（前端回落 Goal 展示）。
 	Title string `json:"title,omitempty"`
+	// Kind 会话用途标记（2026-12-04，batch B1）：superagent_home = 总管入口；空 = 普通会话。
+	Kind string `json:"kind,omitempty"`
+	// GroupID 会话所属群（群=项目边界）；空 = 不挂群。
+	GroupID string `json:"group_id,omitempty"`
+	// BotID 私聊会话所属 Bot（batch E）；空 = 不是私聊。
+	BotID string `json:"bot_id,omitempty"`
 }
 
 // SessionEvent 是会话事件流中的单个事件，对应前端展示的一条日志/消息。
@@ -418,6 +424,9 @@ func ToServerSession(a *agent.Session) *Session {
 		PinnedSkills:  a.PinnedSkills,
 		WidgetData:    a.WidgetData,
 		Title:         a.Title,
+		Kind:          a.Kind,
+		GroupID:       a.GroupID,
+		BotID:         a.BotID,
 	}
 }
 

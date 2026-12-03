@@ -165,6 +165,23 @@ func GetBot(ctx context.Context, db *sql.DB, botID string) (*BotRow, bool, error
 	return out, true, nil
 }
 
+// BotMaxParallel 取某 Bot 的并发上限（bots.max_parallel）。
+// found=false 时不判（Bot 未接线/已归档/内置不存在）：并发门禁只对真库里的 Bot 生效，
+// 不能让“查不到这一行”变成拒绝派工的理由。0 未归一化，由调用方按 EffectiveMaxParallel 语义处理。
+func BotMaxParallel(ctx context.Context, db *sql.DB, botID string) (max int, found bool, err error) {
+	if db == nil {
+		return 0, false, fmt.Errorf("bot max parallel: db is nil")
+	}
+	err = db.QueryRowContext(ctx, `SELECT max_parallel FROM bots WHERE id = $1 AND archived = FALSE`, botID).Scan(&max)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("bot max parallel %s: %w", botID, err)
+	}
+	return max, true, nil
+}
+
 // ListBots 列出一个 owner 下的全部 Bot（含内置）。
 func ListBots(ctx context.Context, db *sql.DB, owner string) ([]BotRow, error) {
 	if db == nil {

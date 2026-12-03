@@ -58,6 +58,11 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		skills    []string
 		directive *agent.DirectiveSpec
 		files     []*multipart.FileHeader
+		// 会话归属（2026-12-04，batch B1）：kind=session 用途标记（目前只有
+		// superagent_home）；group_id=总管入口绑定的群；bot_id=私聊会话的 Bot（批次 E）。
+		kind    string
+		groupID string
+		botID   string
 	)
 	if isMultipartRequest(c) {
 		form, ok := parseMultipartForm(c)
@@ -70,6 +75,9 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		gear = formValue(form, "gear")
 		thinking = formValue(form, "thinking")
 		model = formValue(form, "model_id")
+		kind = formValue(form, "kind")
+		groupID = formValue(form, "group_id")
+		botID = formValue(form, "bot_id")
 		var err error
 		if wireImgs, err = parseMultipartImages(formValue(form, "images")); err != nil {
 			c.String(http.StatusBadRequest, "%s", err.Error())
@@ -108,6 +116,11 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 			// Directive 指令模式（goal 目标 / loop 循环，2026-10-18）：非 nil 创建即生效，
 			// objective 缺省回落为 goal 文本（agent 层处理）。
 			Directive *agent.DirectiveSpec `json:"directive,omitempty"`
+			// 会话归属（2026-12-04，batch B1）：kind 目前只有 superagent_home；
+			// group_id 为群 ID（群必须已存在）；bot_id 为私聊会话的 Bot（批次 E）。
+			Kind    string `json:"kind,omitempty"`
+			GroupID string `json:"group_id,omitempty"`
+			BotID   string `json:"bot_id,omitempty"`
 		}](c.Request)
 		if err != nil {
 			c.String(http.StatusBadRequest, "请求体无效")
@@ -116,6 +129,7 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		goal, wireImgs, wireVids = req.Goal, req.Images, req.Videos
 		workDir, gear, thinking, plugins = req.WorkDir, req.Gear, req.Thinking, req.Plugins
 		model, directive, skills = req.Model, req.Directive, req.Skills
+		kind, groupID, botID = req.Kind, req.GroupID, req.BotID
 	}
 	// 目标必填：纯文字创建必须带 goal；只带文件附件时 goal 可空（引用行拼入后即非空）。
 	if goal == "" && len(files) == 0 {
@@ -128,6 +142,16 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 	}
 	if !tool.ValidThinking(thinking) {
 		c.String(http.StatusBadRequest, "thinking 非法（want off|low|medium|high，或留空跟随角色默认）")
+		return
+	}
+	// 会话用途枚举（batch B1）：目前只认 superagent_home（总管入口）；未知 kind 直接 400，
+	// 否则拼错一个字母就得到一个“普通会话”却以为自己是总管。
+	if kind != "" && kind != agent.KindSuperagentHome {
+		c.String(http.StatusBadRequest, "kind 非法（仅支持 superagent_home，或留空）")
+		return
+	}
+	if kind == agent.KindSuperagentHome && strings.TrimSpace(groupID) == "" {
+		c.String(http.StatusBadRequest, "superagent_home 会话必须带 group_id（先建群）")
 		return
 	}
 	// work_dir 校验：转绝对路径，不存在或非目录直接 400（在到达 agent 前拦截）。
@@ -175,7 +199,7 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 	// 调用 Agent 创建会话（images/videos 经 firstTurnImages 注入首轮 runCtx 后一次性消费；
 	// Attachments 仅透传首条 user_message 事件的 detail_json，引用文本已在 goal 里；
 	// Directive 指令模式创建即生效，落库失败退化为普通模式并记事件——不阻断建会话）。
-	session, err := m.agent.CreateSession(c.Request.Context(), agent.CreateRequest{Goal: goal, Images: images, Videos: videos, Attachments: atts, WorkDir: abs, Gear: gear, Thinking: thinking, Model: model, PinnedPlugins: plugins, PinnedSkills: skills, Directive: directive})
+	session, err := m.agent.CreateSession(c.Request.Context(), agent.CreateRequest{Goal: goal, Images: images, Videos: videos, Attachments: atts, WorkDir: abs, Gear: gear, Thinking: thinking, Model: model, PinnedPlugins: plugins, PinnedSkills: skills, Directive: directive, Kind: kind, GroupID: groupID, BotID: botID})
 	if err != nil {
 		c.String(http.StatusInternalServerError, "%s", err.Error())
 		return

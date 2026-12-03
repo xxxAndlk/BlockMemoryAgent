@@ -535,6 +535,31 @@ SELECT id, ticket_id, owner, seq, kind, from_status, to_status, actor_type, acto
 	return out, rows.Err()
 }
 
+// CountActiveTicketsForBot 统计某 Bot 正在占槽的工单数（assigned/running/discussing/awaiting_router）。
+//
+// 并发上限（bots.max_parallel）只能在**派工那一刻**判：已开跑的工单不会因为
+// 后来新增的工单被撤回。所以计数的状态集合与 ticket.Status.IsActive 一致。
+// excludeTicketID 非空时排除该工单自己（重试/重摇时旧行仍是 assigned 的边界情形）。
+func CountActiveTicketsForBot(ctx context.Context, db *sql.DB, botID, excludeTicketID string) (int, error) {
+	if db == nil {
+		return 0, fmt.Errorf("count active tickets: db is nil")
+	}
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return 0, nil
+	}
+	var n int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tickets
+		 WHERE bot_id = $1 AND archived = FALSE
+		   AND status IN ('assigned','running','discussing','awaiting_router')
+		   AND ($2 = '' OR id <> $2)`, botID, excludeTicketID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count active tickets for bot %s: %w", botID, err)
+	}
+	return n, nil
+}
+
 // InsertTicketAttempt 新建一次尝试。同工单同尝试号已存在返回 ErrTicketAttemptExists。
 func InsertTicketAttempt(ctx context.Context, db *sql.DB, row TicketAttemptRow) error {
 	if db == nil {

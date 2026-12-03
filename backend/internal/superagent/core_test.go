@@ -433,3 +433,79 @@ func TestCoreAllowedNext(t *testing.T) {
 		t.Errorf("终态应无出边, got %v", got)
 	}
 }
+
+// TestWithinDir 群边界目录判定（batch B6）：同目录算内；前缀相像的兄弟目录不算。
+func TestWithinDir(t *testing.T) {
+	base := t.TempDir()
+	cases := []struct {
+		parent, child string
+		want          bool
+	}{
+		{base, base, true},
+		{base, base + string(os.PathSeparator) + "sub", true},
+		{base, base + "-other", false}, // 前缀相同但不是子目录（字符串比较的经典误判）
+		{base, base + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "..", false},
+		{"", base, false},
+		{base, "", false},
+	}
+	for _, c := range cases {
+		got, err := withinDir(c.parent, c.child)
+		if err != nil || got != c.want {
+			t.Fatalf("withinDir(%q,%q)=%v,%v want %v", c.parent, c.child, got, err, c.want)
+		}
+	}
+}
+
+// TestCoreCreateTicketGroupBoundary 群边界（batch B6）：目录默认取群目录、群外目录拒绝、群不存在拒绝。
+func TestCoreCreateTicketGroupBoundary(t *testing.T) {
+	c := NewCore(openCoreTestDB(t))
+	defer c.db.Close()
+	ctx := context.Background()
+	if err := store.EnsureBotGroupSchema(ctx, c.db); err != nil {
+		t.Fatalf("group schema: %v", err)
+	}
+	groupDir := t.TempDir()
+	groupID := ticket.NewID()
+	if err := store.InsertBotGroup(ctx, c.db, store.BotGroupRow{
+		ID: groupID, Name: "群边界测试", WorkDir: groupDir,
+	}); err != nil {
+		t.Fatalf("insert group: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = c.db.Exec(`DELETE FROM tickets WHERE group_id=$1`, groupID)
+		_, _ = c.db.Exec(`DELETE FROM bot_groups WHERE id=$1`, groupID)
+	})
+
+	tk := ticket.Ticket{
+		Owner: "u_core", SessionID: "s_core", GroupID: groupID,
+		Title: "群里的一张单", Goal: "验证目录边界", Status: ticket.StatusBacklog,
+	}
+	row, err := c.CreateTicket(ctx, tk)
+	if err != nil {
+		t.Fatalf("create in group: %v", err)
+	}
+	if row.WorkDir != groupDir {
+		t.Fatalf("WorkDir 应回落群目录 %q, got %q", groupDir, row.WorkDir)
+	}
+
+	outside := t.TempDir()
+	out := tk
+	out.WorkDir = outside
+	if _, err := c.CreateTicket(ctx, out); err == nil {
+		t.Fatal("群外目录必须拒绝")
+	}
+
+	missing := tk
+	missing.GroupID = "g_no_such"
+	if _, err := c.CreateTicket(ctx, missing); err == nil {
+		t.Fatal("群不存在必须拒绝")
+	}
+
+	// 更新目录同样受约束。
+	if err := c.UpdateTicketFields(ctx, row.ID, map[string]any{"work_dir": outside}); err == nil {
+		t.Fatal("更新到群外目录必须拒绝")
+	}
+	if err := c.UpdateTicketFields(ctx, row.ID, map[string]any{"work_dir": groupDir + string(os.PathSeparator) + "sub"}); err != nil {
+		t.Fatalf("群内收窄目录应允许: %v", err)
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/superagent"
+	"github.com/blockmemory/agent/backend/internal/team"
 )
 
 // superagentWiring SuperAgent 装配产物，供 App 暴露与控制面使用。
@@ -52,10 +53,26 @@ func wireSuperAgent(
 	core := superagent.NewCore(pgStore.DB())
 	exec := superagent.NewExecutor(core, disp, roster)
 
+	// B3 完成回调：子 Agent 终态出口把工单推到 pending_acceptance / failed。
+	//
+	// 接在 dispatcher 而不是 net/http 请求上：Worker 是异步跑的（基线上 M 档
+	// 11–15 分钟），HTTP 早返回了，只有内核的终态出口知道"真的干完了"。
+	// ctx 用 WithoutCancel——完成常发生在会话取消/超时之后，落库不能被取消带走。
+	disp.WithTicketFinisher(func(ctx context.Context, b team.TaskBinding, status, summary, errText string) {
+		if err := exec.FinishAttemptByStatus(context.WithoutCancel(ctx), b, status, summary, errText); err != nil {
+			log.Printf("[bootstrap] ticket finish failed: ticket=%s attempt=%s status=%s err=%v",
+				b.TaskID, b.AttemptID, status, err)
+		}
+	})
+
 	deps := superagent.NewTicketToolDeps(core, "", nil)
-	// Bot 名录适配：list_bots 要能列出全部可派工的 Bot；
-	// 派工前校验改用 roster（内存索引，已与 DB 对齐，避免每次打库）。
+	// Bot 名录适配：list_bots 要能列出可派工的 Bot。
+	// **有群 ctx 时只列群成员**（batch B2）：把群外 Bot 列给模型看，等于故意让它在
+	// 名单外挑人——挑中了还要被 IsGroupMember 拒一次，白烧一轮。群外名单由群页管理。
 	deps.BotList = func(ctx context.Context) ([]store.BotRow, error) {
+		if gid := tool.GroupIDFromContext(ctx); gid != "" {
+			return listGroupMemberBots(ctx, pgStore.DB(), owner, gid)
+		}
 		return store.ListBots(ctx, pgStore.DB(), owner)
 	}
 	deps.BotLookup = func(ctx context.Context, botID string) (store.BotRow, bool, error) {

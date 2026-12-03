@@ -60,6 +60,15 @@ ALTER TABLE session_history ADD COLUMN IF NOT EXISTS meta_memory JSONB DEFAULT '
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS work_dir TEXT NOT NULL DEFAULT '';
 -- 补齐 title 列（2026-11-26）：轻量模型生成的会话短标题，空串=未生成（前端回落 goal 展示）。
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT '';
+-- 会话归属与用途（2026-12-04，SuperAgent 批次 B1）：
+--   owner    多租户预留（TODO #18-8），单租户留空；
+--   kind     会话用途标记，目前只有 superagent_home（总管入口）；空 = 普通会话；
+--   group_id 总管入口所属群（群比会话长命：会话归档/重建不动群）；空 = 不挂群；
+--   bot_id   私聊会话所属 Bot（批次 E）；空 = 不是私聊。
+ALTER TABLE session_history ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE session_history ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE session_history ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE session_history ADD COLUMN IF NOT EXISTS bot_id TEXT NOT NULL DEFAULT '';
 -- 补齐 status 列（009_session_history_status.sql）：会话最后一次落库时的状态，
 -- 进程死亡遗留 running 的行在恢复时被标记为"因服务重启中断"。
 ALTER TABLE session_history ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'completed';

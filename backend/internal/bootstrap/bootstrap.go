@@ -1656,6 +1656,21 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 			reason, len(superWiring.Tickets))
 	}
 
+	// 群信息与总管入口上下文（批次 B1/B2）：与工单工具是否注册成功无关——
+	// 建群/建会话/看【名册与工单索引】这些事不该因为工具注册失败而全部失效。
+	if pgStore != nil && pgStore.DB() != nil {
+		agentSvc.SetGroupInfoProvider(func(ctx context.Context, groupID string) (string, bool, error) {
+			g, ok, err := store.GetBotGroup(ctx, pgStore.DB(), botOwner, groupID)
+			if err != nil || !ok {
+				return "", ok, err
+			}
+			return g.WorkDir, true, nil
+		})
+		agentSvc.SetSupervisorBlockProvider(func(ctx context.Context, _, groupID string) string {
+			return supervisorContextBlock(ctx, pgStore.DB(), botOwner, groupID)
+		})
+	}
+
 	// 第十九步附二：可视化编排引擎（2026-10-18，扣子/Dify 式节点图）+ HTTP 处理器。
 	var flowEngine *flow.Engine
 	var flowHandler *server.FlowHandler

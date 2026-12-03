@@ -20,6 +20,11 @@ type SessionHistoryRecord struct {
 	WorkDir     string           `json:"work_dir"`     // S2: 每会话工作目录(空串=进程默认)
 	Status      string           `json:"status"`       // 009: 会话最后一次落库时的状态(running/completed/error/awaiting_clarify/paused_on_child)
 	Title       string           `json:"title"`        // 2026-11-26: 轻量模型生成的会话短标题(空串=未生成，前端回落 goal)
+	// 会话归属与用途（2026-12-04，SuperAgent 批次 B1）。全部可选，空值 = 旧行为。
+	Owner   string `json:"owner,omitempty"`    // 多租户预留（TODO #18-8）
+	Kind    string `json:"kind,omitempty"`     // superagent_home = 总管入口；空 = 普通会话
+	GroupID string `json:"group_id,omitempty"` // 总管入口所属群（群比会话长命）
+	BotID   string `json:"bot_id,omitempty"`   // 私聊会话所属 Bot（批次 E）
 }
 
 // SessionEventRecord 会话事件归档记录。
@@ -79,8 +84,9 @@ func (s *SessionStore) SaveHistory(ctx context.Context, rec *SessionHistoryRecor
 	// title 特例：标题由轻量模型异步生成，可能晚于某轮 SaveHistory 落库——
 	// 轮次快照 title 为空时保留库内已生成的标题，不得清空。
 	_, err = s.db.ExecContext(ctx, `
-			INSERT INTO session_history (session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title)
-			VALUES ($1, $2, $3, $4, $5, COALESCE($6, NOW()), $7, $8, $9)
+			INSERT INTO session_history (session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title,
+			                            owner, kind, group_id, bot_id)
+			VALUES ($1, $2, $3, $4, $5, COALESCE($6, NOW()), $7, $8, $9, $10, $11, $12, $13)
 			ON CONFLICT (session_id) DO UPDATE SET
 				goal = EXCLUDED.goal,
 				summary = EXCLUDED.summary,
@@ -89,8 +95,13 @@ func (s *SessionStore) SaveHistory(ctx context.Context, rec *SessionHistoryRecor
 				created_at = EXCLUDED.created_at,
 				work_dir = EXCLUDED.work_dir,
 				status = EXCLUDED.status,
-				title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE session_history.title END
-		`, rec.SessionID, sanitizeUTF8(rec.Goal), sanitizeUTF8(rec.Summary), toolData, memData, rec.CreatedAt, sanitizeUTF8(rec.WorkDir), sanitizeUTF8(rec.Status), sanitizeUTF8(rec.Title))
+				title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE session_history.title END,
+				owner = CASE WHEN EXCLUDED.owner <> '' THEN EXCLUDED.owner ELSE session_history.owner END,
+				kind = EXCLUDED.kind,
+				group_id = EXCLUDED.group_id,
+				bot_id = EXCLUDED.bot_id
+		`, rec.SessionID, sanitizeUTF8(rec.Goal), sanitizeUTF8(rec.Summary), toolData, memData, rec.CreatedAt, sanitizeUTF8(rec.WorkDir), sanitizeUTF8(rec.Status), sanitizeUTF8(rec.Title),
+		sanitizeUTF8(rec.Owner), sanitizeUTF8(rec.Kind), sanitizeUTF8(rec.GroupID), sanitizeUTF8(rec.BotID))
 	return err
 }
 
@@ -325,7 +336,8 @@ func (s *SessionStore) RecentHistories(ctx context.Context, limit int) ([]*Sessi
 	}
 	// 查询最近 limit 条历史，按创建时间倒序
 	rows, err := s.db.QueryContext(ctx, `
-			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title
+			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title,
+			       owner, kind, group_id, bot_id
 			FROM session_history
 			ORDER BY created_at DESC
 			LIMIT $1
@@ -339,7 +351,8 @@ func (s *SessionStore) RecentHistories(ctx context.Context, limit int) ([]*Sessi
 	for rows.Next() {
 		var r SessionHistoryRecord
 		var toolRaw, memRaw []byte
-		if err := rows.Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title); err != nil {
+		if err := rows.Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title,
+			&r.Owner, &r.Kind, &r.GroupID, &r.BotID); err != nil {
 			// 单行扫描失败跳过
 			continue
 		}
@@ -370,10 +383,12 @@ func (s *SessionStore) GetHistoryByID(ctx context.Context, id string) (*SessionH
 	var r SessionHistoryRecord
 	var toolRaw, memRaw []byte
 	err := s.db.QueryRowContext(ctx, `
-			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title
+			SELECT session_id, goal, summary, tool_results, meta_memory, created_at, work_dir, status, title,
+			       owner, kind, group_id, bot_id
 			FROM session_history
 			WHERE session_id = $1
-		`, id).Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title)
+		`, id).Scan(&r.SessionID, &r.Goal, &r.Summary, &toolRaw, &memRaw, &r.CreatedAt, &r.WorkDir, &r.Status, &r.Title,
+		&r.Owner, &r.Kind, &r.GroupID, &r.BotID)
 	if err == sql.ErrNoRows {
 		// 未找到是正常情况
 		return nil, nil

@@ -39,6 +39,12 @@ type TaskBinding struct {
 	// ParentTicketID 父工单。**不参与 Agent 树父子判定**——Agent 树只记
 	// "谁调用了谁"这一次执行事实，工单树才是业务权威。
 	ParentTicketID string `json:"parent_ticket_id,omitempty"`
+
+	// TicketDispatch 标记这次派发来自工单执行入口（superagent.Executor 的
+	// DispatchWorkerTask）。不是任务类型、不是权限字段：唯一用途是把子 Agent
+	// 终态路由给工单执行器（它自己认 TaskID = ticket_id）。C-03/C-06 的绑定
+	// 恒为 false，零行为影响。
+	TicketDispatch bool `json:"ticket_dispatch,omitempty"`
 }
 
 // Normalize 归一化并校验；TaskID 必填（调用方仅在显式 task_id 时构造绑定）。

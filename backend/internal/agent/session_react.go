@@ -155,6 +155,14 @@ type reactInternalSession struct {
 	// 首行截断），落 session_history.title；前端列表/头部优先展示，空串回落 goal。
 	// atomic.Value 保证生成 goroutine 与 toReactAgentSession 快照读取无数据竞争。
 	title atomic.Value
+	// kind 会话用途标记（2026-12-04，SuperAgent 批次 B1）：目前只有超级入口
+	// （SuperagentHome = "superagent_home"）。空 = 普通会话，旧行为不变。创建后不变。
+	kind string
+	// groupID 会话所属群（群=项目边界）：总管入口的工单工具经 tool.WithGroupID 拿到它，
+	// 派工边界校验与结果回投都以它为准。空 = 不挂群（旧行为）。创建后不变。
+	groupID string
+	// botID 私聊会话所属 Bot（批次 E 预留）。空 = 不是私聊。
+	botID string
 	// logicalTask 是当前逻辑任务合同（Harness 根治 WP1）：存 *team.LogicalTaskContract。
 	// 每轮 runSession/resumeSession/sendMessage 更新；directiveBlock 与工具上下文读它，
 	// 让"当前任务是什么/允许改哪些资源/哪些不变量仍有效"不依赖会被压缩的对话历史。
@@ -1040,6 +1048,11 @@ func (st *reactSessionStore) persistHistory(session *reactInternalSession) {
 		// 会话短标题（2026-11-26）：带上内存当前值；SaveHistory 对空 title 保留库内旧值，
 		// 轻量模型异步生成晚于本轮落库时不会被清空。
 		Title: session.currentTitle(),
+		// 会话归属与用途（batch B1）：创建后不变，每轮落库带上，重启恢复靠它重建
+		// 总管入口的群/私聊作用域。
+		Kind:    session.kind,
+		GroupID: session.groupID,
+		BotID:   session.botID,
 	}
 	// 使用 3 秒超时上下文，避免数据库挂起导致无限等待。
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1428,6 +1441,11 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 	if rec.Title != "" {
 		sess.setTitle(rec.Title)
 	}
+	// 会话归属与用途回填（batch B1）：总管入口的群/私聊作用域必须跨重启保留，
+	// 否则老会话续跑会变成不挂群的普通会话（工单落不到群、派工不做成员校验）。
+	sess.kind = rec.Kind
+	sess.groupID = rec.GroupID
+	sess.botID = rec.BotID
 	// 重建完整对话历史（若重启前经 persistFullHistory 持久化过）。
 	if msgs, err := NewPostgresMessagesStore(st.pgStore.DB()).LoadMessages(ctx, rec.SessionID); err == nil && len(msgs) > 0 {
 		sess.History = msgs
