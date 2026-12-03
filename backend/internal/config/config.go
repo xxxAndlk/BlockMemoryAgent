@@ -309,6 +309,11 @@ type FeatureTogglesConfig struct {
 	AutoDispatchFailurePolicy string `yaml:"auto_dispatch_failure_policy"`
 	// AutoDispatchRoles 允许自动派发的固定叶角色，默认 code_assistant/test_assistant/scout。
 	AutoDispatchRoles []string `yaml:"auto_dispatch_roles"`
+	// BotModeEnabled Bot 模式入口开关（2026-12-02）：开启后会话顶层由总管 bot_router
+	// 接管（只开工单、不执行），执行全部落在 Bot 的工单上下文里。
+	// 默认 false——群与 Bot 的界面属批次 C，且工单派发链尚未实跑验证（后续计划 B0）；
+	// 无条件接管会让新会话第一句话就被要求"先建群"，而用户没有界面可建。
+	BotModeEnabled bool `yaml:"bot_mode_enabled"`
 	// VerificationPolicyMode 验收强制模式（B-03）：off|shadow|enforce。
 	// 默认 shadow（只记录报告）；enforce 仅对 C-03 绑定任务（task_id）阻断未通过报告的 done。
 	VerificationPolicyMode string `yaml:"verification_policy_mode"`

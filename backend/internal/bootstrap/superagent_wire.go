@@ -97,6 +97,29 @@ func wireSuperAgent(
 	return &superagentWiring{Core: core, Executor: exec, Tickets: tickets}
 }
 
+// shouldInjectSupervisor 决定是否把会话顶层交给总管（bot_router）。
+//
+// 返回 (是否注入, 原因)。原因在**两个方向**都有用：注入时进启动日志说明入口生效，
+// 不注入时必须能说清为什么——否则"总管没接管"这种事只能靠猜。
+//
+// 三道条件缺一不可：
+//  1. `agent.bot_mode_enabled`：默认 false。群与 Bot 的界面要到批次 C 才做，无条件
+//     接管会让每个新会话都变成总管，用户第一句话就被要求"先建群"，却没地方建。
+//  2. superagent 接线成功：总管的工具面只有工单工具，没注册时它连第一张单都开不出来。
+//  3. 注册表里有 `bot_router`：缺这个角色（roles.yaml 被改坏/删掉）时注入会让每个
+//     会话起不来（resolveGearMetaRole 找不到角色就直接报错）。
+func shouldInjectSupervisor(botModeEnabled, superagentWired, routerRoleExists bool) (bool, string) {
+	switch {
+	case !botModeEnabled:
+		return false, "agent.bot_mode_enabled=false（Bot 模式入口未启用，会话仍按档位映射顶层角色）"
+	case !superagentWired:
+		return false, "superagent 未接线（工单工具不可用，总管无工单可开）"
+	case !routerRoleExists:
+		return false, "注册表里没有 " + bot.RouterRoleID + "（检查 config/roles.yaml）"
+	}
+	return true, "会话顶层入口 = " + bot.RouterRoleID
+}
+
 // lookupBotRow 按 ID 从 DB 读一条 Bot（含已停用的，供"存在但停用"给出准确报错）。
 func lookupBotRow(ctx context.Context, db *sql.DB, botID string) (store.BotRow, bool) {
 	if db == nil || strings.TrimSpace(botID) == "" {

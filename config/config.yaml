@@ -152,6 +152,12 @@ agent:
   auto_resume_no_progress_limit: 1   # 续跑后零可验证进展的容忍轮次，超过转人工
   resume_interrupted: false          # 进程重启后是否自动恢复 interrupted 检查点；默认 false（先对账副作用）
   verification_policy_mode: shadow   # off|shadow|enforce：enforce 仅对 C-03 task_id 绑定任务阻断未通过机器验收报告的 done
+  # -- Bot 模式入口（2026-12-02，D25/D27）--
+  # 开启后会话顶层 = 总管 bot_router（只开工单、不执行），执行全部落在 Bot 的工单上下文里。
+  # 默认关闭：群与 Bot 的界面属批次 C，且工单派发链还没用真实模型实跑验证（后续计划 B0）。
+  # 现在打开会让新会话第一句话就被要求"先建群"，而用户没有界面可建群/建 Bot。
+  # 打开前确认：① config/roles.yaml 有 bot_router（type: meta）② 至少建一个群并拉 Bot 入群。
+  bot_mode_enabled: false
   # -- C-03 依赖就绪自动调度（默认关闭；计划任务需显式 role_id+task 才进入调度）--
   auto_dispatch_enabled: false       # 总开关；关闭时只保留通知式依赖门与人工派发
   auto_dispatch_rescan_sec: 5        # 兜底扫描间隔（秒）；零 LLM 调用

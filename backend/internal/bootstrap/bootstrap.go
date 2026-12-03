@@ -1644,17 +1644,16 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, botOwner)
 	if superWiring == nil {
 		log.Printf("[bootstrap] [WARN] SuperAgent 装配跳过（工单能力不可用，其余功能不受影响）")
+	} else if inject, reason := shouldInjectSupervisor(
+		cfg.Agent.BotModeEnabled, superWiring != nil, roleRegistry.Get(bot.RouterRoleID) != nil,
+	); !inject {
+		log.Printf("[bootstrap] supervisor 入口未启用: %s", reason)
+	} else if err := agentSvc.SetSupervisorRole(bot.RouterRoleID); err != nil {
+		// 注入失败只告警并保持旧档位映射——宁可走旧路径，也不让所有会话起不来。
+		log.Printf("[bootstrap] [WARN] 总管入口未生效（会话仍按档位映射解析顶层角色）: %v", err)
 	} else {
-		// 会话顶层入口 = 总管（D25，2026-12-02）。**只在 SuperAgent 真的接线成功后注入**：
-		// 总管的工具面只有 12 个工单工具，工单工具没注册时它连第一张工单都开不出来。
-		// 注入失败（roles.yaml 缺 bot_router / 类型不是 meta）只告警并保持旧档位映射——
-		// 宁可走旧路径，也不让所有会话起不来。
-		if err := agentSvc.SetSupervisorRole(bot.RouterRoleID); err != nil {
-			log.Printf("[bootstrap] [WARN] 总管入口未生效（会话仍按档位映射解析顶层角色）: %v", err)
-		} else {
-			log.Printf("[bootstrap] supervisor: 会话顶层入口 = %s（工单 %d 个工具已就绪）",
-				bot.RouterRoleID, len(superWiring.Tickets))
-		}
+		log.Printf("[bootstrap] supervisor: %s（工单 %d 个工具已就绪）",
+			reason, len(superWiring.Tickets))
 	}
 
 	// 第十九步附二：可视化编排引擎（2026-10-18，扣子/Dify 式节点图）+ HTTP 处理器。
