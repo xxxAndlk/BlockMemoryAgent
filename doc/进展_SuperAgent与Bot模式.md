@@ -132,7 +132,7 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 ```
 
 - 两个 DSN 不设，真库测试自动跳过（`superagent` 的工具类用例会因此报 `core: not ready`——这是旧环境现象，不是回归）。全量一律加 `-p 1`。
-- 测试资产（顶层测试函数数）：`superagent` 61、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）。本批新增 5 条纯函数/接线用例 + 3 条真库用例（需设 DSN）。
+- 测试资产（顶层测试函数数）：`superagent` 61、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）。本批新增 9 条纯函数/接线用例 + 3 条真库用例（需设 DSN）。
 - 已实测通过（本机无 DSN）：`agent` / `domain/subagent` / `bootstrap` / `team` / `server` / `plugins` / `bot` / `ticket` / `store` 全量。
 - 已知不稳定/环境性、与本重构无关的测试：`workflow.TestEngineCircuitBreaker`、`checkpoint.TestConcurrentCaptureSameWorkspace`、`agent.TestAskUserBatchFlow`、`TestDispatch_L0*`；本机另缺 `@vue/compiler-sfc`，`domain/edit` 与 `domain/tool` 的两条语义编辑用例在 HEAD 上也红。红了先单独重跑确认。
 - `migrations/028_session_scope.sql` 作为迁移脚本没有单独执行过。新列是启动时 `EnsureSessionHistorySchema` 补的（真库测试走的就是这条路）。

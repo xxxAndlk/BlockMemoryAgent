@@ -50,18 +50,21 @@ func supervisorContextBlock(ctx context.Context, db *sql.DB, owner, groupID stri
 	index := renderTicketIndex(ctx, db, owner, groupID)
 
 	parts := make([]string, 0, 2)
+	// 预算按“整段先占、放不下整段跳过”的确定性规则装配（不截断行）：
+	// 名册优先（选人是派工的前置），其次是工单索引。
+	budget := supervisorBlockMaxRunes
 	if roster != "" {
-		parts = append(parts, roster)
+		if n := len([]rune(roster)); n <= budget {
+			parts = append(parts, roster)
+			budget -= n
+		}
 	}
 	if index != "" {
-		parts = append(parts, index)
+		if n := len([]rune(index)); n <= budget {
+			parts = append(parts, index)
+		}
 	}
-	// 免得总长超过预算（两段各自已按预算装配，正常情况不会触发）。
-	out := strings.Join(parts, "\n\n")
-	if r := []rune(out); len(r) > supervisorBlockMaxRunes {
-		return string(r[:supervisorBlockMaxRunes])
-	}
-	return out
+	return strings.Join(parts, "\n\n")
 }
 
 // renderGroupRoster 渲染【群成员名册】。
