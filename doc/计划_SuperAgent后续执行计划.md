@@ -33,7 +33,7 @@
 
 | 批次 | 名称 | 交付后你能做什么 | 粗估 | 依赖 | 状态 |
 |---|---|---|---|---|---|
-| A | 前置清理 | —（补上「写了没生效」，堵两个硬门漏洞） | 约 1 天 | 无 | 待做 |
+| A | 前置清理 | —（补上「写了没生效」，堵两个硬门漏洞） | 约 1 天 | 无 | **已交付** `1b37a85` `f3a726a` `9c8443b` |
 | B | 总管跑起来（后端闭环） | 用接口在一个群里说话：总管开单、Worker 真执行、工单走到待验收、结果卡回到群里 | 约 1 周 | A | 待做 |
 | C | 最小界面：群与花名册 | 在页面上建群、拉 Bot、进群说话、看工单卡；新建 / 编辑 Bot | 约 1.5 周 | B | 待做 |
 | D | 线程与问答面 | 在工单线程里插话、@ Bot 提问、「先讨论」；问答卡 | 约 1.5 周 | C | 待做 |
@@ -88,15 +88,19 @@
 
 **为什么先做**：每一项都是「代码看着没问题、实际没生效」，其中两项直接削弱总管的硬门。
 
-| # | 做什么 | 锚点 | 验收 |
-|---|---|---|---|
-| A1 | **注册 `bot:*` 运行时角色**。`Executor.Run` 派发用的目标角色 ID 是 `BotSpec.RuntimeRoleID()`（= `bot:<BotID>`），而合成这些角色的 `BotSpec.RoleFor` 目前**没有任何调用方**——注册表里没有 `bot:*` 角色。同时要**显式设置 `Parents`**（原因见 B0 的第 3 处拦点） | `internal/bot/role.go` `RoleFor`、`bot.go` `RuntimeRoleID`；`internal/bootstrap/bots.go` | 新建一个带自定义岗位的 Bot → 杀进程重启 → `role.Registry.Get("bot:<id>")` 取得到，工具面 = 岗位工具面 ∩ `bots.tools`，`Parents` 含总管 |
-| A2 | **总管工具面以 `roles.yaml` 为准并对拍**。运行时角色来自 yaml，而现有静态断言只盯代码里的 `RouterTools`——往 yaml 的 `bot_router.tools` 里加一个 `WriteFile`，测试全绿。同时 `superagent.RouterDefinition()` 生产里无人调用，且类型与 yaml 不一致（代码 `dynamic`、yaml `fixed`） | `superagent/router.go`、`router_test.go`；`config/roles.yaml` | 新测试直接读 yaml：`bot_router.tools` == `RouterTools`，且 yaml 列表同样过特征词扫描；删除 `RouterDefinition()`，或改成只做对拍 |
-| A3 | **总管的硬门不依赖 `role_tool_gate` 开关**。该开关的代码默认值是 `false`，现在靠 `config/config.yaml` 显式设为 `true`；换一份配置文件，白名单就只剩「模型看不见」这一层软过滤 | `internal/config/config.go` `RoleToolGateEnabled`；工具适配层 | 把开关设为 `false` 起服务，总管调 `WriteFile` 仍被拒 |
-| A4 | **`ProjectKeyForDir` 补路径规范化**：与既有 `NormalizeProjectKey` 同口径（斜杠、小写、去尾斜杠）。linked worktree 的归并留到批次 G 按总计划附录 C.3 重做 | `internal/store/bot_groups.go` `ProjectKeyForDir`；`long_term_memory.go` `NormalizeProjectKey` | 同一目录的大小写 / 斜杠变体得到同一个键，且等于 `NormalizeProjectKey` 的结果 |
-| A5 | 改掉 `migrations/024_tickets.sql` 头注释里「会话级联删除时纳入 `sessionScopedTables`」——实际清单里没有工单表（这样才对，工单比会话长命） | `migrations/024_tickets.sql`；`store/session_store.go` | — |
+| # | 做什么 | 锚点 | 验收 | 状态 |
+|---|---|---|---|---|
+| A1 | **注册 `bot:*` 运行时角色**。`Executor.Run` 派发用的目标角色 ID 是 `BotSpec.RuntimeRoleID()`（= `bot:<BotID>`），而合成这些角色的 `BotSpec.RoleFor` 目前**没有任何调用方**——注册表里没有 `bot:*` 角色。同时要**显式设置 `Parents`**（原因见 B0 的第 3 处拦点） | `internal/bot/role.go` `RoleFor`、`bot.go` `RuntimeRoleID`；`internal/bootstrap/bots.go` | 新建一个带自定义岗位的 Bot → 杀进程重启 → `role.Registry.Get("bot:<id>")` 取得到，工具面 = 岗位工具面 ∩ `bots.tools`，`Parents` 含总管 | **已做** `1b37a85` |
+| A2 | **总管工具面以 `roles.yaml` 为准并对拍**。运行时角色来自 yaml，而现有静态断言只盯代码里的 `RouterTools`——往 yaml 的 `bot_router.tools` 里加一个 `WriteFile`，测试全绿。同时 `superagent.RouterDefinition()` 生产里无人调用，且类型与 yaml 不一致（代码 `dynamic`、yaml `fixed`） | `superagent/router.go`、`router_test.go`；`config/roles.yaml` | 新测试直接读 yaml：`bot_router.tools` == `RouterTools`，且 yaml 列表同样过特征词扫描；删除 `RouterDefinition()`，或改成只做对拍 | **已做** `1b37a85`（`RouterDefinition()` 已删） |
+| A3 | **总管的硬门不依赖 `role_tool_gate` 开关**。该开关的代码默认值是 `false`，现在靠 `config/config.yaml` 显式设为 `true`；换一份配置文件，白名单就只剩「模型看不见」这一层软过滤 | `internal/config/config.go` `RoleToolGateEnabled`；工具适配层 | 把开关设为 `false` 起服务，总管调 `WriteFile` 仍被拒 | **已做** `f3a726a`（`SetEnforcedRoleTools`） |
+| A4 | **`ProjectKeyForDir` 补路径规范化**：与既有 `NormalizeProjectKey` 同口径（斜杠、小写、去尾斜杠）。linked worktree 的归并留到批次 G 按总计划附录 C.3 重做 | `internal/store/bot_groups.go` `ProjectKeyForDir`；`long_term_memory.go` `NormalizeProjectKey` | 同一目录的大小写 / 斜杠变体得到同一个键，且等于 `NormalizeProjectKey` 的结果 | **已做** `9c8443b`（linked worktree 仍留批次 G） |
+| A5 | 改掉 `migrations/024_tickets.sql` 头注释里「会话级联删除时纳入 `sessionScopedTables`」——实际清单里没有工单表（这样才对，工单比会话长命） | `migrations/024_tickets.sql`；`store/session_store.go` | — | **已做** `9c8443b` |
 
 A3 的实现二选一，做的时候定：① 对总管所在的会话强制按白名单过滤，不看开关；② 启动时断言开关为 `true`，否则拒绝启用群会话并给出明确日志。**倾向 ①**——安全门不该靠配置文件记得改。
+
+> **交付时选了 ①**，但落点与预想不同：不在会话层过滤，而是在 `tool.Registry` 加
+> `SetEnforcedRoleTools`——声明的角色不看开关、必须按白名单裁决。这样程序化路径
+> （绕过 adapter Schema 过滤的调用）同样受约束，而会话层过滤只管 LLM 可见的那条路。
 
 ### 批次 B — 总管跑起来（后端闭环，约 1 周）
 
@@ -106,11 +110,15 @@ A3 的实现二选一，做的时候定：① 对总管所在的会话强制按�
 
 用**真** `Dispatcher` 从总管的工具上下文走一遍 `assign_ticket`。读代码已能看出**三处预计**会被拦。它们都是推断，没有实跑证据——所以第一件事是跑，而不是修。
 
+> **A 批次之后的更新（2026-12-02）**：第 1 处（`bot:*` 未注册）与第 3 处（`Parents` 无总管）
+> 已由 A1 修掉，并有测试覆盖。**B0 现在主要验第 2 处**（调用方类型）。如果 A1 之后一次就通，
+> 那说明剩下的是纯验证，半天足够。
+
 | # | 预计拦点 | 依据 |
 |---|---|---|
-| 1 | **`bot:*` 角色没注册** | `Executor.Run` 用 `RuntimeRoleID()` 当目标角色，`RoleFor` 无调用方（A1 解决） |
+| 1 | ~~**`bot:*` 角色没注册**~~ | **已由 A1 解决**（`registerBotRoles` + 测试） |
 | 2 | **调用方类型过不了 `CanCall`** | `DispatchBoundTask` 最终走 `dispatchOne`，后者用 `CanCall(父角色, 目标角色)` 校验；`CanCall` 规则 1 要求调用方是 Meta 或 Domain。总管是 `fixed`（yaml）/ `dynamic`（`RouterDefinition()`），两种都过不了，预计报 `role … cannot be called by …` |
-| 3 | **目标的 `Parents` 里没有总管** | `CanCall` 规则 4：目标的 `Parents` 非空时，调用方必须在其中。`RoleFor` 从基础角色继承 `Parents`，而侦察员、速修手在 `roles.yaml` 里声明的是 `[meta, domain]`（A1 里显式设 `Parents` 解决） |
+| 3 | ~~**目标的 `Parents` 里没有总管**~~ | **已由 A1 解决**（`withRouterParent` 追加 `bot_router`，保留原父级） |
 
 锚点：`domain/subagent/continuation.go` `DispatchBoundTask`、`dispatcher.go` `dispatchOne` 的权限门、`domain/role/registry.go` `CanCall`。
 

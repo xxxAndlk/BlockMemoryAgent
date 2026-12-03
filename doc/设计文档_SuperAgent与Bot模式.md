@@ -1,8 +1,8 @@
 # SuperAgent 与 Bot 模式详细设计
 
-> **状态**：v0.7 初稿（2026-12-01 立稿，2026-12-02 并入群模型并对照代码校正）。计划见 [计划_SuperAgent与Bot模式重构](./计划_SuperAgent与Bot模式重构.md)（v0.7；群模型与命名对照见其附录 D），剩余工作次序见 [计划_SuperAgent后续执行计划](./计划_SuperAgent后续执行计划.md)。本文把计划 §2 的概念落成**可编码的结构**：表结构、包结构、API 契约、状态机、记忆装配、提示词骨架。
+> **状态**：v0.8 初稿（2026-12-01 立稿，2026-12-02 并入群模型、取消「大群」统一入口，并对照代码校正）。计划见 [计划_SuperAgent与Bot模式重构](./计划_SuperAgent与Bot模式重构.md)（v0.7；群模型与命名对照见其附录 D），剩余工作次序见 [计划_SuperAgent后续执行计划](./计划_SuperAgent后续执行计划.md)。本文把计划 §2 的概念落成**可编码的结构**：表结构、包结构、API 契约、状态机、记忆装配、提示词骨架。
 >
-> v0.7 相对 v0.1 的变化：① 术语「大群」改为「群」（多个项目群，群 = 派工边界，见 D19–D24），新增 §3.6 群表；② `tickets` 的 DDL 与索引改成与 `migrations/024_tickets.sql` + `025_bot_groups.sql` 一致；③ 提示词里的工具名、角色名按代码校正，并注明权威文本位置；④ §6、§7、§10、§11 标注「已落地 / 未建」，不再让草案读起来像现状。
+> v0.7 相对 v0.1 的变化：① 术语「大群」改为「群」（多个项目群，群 = 派工边界，见 D19–D24），新增 §3.6 群表（v0.8：进一步取消「大群」这个统一入口——平时直接对总管下指令，总管把工单落到对应群，见 D25）；② `tickets` 的 DDL 与索引改成与 `migrations/024_tickets.sql` + `025_bot_groups.sql` 一致；③ 提示词里的工具名、角色名按代码校正，并注明权威文本位置；④ §6、§7、§10、§11 标注「已落地 / 未建」，不再让草案读起来像现状。
 >
 > **文中标「未建」的部分是设计意图，不是现状。**判断现状以代码为准：`internal/superagent/` 下只有 `core.go`、`executor.go`、`gate.go`、`router.go`、`tickets_tool.go`，`outbox.go` / `threads.go` / `memory.go` / `ask.go` 尚未创建。
 >
@@ -12,8 +12,9 @@
 
 | 词 | 含义 | 不是 |
 |---|---|---|
-| **群** | 一个项目边界 + 协作空间，绑定一个**已存在**的工作目录（v0.1 的「大群」= 唯一全局入口，已被 2026-12-02 的建群需求取代）。同一目录允许多群；群比会话长命 | 不是通知渠道，不是一个 Bot，不承载执行 |
-| **群会话** | 群的顶层流（`superagent_home`，每群一条）。用户在这里派活、问问题、聊天 | 不是群本身：会话可重建，群与工单不丢 |
+| **群** | 一个项目边界 + 协作空间，绑定一个**已存在**的工作目录。同一目录允许多群；群比会话长命；群是**工单归属与成员范围**，不是必须先进入的页面 | 不是通知渠道，不是一个 Bot，不承载执行 |
+| **总管入口** | 你平时直接对它下指令的那个面（v0.1「大群」的唯一入口地位已取消）。它按内容判定工单该落进哪个群 | 不是群本身；不需要先选群再说话 |
+| **群会话** | 群顶层的消息流（`superagent_home`，每群一条）。工单卡与群内讨论落在这里 | 不是群本身：会话可重建，群与工单不丢 |
 | **Router（总管）** | 每个群里那个**不干活**的角色（内置 `bot_router`）。只做拆单、派工、答疑；只能在**本群成员**里挑 Worker | 不是 Lead，不写文件、不跑命令；不跨群派工 |
 | **Bot** | 有名字/头像/人设/岗位的**执行单元**。私聊有持久上下文，接工单时是全新的 Worker 上下文 | 不是子 Agent（子 Agent 挂在工单线程下） |
 | **工单（Ticket）** | 一件事的执行单据 + 线程。持有工作目录、尝试序列、验收状态 | 不是一个 Agent 实例 |
@@ -225,13 +226,36 @@ CREATE TABLE IF NOT EXISTS tickets (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     group_id          TEXT NOT NULL DEFAULT '',       -- 所属群；migration 025 用 ALTER 补的列
+    -- 来源与线程（migration 026）
+    thread_id         TEXT NOT NULL DEFAULT '',       -- 线程号；默认 = 工单 ID（线程就是工单）
+    origin            TEXT NOT NULL DEFAULT '',       -- group|private_chat|goal|dag|bot_routine|subticket
+    source_ref        TEXT NOT NULL DEFAULT '',       -- 原始消息/事件引用
+    waiting_on        TEXT NOT NULL DEFAULT '',       -- human|bot|dependency|budget|router（工作台按它分组）
+    -- 排队与人审（migration 026）
+    risk              TEXT NOT NULL DEFAULT 'low',    -- low|medium|high；high 要求人审
+    priority          INT  NOT NULL DEFAULT 0,        -- 越大越先派
+    budget_tokens     BIGINT NOT NULL DEFAULT 0,      -- 0 = 不限
+    deadline_at       TIMESTAMPTZ,
+    -- 授权快照与契约（migration 026）：开单那一刻授了什么权，事后补写就失去意义
+    mandate           JSONB NOT NULL DEFAULT '{}',
+    contract_id       TEXT NOT NULL DEFAULT '',
     archived          BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_session ON tickets (session_id, status) WHERE archived = FALSE;
 CREATE INDEX IF NOT EXISTS idx_tickets_bot     ON tickets (bot_id)              WHERE archived = FALSE;
 CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets (owner, project_key)  WHERE archived = FALSE;
 CREATE INDEX IF NOT EXISTS idx_tickets_group   ON tickets (group_id)            WHERE archived = FALSE AND group_id <> '';
+CREATE INDEX IF NOT EXISTS idx_tickets_thread  ON tickets (thread_id)           WHERE archived = FALSE AND thread_id <> '';
+CREATE INDEX IF NOT EXISTS idx_tickets_waiting ON tickets (waiting_on)          WHERE archived = FALSE AND waiting_on <> '';
 ```
+
+**三类列的可写性不同**（`store/updateTicketAllowedCols` 是白名单，不是黑名单）：
+
+| 类别 | 列 | 谁能写 |
+|---|---|---|
+| 开单时写一次 | `thread_id` / `origin` / `source_ref` / `risk` / `mandate` / `contract_id` | 建单路径（`Core.CreateTicket`）。**不经通用补丁**——事后改会让已发生的派工、成员校验与授权快照对不上 |
+| 可打补丁（计划字段） | `title` / `goal` / `acceptance` / `work_dir` / `project_key` / `priority` / `budget_tokens` / `deadline_at` | `update_ticket` 工具 |
+| 只能由 Core 维护 | `status` / `attempt_no` / `ask_count` / `spent_tokens` / `waiting_on` / `group_id` | 状态机与执行器（`SetTicketWaitingOn` / `SetTicketGroup` 是显式入口） |
 
 > **`group_id` 为什么走 ALTER**（`025_bot_groups.sql`）：`CREATE TABLE IF NOT EXISTS` 不会给**已存在**的表加列。只改建表语句的话，新装的库有这列、老库永远没有，带 `group_id` 的 SELECT 直接报错。凡是给既有表加列，一律显式 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 >
@@ -310,6 +334,7 @@ CREATE TABLE IF NOT EXISTS bot_group_members (
 | 群是派工边界 | `assign_ticket` 在状态变更**之前**过 `TicketToolDeps.IsGroupMember`；不在群里直接 `validation_rejected`，报错写明「先把 X 拉进群，或改派群内成员」 |
 | 同一目录允许多群 | `work_dir` 只建普通索引；建群接口在响应里附 `existing` 提示，**不拦截** |
 | 目录必须已存在 | 建群时校验目录，不存在回 400；服务端不 `mkdir` |
+| 没有统一大群 | 工单的归属群按 D25 判定（`group_id` → 目录匹配 → 问用户）；群不是入口，只是归属与成员范围 |
 | 踢人只标记 | `RemoveGroupMember` 只 `UPDATE left_at`；重新拉人 `ON CONFLICT DO UPDATE` 复用原行并清空 `left_at`；已认领的工单不受影响 |
 
 **`ProjectKeyForDir` 目前是简化版**：只向上找 `.git` 目录，未覆盖 linked worktree（`.git` 是文件的情形），也未与 `NormalizeProjectKey` 同口径。补齐排在后续执行计划批次 A4、G。
@@ -504,9 +529,10 @@ func (g *Gate) Route(msg InboundMessage) RouteResult
 | 是控制命令（`/stop`、`/cancel`、`/accept`…） | 直接执行，不进 LLM |
 | 在某个工单线程里（`msg.TicketID != ""`） | 该工单的 Worker（透传，不解析） |
 | 在某个 Bot 私聊里（`msg.BotID != ""`） | 该 Bot 的私聊上下文 |
-| 其他（群顶层） | 该群的 Router |
+| 在总管入口发消息（无 `TicketID` / `BotID` / `AskID`） | Router；由它按 D25 的判定顺序决定工单落哪个群 |
+| 其他（群顶层的消息） | 该群的 Router |
 
-> **现状**：判定表与 `Core.Transition` 已实现并有测试（`superagent/gate.go`），但**生产里零调用**——群会话的消息入口还没接它。接线排在后续执行计划批次 B5。
+> **现状**：判定表与 `Core.Transition` 已实现并有测试（`superagent/gate.go`），但**生产里零调用**——消息入口还没接它。接线排在后续执行计划批次 B5。
 
 **为什么纯代码**：分流不能交给模型判断——模型分流会出错、会漏、会多烧一轮。这张表是确定的，用代码写死。
 
@@ -599,6 +625,6 @@ Phase 2–7 见计划 §8，本文不重复。
 |---|---|---|
 | Q1 | 工单线程的消息存哪：`ticket_events` 一张表，还是复用 `agent_messages`？ | 倾向复用 `agent_messages`（已有 Redis 热层 + PG 落库），`ticket_events` 只记状态迁移 |
 | Q2 | Bot 私聊上下文用什么存：`session_history` 加 `kind/bot_id`，还是新表？ | 倾向复用 `session_history`（计划已定加 `kind`/`bot_id` 列） |
-| Q3 | Router 的会话与「群」是同一个 `session_id` 吗？ | 是：每群一条 `superagent_home`（D23）。群比会话长命，会话重建不动群与工单 |
+| Q3 | 「总管入口」的会话与群的会话是同一个吗？ | 不是。总管入口是一个长寿命会话（用户直接说话的地方）；每群另有自己的 `superagent_home`（D23），只承载该群的工单流。工单按 `group_id` 归属，两处都能列出它 |
 | Q4 | 8 个内置 Bot 与 8 个固定角色是 1:1 吗？ | 是，但 Bot 可覆盖人设；角色白名单不覆盖 |
 | Q5 | 自定义岗位的工具面与 `role_tool_gate` 的关系 | 合成动态角色的 `Tools` 即白名单，硬门自然生效（预研 S3 已证） |
