@@ -55,14 +55,24 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 		// Tools 刻意不动：权限只认基础角色，Bot 不得扩权。
 		out.CanBeCalled = true
 		out.Parents = withRouterParent(base.Parents)
-		// Type 必须是 dynamic：role.Registry.Register 只收 dynamic/domain
-		// （固定角色只能来自 roles.yaml）。值拷贝会把 fixed 带过来，这里脱掉。
-		out.Type = enums.RoleTypeDynamic
+		// Type 必须是 domain（2026-12-02 定稿，取代 A1 的 dynamic）。
+		//
+		// 为什么是 domain 而不是 dynamic：Bot 的定义是「执行某一部分的 Worker」，
+		// 它在架构里的位置是 Router 的下级、叶子助手（scout/light）的上级。
+		// dynamic 是「不可再派发」的语义，而 domain 才是「能承接一整块、必要时
+		// 自己再拆」的语义。两者都能过 Register（它只收 dynamic/domain），
+		// 但只有 domain 让 CanCall 与 IsDomainRole 的判定符合这个位置。
+		//
+		// 前提：Router 必须是 **Meta** 类型。CanCall 规则 3 要求「目标为 domain 时
+		// 调用方必须是 meta」——Domain→Domain 一律拒绝（这是内核防同级混乱的硬规则）。
+		// 所以 roles.yaml 里 bot_router 的 type 是 meta，不是 fixed/domain。
+		out.Type = enums.RoleTypeDomain
 		return &out, nil
 	}
 
-	// 自定义岗位：叶子执行者。Type 取 dynamic（不可派发子 Agent），
-	// 需要编排能力时应改用内置总管岗位，而不是在这里放开。
+	// 自定义岗位：与内置岗位同为 domain —— 用户在 UI 里自建的是一个"人"，
+	// 不是一把工具；它承接的是完整的一块活，语义与内置 Bot 一致。
+	// 权限边界不靠类型划，靠工具面（custom_post.Tools 逐个过目录校验）。
 	if catalog == nil {
 		return nil, fmt.Errorf("bot %s: tool catalog is required for custom post", s.ID)
 	}
@@ -80,7 +90,7 @@ func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*type
 	return &types.RoleDefinition{
 		ID:           s.RuntimeRoleID(),
 		Name:         s.Name,
-		Type:         enums.RoleTypeDynamic,
+		Type:         enums.RoleTypeDomain,
 		Description:  s.CustomPost.Title,
 		SystemPrompt: appendPersona(customPostPrompt(s.CustomPost), s.Persona),
 		Tools:        append([]string(nil), s.CustomPost.Tools...),

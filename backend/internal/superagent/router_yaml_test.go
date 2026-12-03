@@ -132,8 +132,15 @@ func TestRolesYAMLRouterRoleShape(t *testing.T) {
 		if r.CanBeCalled {
 			t.Errorf("roles.yaml 的 %s 设了 can_be_called=true——总管的 CanCall 目标里有它，等于允许被当子 Agent 调起", RouterRoleID)
 		}
-		if r.Type != enums.RoleTypeFixed && r.Type != enums.RoleTypeDomain {
-			t.Errorf("%s 的 type = %q，期望 fixed（现役）或 domain（B0 方案丙）", RouterRoleID, r.Type)
+		// 必须是 meta（2026-12-02 定稿）。
+		//
+		// 这条不是风格要求，是 CanCall 的硬前置：规则 3 写明「目标为 domain 时
+		// 调用方必须是 meta」——Domain→Domain 一律拒绝。Bot 已定为 domain 类型，
+		// 所以总管写 fixed 或 domain 都会让派工在权限门上被拒，而报错文案是
+		// "cannot be called by"，看起来像工具面问题，查起来会绕远路。
+		if r.Type != enums.RoleTypeMeta {
+			t.Errorf("%s 的 type = %q，必须为 meta——否则它派不动 domain 类型的 Bot（CanCall 规则 3）",
+				RouterRoleID, r.Type)
 		}
 	}
 	if !found {

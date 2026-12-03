@@ -78,7 +78,7 @@ func TestRoleFor_BuiltinOverridesIdentityOnly(t *testing.T) {
 	if !strings.Contains(got.SystemPrompt, "## 人设") || !strings.Contains(got.SystemPrompt, "说话简短") {
 		t.Errorf("人设应拼进提示词，got %q", got.SystemPrompt)
 	}
-	// Type 必须变成 dynamic（2026-12-02 修正，批次 A1）。
+	// Type 必须变成 domain（2026-12-02 定稿；A1 时曾定为 dynamic）。
 	//
 	// 原来这里断言"Type 不应被改"（保持 fixed）。但 role.Registry.Register 只收
 	// dynamic/domain 两种类型——fixed 角色只能来自 roles.yaml。保持 fixed 意味着
@@ -87,8 +87,8 @@ func TestRoleFor_BuiltinOverridesIdentityOnly(t *testing.T) {
 	//
 	// 副作用是想要的：IsOrchestratorRole 对 Dynamic 返回 false，Worker 因此不会
 	// 自行派子 Agent——工单才是执行单元（D14 聊天只读、落盘走工单）。
-	if got.Type != enums.RoleTypeDynamic {
-		t.Errorf("Type 应为 dynamic（否则无法注册），got %q", got.Type)
+	if got.Type != enums.RoleTypeDomain {
+		t.Errorf("Type 应为 domain（Bot 是 Worker，承接一整块活），got %q", got.Type)
 	}
 	if !got.CanBeCalled {
 		t.Error("合成角色应可被调用")
@@ -141,8 +141,8 @@ func TestRoleFor_CustomPostSynthesizesLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoleFor: %v", err)
 	}
-	if got.Type != enums.RoleTypeDynamic {
-		t.Errorf("自定义岗位应为 dynamic 叶子，got %q", got.Type)
+	if got.Type != enums.RoleTypeDomain {
+		t.Errorf("自定义岗位应为 domain（与内置 Bot 同语义），got %q", got.Type)
 	}
 	if got.ID != "bot:bot_chore" {
 		t.Errorf("ID got %q", got.ID)

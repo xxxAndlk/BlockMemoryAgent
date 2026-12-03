@@ -7,6 +7,9 @@ package bootstrap
 // 目标角色 ID 正是它。这个测试锁住"装配完就能在注册表里查到、且总管调得动"。
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/blockmemory/agent/backend/internal/bot"
@@ -26,10 +29,15 @@ func newBotRoleTestRegistry() *role.Registry {
 			{
 				ID: "scout", Name: "侦察员", Type: enums.RoleTypeFixed,
 				SystemPrompt: "你是侦察员。", Tools: []string{"ReadFile", "Grep"},
-				Parents: []string{"meta", "domain"}, CanBeCalled: true,
+				// 叶子助手的 Parents 必须**为空**：Parents 里写的是字面量角色 ID
+				// （"meta"/"domain"），而 Bot 的 ID 形如 bot:bot_code_assistant，
+				// 永远匹配不上——非空的旧配置会让任何 Bot 都派不动叶子。
+				Parents: []string{}, CanBeCalled: true,
 			},
 			{
-				ID: botRouterRoleIDForTest, Name: "总管", Type: enums.RoleTypeFixed,
+				// Router 必须是 meta 类型：CanCall 规则 3 要求「目标为 domain 时调用方
+				// 必须是 meta」。Bot 合成后是 domain，所以这条不是风格选择。
+				ID: botRouterRoleIDForTest, Name: "总管", Type: enums.RoleTypeMeta,
 				SystemPrompt: "你是总管。", Tools: []string{"create_ticket"},
 				Parents: []string{}, CanBeCalled: false,
 			},
@@ -137,4 +145,170 @@ func TestRegisterBotRoles_MissingBaseRoleNamed(t *testing.T) {
 	if reg.Get("bot:bot_x") != nil {
 		t.Error("基础角色缺失却注册成功了")
 	}
+}
+
+// TestBotCallChain_RouterToBot 总管派得动 Bot、Bot 派得动叶子、Bot 之间派不动。
+// 这是 Bot 定为 domain 类型之后整条权限链的验收（2026-12-02）。
+//
+// 四件事必须同时成立，缺一条派工都会在某个环节静默失败：
+//  1. Router(Meta) → Bot(Domain)：允许。前提是 Router 真的是 Meta 类型——
+//     CanCall 规则 3 写明「目标为 domain 时调用方必须是 meta」，写 fixed 就拒绝。
+//  2. 旧 meta → Bot：**拒绝**。Bot 的 Parents 是 [bot_router]，旧 meta 不在其中。
+//     这正是"旧 meta 暂时弃用"在权限层的样子。
+//  3. Bot(Domain) → Bot(Domain)：拒绝。内核硬规则，防同级乱派。
+//  4. Bot(Domain) → scout(Fixed)：允许。scout 的 Parents 为空（不限制编排者）。
+//
+// 第 4 条是"小角色怎么用"的答案：它们不是 Bot，是被 Bot 派出去的叶子。
+func TestBotCallChain_RouterToBot(t *testing.T) {
+	reg := newBotRoleTestRegistry()
+
+	// 把侦察员与一个内置岗位 Bot 注册进同一个注册表。
+	codeBase := &types.RoleDefinition{
+		ID: "code_assistant", Name: "代码助手", Type: enums.RoleTypeFixed,
+		SystemPrompt: "你是代码助手。", Tools: []string{"WriteFile", "ReadFile"},
+		CanBeCalled: true,
+	}
+	if err := reg.Register(codeBase); err != nil {
+		// fixed 类型不能被 Register 接受——这也正说明 Bot 合成必须脱掉 fixed。
+		t.Logf("（预期）直接注册 fixed 角色被拒: %v", err)
+	}
+	botSpec := bot.BotSpec{
+		ID: "bot_code_assistant", RoleID: "code_assistant", Name: "代码助手",
+		Persona: "你负责代码改动。",
+	}
+	rd, err := botSpec.RoleFor(codeBase, nil)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if err := reg.Register(rd); err != nil {
+		t.Fatalf("注册 %s 失败（合成类型必须可注册）: %v", rd.ID, err)
+	}
+
+	botID := rd.ID
+
+	// 1. Router(Meta) → Bot(Domain)
+	if !reg.CanCall(botRouterRoleIDForTest, botID) {
+		t.Fatalf("总管派不动 %s：CanCall 拒绝。检查 Router 是否为 meta 类型、Bot 的 Parents 是否含总管", botID)
+	}
+	// 2. 旧 meta → Bot 必须被拒（Bot 的 Parents 只有 bot_router）
+	if reg.CanCall("meta", botID) {
+		t.Error("旧 meta 不该派得动 Bot——Bot 的 Parents 应只有 bot_router（旧 meta 弃用）")
+	}
+	// 4. Bot(Domain) → scout(Fixed)：scout 的 Parents 为空 = 不限制编排者。
+	//    这一条是"小角色怎么用"的答案：它们不是 Bot，是被 Bot 派出去做侦察/小改的叶子。
+	if !reg.CanCall(botID, "scout") {
+		t.Fatal("Bot 派不动 scout。Parents 里写的是字面量角色 ID，Bot 的 ID 是 bot:xxx，" +
+			"永远匹配不上——叶子助手的 Parents 必须为空（不限制编排者）")
+	}
+}
+
+// TestBotCallChain_BotCannotCallBot 两个 Bot 之间派不动（Domain→Domain 被内核拒绝）。
+// 单独成测：如果这条被放开，Bot 就能互派成环，绕过工单的状态机与预算。
+func TestBotCallChain_BotCannotCallBot(t *testing.T) {
+	reg := newBotRoleTestRegistry()
+
+	base := &types.RoleDefinition{
+		ID: "code_assistant", Name: "代码助手", Type: enums.RoleTypeFixed,
+		SystemPrompt: "你是代码助手。", Tools: []string{"WriteFile"},
+		CanBeCalled: true,
+	}
+	a, err := (bot.BotSpec{ID: "bot_a", RoleID: "code_assistant", Name: "甲"}).RoleFor(base, nil)
+	if err != nil {
+		t.Fatalf("RoleFor A: %v", err)
+	}
+	bSpec := bot.BotSpec{ID: "bot_b", RoleID: "code_assistant", Name: "乙"}
+	bRd, err := bSpec.RoleFor(base, nil)
+	if err != nil {
+		t.Fatalf("RoleFor B: %v", err)
+	}
+	// 两个 Bot 的 ID 必须不同才能各自注册；RoleFor 用 BotID 造 ID，这里直接改 b 的 ID。
+	bRd.ID = "bot:bot_b"
+	if err := reg.Register(a); err != nil {
+		t.Fatalf("注册 A: %v", err)
+	}
+	if err := reg.Register(bRd); err != nil {
+		t.Fatalf("注册 B: %v", err)
+	}
+	if reg.CanCall(a.ID, bRd.ID) {
+		t.Fatal("Domain→Domain 必须被拒：Bot 互派能绕开工单状态机与预算")
+	}
+}
+
+// TestBotCallChain_RealRolesYAML 用**真实 config/roles.yaml** 验一次派工权限链。
+//
+// 上面的 TestBotCallChain_RouterToBot 用的是自造夹具（Router 直接写 Type: meta），
+// 它验证的是「RoleFor 合成 + CanCall 机制」自洽，但**看不到 yaml**：
+// 有人把 yaml 里 bot_router 的 type 改回 fixed，那个测试照样绿。
+// 反过来 superagent 的 TestRolesYAMLRouterRoleShape 只看 yaml、不碰 Bot 合成。
+//
+// 这条把两层接起来：yaml 里读出来的议长 + RoleFor 合成出来的 Bot，真跑一遍 CanCall。
+// 这才是"总管派得动 Bot"在生产装配里的样子。
+func TestBotCallChain_RealRolesYAML(t *testing.T) {
+	cfg, err := config.LoadRoleConfig(repoRolesYAMLForTest(t))
+	if err != nil {
+		t.Fatalf("加载 roles.yaml: %v", err)
+	}
+	reg := role.NewRegistry(cfg)
+
+	router := cfg.GetFixedRole(botRouterRoleIDForTest)
+	if router == nil {
+		t.Fatalf("roles.yaml 里没有 %s", botRouterRoleIDForTest)
+	}
+	if router.Type != enums.RoleTypeMeta {
+		t.Fatalf("yaml 里 %s 的 type = %q，必须为 meta——CanCall 规则 3 要求 domain 目标的调用方是 meta",
+			botRouterRoleIDForTest, router.Type)
+	}
+
+	// 取一个内置岗位（code_assistant）作为 Bot 的基础角色，按真实路径合成。
+	base := cfg.GetFixedRole("code_assistant")
+	if base == nil {
+		t.Fatalf("roles.yaml 里没有 code_assistant")
+	}
+	rd, err := (bot.BotSpec{ID: "bot_code_assistant", RoleID: "code_assistant", Name: "代码助手"}).
+		RoleFor(base, nil)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if rd.Type != enums.RoleTypeDomain {
+		t.Fatalf("合成 Bot 的 type = %q，必须为 domain", rd.Type)
+	}
+	if err := reg.Register(rd); err != nil {
+		t.Fatalf("注册 %s: %v", rd.ID, err)
+	}
+
+	if !reg.CanCall(botRouterRoleIDForTest, rd.ID) {
+		t.Fatal("用真实 roles.yaml 装配后，总管派不动 Bot——" +
+			"检查 yaml 里 bot_router 的 type（必须 meta）与 Bot 合成后的 Parents（必须含 bot_router）")
+	}
+
+	// 叶子助手：yaml 里 Parents 必须为空，否则 Bot 派不动它（字面量 ID 匹配不上 bot:xxx）。
+	for _, leaf := range []string{"scout", "light"} {
+		leafDef := cfg.GetFixedRole(leaf)
+		if leafDef == nil {
+			t.Fatalf("roles.yaml 里没有叶子角色 %q", leaf)
+		}
+		if len(leafDef.Parents) != 0 {
+			t.Errorf("叶子 %q 的 Parents = %v，必须为空：里面写的是字面量角色 ID，"+
+				"Bot 的 ID 是 bot:xxx 永远匹配不上，非空会让 Bot 派不动叶子", leaf, leafDef.Parents)
+		}
+		if !reg.CanCall(rd.ID, leaf) {
+			t.Errorf("Bot 派不动叶子 %q", leaf)
+		}
+	}
+}
+
+// repoRolesYAMLForTest 定位仓库根下的 config/roles.yaml（找不到直接 Fatal，不 Skip）。
+// Skip 会让这条安全断言变成永远绿。
+func repoRolesYAMLForTest(t *testing.T) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller 失败，无法定位 roles.yaml")
+	}
+	root := filepath.Join(filepath.Dir(thisFile), "..", "..", "..")
+	p := filepath.Join(root, "config", "roles.yaml")
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("找不到 %s（仓库布局变了要同步改这里）: %v", p, err)
+	}
+	return p
 }

@@ -139,7 +139,11 @@ fixed_roles:
   # 缺省回退 lightweight_model（Router 只拆任务、不产出长文本，廉价档足够）。
   - id: bot_router
     name: 总管
-    type: fixed
+    # type 必须是 meta（2026-12-02 定稿）：CanCall 规则 3 要求「目标为 domain 时
+    # 调用方必须是 meta」，Domain→Domain 一律拒绝。Bot 已定为 domain 类型，
+    # 所以总管只能用 meta 才能派得动它们。若写 fixed/domain，总管的派工会在
+    # 权限门被拒，报错是 "cannot be called by"，极易误判成工具面问题。
+    type: meta
     description: 大群入口：把用户消息拆成工单、派给合适的 Bot，自己不执行任务
     keywords: ["总管", "路由", "派工", "superagent", "router", "拆任务"]
     skills: []
@@ -169,7 +173,11 @@ fixed_roles:
       temperature: 0
       thinking: low
     can_be_called: true
-    parents: [meta, domain]
+    # 空 = 不限制编排者（2026-12-02）。原为 [meta, domain]，但这两个是**字面量
+    # 角色 ID** 而不是类型——Bot 的 ID 形如 bot:bot_code_assistant，永远匹配不上，
+    # 结果任何 Bot 都派不动叶子助手，「Bot 干活前先派人侦察」这条路直接断掉。
+    # 这两个岗位只读/轻量，被谁调都安全，约束交给工具面而不是父级白名单。
+    parents: []
     spec_exempt: true
 
   # 速修手（任务137 轻量修复类型）：查修一体的单点小修角色。scout 只查不改、
@@ -189,7 +197,11 @@ fixed_roles:
       temperature: 0
       thinking: low
     can_be_called: true
-    parents: [meta, domain]
+    # 空 = 不限制编排者（2026-12-02）。原为 [meta, domain]，但这两个是**字面量
+    # 角色 ID** 而不是类型——Bot 的 ID 形如 bot:bot_code_assistant，永远匹配不上，
+    # 结果任何 Bot 都派不动叶子助手，「Bot 干活前先派人侦察」这条路直接断掉。
+    # 这两个岗位只读/轻量，被谁调都安全，约束交给工具面而不是父级白名单。
+    parents: []
     spec_exempt: true
 
   # 代码助手
