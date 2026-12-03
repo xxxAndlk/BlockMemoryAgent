@@ -1,6 +1,6 @@
 # SuperAgent 与 Bot 模式 — 进展与下一阶段
 
-> **快照：2026-12-04，代码 `d7062ee`（批次 B 前半主体 `45de388`）。** 本文只回答两件事：现在做到哪了，接下来做什么。
+> **快照：2026-12-04，代码 `1f67cd1`（批次 C 前半；批次 B 前半主体 `45de388`）。** 本文只回答两件事：现在做到哪了，接下来做什么。
 >
 > 设计与取舍不在这里重复，见[总计划](计划_SuperAgent与Bot模式重构.md)（v0.8）、[详设](设计文档_SuperAgent与Bot模式.md)（v0.8）、[后续执行计划](计划_SuperAgent后续执行计划.md)（批次详单）。逐项改动见[变更](变更.md)第十六至十九批。
 >
@@ -30,9 +30,9 @@
 
 | | 今天的状态 |
 |---|---|
-| 你能做的 | 开关关着（默认），一切与改造前一致。后端有建 Bot、建群、拉 Bot 入群、建总管入口会话（`kind=superagent_home` + `group_id`）的接口，有测试 |
-| 你还不能做的 | 页面上没有群、Bot、工单的任何界面。打开开关后总管能开单派工、Worker 真跑完会到「待验收」，但**结果卡不会回到群里**（回投是 B4）、**控制命令还不能用**（B5） |
-| 下一步 | 先用真实模型把一张工单跑通（半天），再补完成回调与总管的群解析，然后做界面。界面做完之前，开关不要默认打开 |
+| 你能做的 | 页面上能建群、拉 Bot、编辑 Bot、在群里对总管说话（建 `kind=superagent_home` 群会话）、在群页/工单页看本群工单卡与详情。开关仍关着（默认），所以群会话暂时按普通档位跑，不会接管成总管 |
+| 你还不能做的 | **群会话的对话流里没有工单卡**（工单卡在群页，靠 REST 读取；事件档等 B4）；**结果不会自动贴回群**（B4）；**接受/驳回/取消还不能在群里说**（B5） |
+| 下一步 | 先用真实模型把一张工单跑通（B0，半天），再补 B4 回投与 B5 控制命令；之后 C2 的事件档与群页自动刷新一起收尾 |
 
 ## 1. 已交付
 
@@ -47,6 +47,7 @@
 | `3b7d577` | D27：Bot = domain 副本 + 职责；`role_id` / `custom_post` 退役（migration 027）；`prompts.BotWorker`；播种只补缺；派发时的职责边界取 Bot 的职责 |
 | `905f27b` `3c039e3` | 入口开关 `agent.bot_mode_enabled`（默认关）与启用判定 |
 | `45de388` | 批次 B 前半：B3 完成回调（`TaskBinding.TicketDispatch` + `WithTicketFinisher` + `FinishAttemptByStatus`）；B1 会话群作用域（`session_history` 增 owner/kind/group_id/bot_id，migration 028）；B2 总管尾部上下文（【群成员名册】+【工单索引】、`list_bots` 只列群成员、提示词对齐 D25）；B6 两项硬门（Bot 并发上限、工单目录必须在群目录内） |
+| `1f67cd1` | 批次 C 前半：群列表/建群、群页（成员、群内发言入口、工单卡）、Bot 花名册与编辑器、工单列表与详情抽屉；新增只读 `/api/tickets` 与 `/api/tickets/:id`；会话摘要透出 `kind/group_id/bot_id` |
 
 ## 2. 定稿口径
 
@@ -67,8 +68,9 @@
 | 群边界 | 写完，有测试。**总管入口会话现在带群**（`CreateRequest.GroupID` → 会话 → `tool.WithGroupID` → create_ticket/assign_ticket），成员校验不再空转；群不存在则建会话失败 | `agent/service_react.go`、`superagent/tickets_tool.go` 的 `groupOf` |
 | 派发 | 写完，有测试，**没实跑**。读代码找到的四处拦截都已解决 | `DispatchWorkerTask`（`f5d8df4`） |
 | Worker | 写完，**没实跑**。提示词是 Worker 纪律 + 职责 + 人设，工具是 Bot 自己的工具面 | `superagent/executor.go` |
+| 界面 | **C 前半已交付**：群列表/群页、Bot 花名册与编辑器、工单列表与详情抽屉。群会话复用 `/session`，不在群页重复实现聊天 | `web/src/views/groups/`、`web/src/views/bots/`、`web/src/views/tickets/` |
 | 完成 | **已接通（B3）**。子 Agent 终态出口经 `Dispatcher.WithTicketFinisher` 回调 `Executor.FinishAttemptByStatus`：done/unverified → `pending_acceptance`，failed → `failed`+last_error，cancelled → `cancelled`；旧尝试与已退工/已取消的迟到完成只收尾 attempt 行 | `subagent/continuation.go`、`superagent/executor.go`、`bootstrap/superagent_wire.go` |
-| 回执 | **没做**。没有回投群消息，前端也没有工单卡 | 批次 B4、C2 |
+| 回执 | **部分（C 前半）**。群页与工单页能看到工单卡、状态、事件流与 attempt 结果（REST 只读）；但**不会自动贴回群会话**，也不在对话流里 | 批次 B4（回投）、C2 事件档 |
 | 控制命令 | Gate 写完，有测试，生产零调用 | 批次 B5 |
 
 另有三处「写了但没生效」，本批消掉两处：
@@ -84,7 +86,7 @@
 - 启动日志出现 `supervisor: 会话顶层入口 = bot_router（工单 10 个工具已就绪）`。不满足条件时打印 `supervisor 入口未启用:` 加原因。
 - **所有会话**的顶层都变成总管，包括续跑的旧会话。顶层角色是每一轮解析的，不是只在建会话时决定。关掉开关重启即恢复。
 - 总管的工具面是 12 个名字：10 个工单工具，加 `ask_user` 和 `send_message`。`WriteFile` 这类执行工具会被硬门拒绝。
-- 按代码走读，Worker 会被拉起来跑；跑完经 B3 回调把工单推到 `pending_acceptance`（或 `failed`）；**页面上看不到工单卡**（界面是批次 C），**结果也不会自动贴回群里**（回投是 B4）。
+- 按代码走读，Worker 会被拉起来跑；跑完经 B3 回调把工单推到 `pending_acceptance`（或 `failed`）；工单卡能在**群页/工单页**看到（REST 只读，需进页面或点刷新），但**不会自动贴回群会话的对话流**（回投是 B4），**结果也不会以消息形式回到群里**。
 - 只有 **带 `group_id` 的会话**才做群成员校验与【名册/工单索引】注入；普通会话的工单不挂群（老路径），只适合试验。
 
 所以现在打开，只适合看着日志和数据库做实跑，不适合日常使用。
@@ -105,7 +107,7 @@
 
    时间盒到了还有新的拦点，就停下来把清单发给你，不闷头改内核。
 2. **回执与控制命令**（B4、B5）：状态迁移和「回投一条消息」同事务记账（`outbox` 表），重启后补投；`/cancel` `/accept` `/return` `/status` 不进模型，直接落状态机；启动时做一次会话树与工单的对账。另：开工单前的同任务查重（提示词已提示，代码要兜）。
-3. **界面**（批次 C）：群列表与建群、群页的工单卡、Bot 花名册与编辑器、工单列表。这一批做完，才把开关改成默认打开。
+3. **界面**（批次 C）：**前半已交付**——群列表与建群、群页（成员/发言入口/工单卡）、Bot 花名册与编辑器、工单列表与详情。**还没做**：工单事件进对话流（`ticket_opened` 等）、群页自动刷新、工作台与私聊。等 B0/B4/B5 与 C 后半收尾，再把开关改成默认打开。
 4. **基线**（批次 F）：8 个冻结任务，用现役模式跑，可与上面并行，硬截止在删旧路径之前。需要真实模型 Key。
 5. **旧角色退役**（批次 K）：8 个旧角色的字面量在生产代码里还有 38 处，分布在 9 个文件。门禁：基线达标，且总计划 §9.2 六条全部满足。
 
@@ -132,10 +134,11 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 ```
 
 - 两个 DSN 不设，真库测试自动跳过（`superagent` 的工具类用例会因此报 `core: not ready`——这是旧环境现象，不是回归）。全量一律加 `-p 1`。
-- 测试资产（顶层测试函数数）：`superagent` 61、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）。本批新增 9 条纯函数/接线用例 + 3 条真库用例（需设 DSN）。
-- 已实测通过（本机无 DSN）：`agent` / `domain/subagent` / `bootstrap` / `team` / `server` / `plugins` / `bot` / `ticket` / `store` 全量。
+- 测试资产（顶层测试函数数）：`superagent` 61、`ticket` 16、`bot` 16、`store` 的 Bot / 群 / 工单三组 28（真库）；批次 C 前半新增 4 条 `server` 工单端点用例。前端以 `vue-tsc -b` + `vite build` 为门。
+- 已实测通过（本机无 DSN）：`agent` / `domain/subagent` / `bootstrap` / `team` / `server` / `plugins` / `bot` / `ticket` / `store` 全量；`server` 的 `TestTicket*` 四条。
 - 已知不稳定/环境性、与本重构无关的测试：`workflow.TestEngineCircuitBreaker`、`checkpoint.TestConcurrentCaptureSameWorkspace`、`agent.TestAskUserBatchFlow`、`TestDispatch_L0*`；本机另缺 `@vue/compiler-sfc`，`domain/edit` 与 `domain/tool` 的两条语义编辑用例在 HEAD 上也红。红了先单独重跑确认。
 - `migrations/028_session_scope.sql` 作为迁移脚本没有单独执行过。新列是启动时 `EnsureSessionHistorySchema` 补的（真库测试走的就是这条路）。
+- 界面的手工核对：headless Chrome 截图看花名册/群列表/群详情/工单页；`-webkit-line-clamp` 在当前 Chrome 上不裁切的问题已用"职责全文展示"绕开，工单页状态下拉补了 placeholder。
 - 提示词版本 `pkg/prompts.Version` 现为 `20261204-1`。
 
 ## 8. 工作区状态与遗留

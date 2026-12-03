@@ -180,22 +180,25 @@ B0 还要顺手确认三件没实测过的事：`auto_dispatch_enabled: false` �
 
 ### 批次 C — 最小界面：群与花名册（约 1.5 周）
 
+> **状态（2026-12-04）：C1 / C3 / C4 已交付（`1f67cd1`）；C2 先落 REST 工单卡，**
+> **会话事件档（`ticket_opened` 等）等后端真的发事件时再补（与 B4 同批）。**
+
 **目标**：不碰接口，在页面上走完闭环。这是总计划 Phase 1 与 Phase 2 的前端里**能支撑闭环的最小集**。
 
 | # | 做什么 | 锚点 |
 |---|---|---|
 | C1 | 侧栏「群」入口 + 群列表；建群对话框（名字、选目录——必须是已存在的目录、选 Bot）；同目录已有群时给提示不拦截 | 新建 `web/src/views/groups/`、`web/src/api/groups.ts`；`web/src/router/index.ts` |
-| C2 | 群页 = 顶层流 + 工单卡（目标、目录、负责 Bot、状态）。复用会话页的聊天组件；新事件 kind 显式分类：`ticket_opened`、`ticket_assigned`、`ticket_status`、`router_text` | `web/src/views/session/chat/components/`（`ChatInput.vue`、`ArtifactCard.vue`）、`chat/utils/`（`turns.ts`、`eventStyles.ts`） |
-| C3 | Bot 花名册与编辑器：列表、新建 / 编辑对话框（选现有岗位或写自定义岗位、勾工具） | 新建 `web/src/views/bots/`、`web/src/api/bots.ts`；接口 `/api/bots`、`/api/bots/catalog` 已有 |
+| C2 | 群页 = 成员/发言入口 + 工单卡（目标、目录、负责 Bot、状态）；群会话复用现有 `/session` 页，发送后跳转。**事件档延后**：`ticket_opened`、`ticket_assigned`、`ticket_status`、`router_text` 四个 kind 目前后端不产生，等 B4 同批再接 `turns.ts` / `eventStyles.ts` | 新建 `web/src/views/groups/detail.vue`、`web/src/components/TicketDrawer.vue`、`web/src/utils/ticket.ts` |
+| C3 | Bot 花名册与编辑器：列表、新建 / 编辑对话框（职责必填、勾工具面、模型可留空继承 domain；D27 已无岗位概念，预置 Bot 是模板不是类型） | 新建 `web/src/views/bots/`、`web/src/api/bots.ts`；接口 `/api/bots`、`/api/bots/catalog` 已有 |
 | C4 | 工单列表与详情：按群 / 状态 / Bot 过滤；详情含事件流 | `/api/tickets`、`/api/tickets/:id`（接口在本批补，带 `?group=`） |
 
 **验收**：
 
 1. `cd web && npx vue-tsc -b && npx vite build` 通过。
-2. 从页面完成：建群 → 拉 Bot → 进群说话 → 看到工单卡；全程不调接口。
+2. 从页面完成：建群 → 拉 Bot → 进群说话 → 在群页/工单页看到工单卡（全程不调接口）；**对话流里的工单事件卡属于 C2 延后项**。
 3. 目录不存在时建群被拒且提示明确；同一目录的第二个群能建成并看到提示。
 4. 新建一个带自定义岗位的 Bot → 重启 → 岗位与工具面仍在（总计划 Phase 1 验收 4）。
-5. `turns.ts` 离线回放一批真实的群会话事件，各档数量与预期一致（已记录的做法，见 CLAUDE.md）。
+5. `turns.ts` 离线回放一批真实的群会话事件，各档数量与预期一致（已记录的做法，见 CLAUDE.md）。**该项随 C2 事件档一起做，当前事件流里还没有工单 kind。**
 6. headless Chrome + CDP 截图核对群页与花名册。
 
 ### 批次 D — 线程与问答面（约 1.5 周）
