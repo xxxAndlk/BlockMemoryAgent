@@ -17,7 +17,6 @@ import (
 	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
 	"github.com/blockmemory/agent/backend/internal/store"
-	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // botStoreAdapter 把 store 层的函数式 API 适配成 bot 包需要的接口。
@@ -73,21 +72,33 @@ func (a *botStoreAdapter) InsertBotIfAbsent(ctx context.Context, spec bot.BotSpe
 	return store.InsertBotIfAbsent(ctx, a.db, botSpecToRow(spec))
 }
 
+// FillBotGaps 实现 bot.SeedStore：只补空字段，返回补了哪些。
+func (a *botStoreAdapter) FillBotGaps(ctx context.Context, spec bot.BotSpec) ([]string, error) {
+	return store.FillBotGaps(ctx, a.db, botSpecToRow(spec))
+}
+
 // botRowToSpec store 行 → 规格。
+//
+// 旧格式行（有 role_id / custom_post 的）在这里只是「读进来」：role_id 不再映射成
+// 任何字段，custom_post 的职责由 store.BackfillLegacyCustomPosts 一次性搬进 duties。
+// 因此这里不需要知道退役列存在。
 func botRowToSpec(r store.BotRow) (bot.BotSpec, error) {
 	spec := bot.BotSpec{
-		ID:          r.ID,
-		Owner:       r.Owner,
-		Name:        r.Name,
-		Avatar:      r.Avatar,
-		Persona:     r.Persona,
-		Description: r.Description,
-		RoleID:      r.RoleID,
-		ModelID:     r.ModelID,
-		MaxParallel: r.MaxParallel,
-		AskBudget:   r.AskBudget,
-		Builtin:     r.Builtin,
-		Enabled:     r.Enabled,
+		ID:           r.ID,
+		Owner:        r.Owner,
+		Name:         r.Name,
+		Avatar:       r.Avatar,
+		Persona:      r.Persona,
+		Duties:       r.Duties,
+		Description:  r.Description,
+		ModelID:      r.ModelID,
+		Thinking:     r.Thinking,
+		Temperature:  r.Temperature,
+		WallClockMin: r.WallClockMin,
+		MaxParallel:  r.MaxParallel,
+		AskBudget:    r.AskBudget,
+		Builtin:      r.Builtin,
+		Enabled:      r.Enabled,
 	}
 	if s := trimJSON(r.Tools); s != "" {
 		if err := json.Unmarshal([]byte(s), &spec.Tools); err != nil {
@@ -99,13 +110,6 @@ func botRowToSpec(r store.BotRow) (bot.BotSpec, error) {
 			return spec, fmt.Errorf("bot %s: decode skills: %w", r.ID, err)
 		}
 	}
-	if s := trimJSON(r.CustomPost); s != "" && s != "null" {
-		var post bot.CustomPost
-		if err := json.Unmarshal([]byte(s), &post); err != nil {
-			return spec, fmt.Errorf("bot %s: decode custom_post: %w", r.ID, err)
-		}
-		spec.CustomPost = &post
-	}
 	return spec, nil
 }
 
@@ -113,28 +117,24 @@ func botRowToSpec(r store.BotRow) (bot.BotSpec, error) {
 func botSpecToRow(s bot.BotSpec) store.BotRow {
 	toolsJSON, _ := json.Marshal(nonNil(s.Tools))
 	skillsJSON, _ := json.Marshal(nonNil(s.Skills))
-	customPost := ""
-	if s.CustomPost != nil {
-		if raw, err := json.Marshal(s.CustomPost); err == nil {
-			customPost = string(raw)
-		}
-	}
 	return store.BotRow{
-		ID:          s.ID,
-		Owner:       s.Owner,
-		Name:        s.Name,
-		Avatar:      s.Avatar,
-		Persona:     s.Persona,
-		Description: s.Description,
-		RoleID:      s.RoleID,
-		CustomPost:  customPost,
-		Tools:       string(toolsJSON),
-		ModelID:     s.ModelID,
-		Skills:      string(skillsJSON),
-		MaxParallel: s.EffectiveMaxParallel(),
-		AskBudget:   s.EffectiveAskBudget(),
-		Builtin:     s.Builtin,
-		Enabled:     s.Enabled,
+		ID:           s.ID,
+		Owner:        s.Owner,
+		Name:         s.Name,
+		Avatar:       s.Avatar,
+		Persona:      s.Persona,
+		Duties:       s.Duties,
+		Description:  s.Description,
+		Tools:        string(toolsJSON),
+		ModelID:      s.ModelID,
+		Skills:       string(skillsJSON),
+		Thinking:     s.Thinking,
+		Temperature:  s.Temperature,
+		WallClockMin: s.WallClockMin,
+		MaxParallel:  s.EffectiveMaxParallel(),
+		AskBudget:    s.EffectiveAskBudget(),
+		Builtin:      s.Builtin,
+		Enabled:      s.Enabled,
 	}
 }
 
@@ -162,20 +162,24 @@ func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *
 	}
 	adapter := &botStoreAdapter{db: pgStore.DB()}
 
-	// 播种前校验角色存在（配置漂移早暴露）。
-	roleExists := func(roleID string) bool {
-		if roleReg == nil {
-			return true
-		}
-		return roleReg.Get(roleID) != nil
+	// 旧格式的自定义岗位行先把职责从 custom_post 搬进 duties（幂等），再播种补缺。
+	// 放在 Seed 之前：否则这些行在 FillBotGaps 眼里仍是「没有职责」，可能被种子逻辑绕过。
+	if n, err := store.BackfillLegacyCustomPosts(ctx, adapter.db); err != nil {
+		log.Printf("[bootstrap] [WARN] 旧格式 Bot 职责回填失败（这些 Bot 仍缺职责，派工会被拒）: %v", err)
+	} else if n > 0 {
+		log.Printf("[bootstrap] bot seed: %d 个旧格式 Bot 已回填职责", n)
 	}
-	res, err := bot.Seed(ctx, adapter, owner, roleExists)
+
+	res, err := bot.Seed(ctx, adapter, owner)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bot roster: seed: %w", err)
 	}
 	if len(res.Inserted) > 0 {
 		log.Printf("[bootstrap] bot seed: 新建 %d 个内置 Bot（已有 %d）",
 			len(res.Inserted), len(res.Existing))
+	}
+	for botID, fields := range res.Backfilled {
+		log.Printf("[bootstrap] bot seed: %s 补上空字段 %v", botID, fields)
 	}
 
 	roster := bot.NewRoster(owner, adapter)
@@ -197,7 +201,7 @@ func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *
 // （bot.BotSpec.RuntimeRoleID），注册表里没有这个 ID 时 DispatchBoundTask
 // 会在权限门上报「角色不存在」。
 //
-// 逐个注册而不是全体失败：一个 Bot 的自定义岗位引用了不存在的工具，
+// 逐个注册而不是全体失败：一个 Bot 的工具面引用了不存在的工具，
 // 不该让它连累其他 Bot 派不了工。聚合错误一起告警。
 func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.ToolCatalog) error {
 	if roleReg == nil {
@@ -207,15 +211,13 @@ func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.Too
 		return fmt.Errorf("bot roster is nil")
 	}
 	var errs []string
+	// 复制来源恒为 domain（「domain 复制做实事」）。它是 CanCall 规则 3 的硬前置，
+	// 且 Bot 的模型在没指定时继承它的配置。
+	base := roleReg.Get(bot.BaseRoleID)
+	if base == nil {
+		return fmt.Errorf("基础角色 %q 不存在（Bot 是它的副本，缺了就没有来源）", bot.BaseRoleID)
+	}
 	for _, spec := range roster.List() {
-		var base *types.RoleDefinition
-		if !spec.IsCustomPost() {
-			base = roleReg.Get(spec.RoleID)
-			if base == nil {
-				errs = append(errs, fmt.Sprintf("%s: 基础角色 %q 不存在", spec.ID, spec.RoleID))
-				continue
-			}
-		}
 		def, err := spec.RoleFor(base, catalog)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))

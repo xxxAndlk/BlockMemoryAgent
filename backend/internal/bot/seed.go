@@ -1,10 +1,12 @@
 package bot
 
-// seed.go 内置 Bot 播种。
+// seed.go 预置 Bot 播种与存量行补齐。
 //
-// 纪律：只补缺不覆盖。用户改过名字/头像/人设之后，重启不得被种子冲回默认值——
-// 这是"用户配置优先"的硬约定（同 config/plugins.yaml 的处理）。因此判定是
-// "行不存在才插入"，而不是 upsert。
+// 纪律：只补缺不覆盖。用户改过名字/头像/职责/工具之后，重启不得被种子冲回默认值——
+// 这是「用户配置优先」的硬约定（同 config/plugins.yaml 的处理）。所以：
+//   - 行不存在才插入；
+//   - 行已存在时只补**空字段**（FillBotGaps）：2026-12-02 之前播种的内置行只有
+//     role_id，没有职责/工具/模型——那几列当时还不存在。补齐之后它们才是能干活的 Bot。
 
 import (
 	"context"
@@ -17,46 +19,53 @@ type SeedStore interface {
 	BotExists(ctx context.Context, botID string) (bool, error)
 	// InsertBotIfAbsent 仅当不存在时插入。返回实际插入与否。
 	InsertBotIfAbsent(ctx context.Context, spec BotSpec) (bool, error)
+	// FillBotGaps 只补空字段：职责、工具面、模型、思考强度、温度、时限。
+	// 任何一项在库里已有非空值就不动。返回本次补了哪些字段（空切片表示无需补）。
+	FillBotGaps(ctx context.Context, fill BotSpec) ([]string, error)
 }
 
 // SeedResult 播种结果，用于启动日志。
 type SeedResult struct {
-	Inserted []string // 本次新建的 Bot ID
-	Existing []string // 已存在而跳过的 Bot ID
+	Inserted   []string            // 本次新建的 Bot ID
+	Existing   []string            // 已存在而跳过插入的 Bot ID
+	Backfilled map[string][]string // 已存在的行里，本次补齐了空字段的 Bot → 字段名
 }
 
-// Seed 把 8 个内置 Bot 补进名册。
-//
-// roleIDs 是配置里实际存在的角色 ID 集合；传 nil 表示不校验（测试/纯内存场景）。
-// 校验的意义：roles.yaml 与内置 Bot 定义漂移时（比如有人改了角色 ID），
-// 启动期就报错，而不是等 Router 派工到一半才发现"这个人不存在"。
-func Seed(ctx context.Context, st SeedStore, owner string, roleIDs func(string) bool) (SeedResult, error) {
+// Seed 把 8 个预置 Bot 补进名册，并给旧格式的存量行补齐空字段。
+func Seed(ctx context.Context, st SeedStore, owner string) (SeedResult, error) {
 	var res SeedResult
 	if st == nil {
 		return res, fmt.Errorf("bot seed: store is nil")
 	}
 	for _, spec := range BuiltinSpecs() {
-		if roleIDs != nil && !roleIDs(spec.RoleID) {
-			return res, fmt.Errorf("bot seed: builtin bot %s references unknown role %q "+
-				"(check config/roles.yaml fixed_roles)", spec.ID, spec.RoleID)
-		}
 		spec.Owner = owner
 		exists, err := st.BotExists(ctx, spec.ID)
 		if err != nil {
 			return res, fmt.Errorf("bot seed: check %s: %w", spec.ID, err)
 		}
-		if exists {
-			res.Existing = append(res.Existing, spec.ID)
+		if !exists {
+			inserted, err := st.InsertBotIfAbsent(ctx, spec)
+			if err != nil {
+				return res, fmt.Errorf("bot seed: insert %s: %w", spec.ID, err)
+			}
+			if inserted {
+				res.Inserted = append(res.Inserted, spec.ID)
+			} else {
+				res.Existing = append(res.Existing, spec.ID)
+			}
 			continue
 		}
-		inserted, err := st.InsertBotIfAbsent(ctx, spec)
+		res.Existing = append(res.Existing, spec.ID)
+		// 已存在：只补空字段（用户改过的不动）。
+		filled, err := st.FillBotGaps(ctx, spec)
 		if err != nil {
-			return res, fmt.Errorf("bot seed: insert %s: %w", spec.ID, err)
+			return res, fmt.Errorf("bot seed: backfill %s: %w", spec.ID, err)
 		}
-		if inserted {
-			res.Inserted = append(res.Inserted, spec.ID)
-		} else {
-			res.Existing = append(res.Existing, spec.ID)
+		if len(filled) > 0 {
+			if res.Backfilled == nil {
+				res.Backfilled = map[string][]string{}
+			}
+			res.Backfilled[spec.ID] = filled
 		}
 	}
 	return res, nil

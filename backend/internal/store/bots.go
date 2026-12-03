@@ -1,65 +1,77 @@
 package store
 
-// bots.go Bot 名册存储（SuperAgent 与 Bot 模式重构，migration 023）。
+// bots.go Bot 名册存储（SuperAgent 与 Bot 模式重构，migration 023 / 027）。
 //
-// 与 learned_skills 一样，运行时权威 DDL 在这里，migrations/023_bots.sql 供
-// make migrate 与审计参照；两者必须保持一致（改一处忘另一处是老库升级的经典坑）。
+// 与 learned_skills 一样，运行时权威 DDL 在这里，migrations/023_bots.sql 与
+// 027_bot_duties.sql 供 make migrate 与审计参照；两者必须保持一致
+// （改一处忘另一处是老库升级的经典坑）。
+//
+// 2026-12-02（D27）：Bot = domain 类型 + 一份给定的职责。role_id / custom_post 两列退役
+// ——留在表里只为与 023 的建表语句一致，本文件不读不写，老行上的值留作历史。
+// 新增 duties / thinking / temperature / wall_clock_min。
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // BotRow bots 表一行。字段与 store 层一一对应，业务侧语义由 internal/bot.BotSpec 承载。
 type BotRow struct {
-	ID          string    `json:"id"`
-	Owner       string    `json:"owner"`
-	Name        string    `json:"name"`
-	Avatar      string    `json:"avatar"`
-	Persona     string    `json:"persona"`
-	Description string    `json:"description"`
-	RoleID      string    `json:"role_id"`
-	CustomPost  string    `json:"custom_post"` // 原始 JSONB 文本，空串表示 NULL
-	Tools       string    `json:"tools"`       // JSONB 数组文本
-	ModelID     string    `json:"model_id"`
-	Skills      string    `json:"skills"` // JSONB 数组文本
-	MaxParallel int       `json:"max_parallel"`
-	AskBudget   int       `json:"ask_budget"`
-	Builtin     bool      `json:"builtin"`
-	Enabled     bool      `json:"enabled"`
-	Archived    bool      `json:"archived"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID           string    `json:"id"`
+	Owner        string    `json:"owner"`
+	Name         string    `json:"name"`
+	Avatar       string    `json:"avatar"`
+	Persona      string    `json:"persona"`
+	Duties       string    `json:"duties"`
+	Description  string    `json:"description"`
+	Tools        string    `json:"tools"`  // JSONB 数组文本
+	Skills       string    `json:"skills"` // JSONB 数组文本
+	ModelID      string    `json:"model_id"`
+	Thinking     string    `json:"thinking"`
+	Temperature  float64   `json:"temperature"`
+	WallClockMin int       `json:"wall_clock_min"`
+	MaxParallel  int       `json:"max_parallel"`
+	AskBudget    int       `json:"ask_budget"`
+	Builtin      bool      `json:"builtin"`
+	Enabled      bool      `json:"enabled"`
+	Archived     bool      `json:"archived"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-// EnsureBotsSchema 幂等建 bots 表（migration 023）。
+// EnsureBotsSchema 幂等建 bots 表（migration 023 + 027）。
 func EnsureBotsSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("ensure bots schema: db is nil")
 	}
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS bots (
-			id           TEXT PRIMARY KEY,
-			owner        TEXT NOT NULL DEFAULT '',
-			name         TEXT NOT NULL,
-			avatar       TEXT NOT NULL DEFAULT '',
-			persona      TEXT NOT NULL DEFAULT '',
-			description  TEXT NOT NULL DEFAULT '',
-			role_id      TEXT NOT NULL DEFAULT '',
-			custom_post  JSONB,
-			tools        JSONB NOT NULL DEFAULT '[]'::jsonb,
-			model_id     TEXT NOT NULL DEFAULT '',
-			skills       JSONB NOT NULL DEFAULT '[]'::jsonb,
-			max_parallel INT NOT NULL DEFAULT 1,
-			ask_budget   INT NOT NULL DEFAULT 3,
-			builtin      BOOLEAN NOT NULL DEFAULT FALSE,
-			enabled      BOOLEAN NOT NULL DEFAULT TRUE,
-			archived     BOOLEAN NOT NULL DEFAULT FALSE,
-			created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-			updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+			id            TEXT PRIMARY KEY,
+			owner         TEXT NOT NULL DEFAULT '',
+			name          TEXT NOT NULL,
+			avatar        TEXT NOT NULL DEFAULT '',
+			persona       TEXT NOT NULL DEFAULT '',
+			description   TEXT NOT NULL DEFAULT '',
+			role_id       TEXT NOT NULL DEFAULT '',
+			custom_post   JSONB,
+			tools         JSONB NOT NULL DEFAULT '[]'::jsonb,
+			model_id      TEXT NOT NULL DEFAULT '',
+			skills        JSONB NOT NULL DEFAULT '[]'::jsonb,
+			max_parallel  INT NOT NULL DEFAULT 1,
+			ask_budget    INT NOT NULL DEFAULT 3,
+			builtin       BOOLEAN NOT NULL DEFAULT FALSE,
+			enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+			archived      BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+			duties        TEXT NOT NULL DEFAULT '',
+			thinking      TEXT NOT NULL DEFAULT '',
+			temperature   REAL NOT NULL DEFAULT 0,
+			wall_clock_min INT NOT NULL DEFAULT 0
 		)`,
 		// 老库补列：CREATE TABLE IF NOT EXISTS 对存量表是空操作，新增列必须显式 ADD。
 		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS custom_post JSONB`,
@@ -67,6 +79,11 @@ func EnsureBotsSchema(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS ask_budget INT NOT NULL DEFAULT 3`,
 		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS builtin BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE`,
+		// 027：职责 / 思考强度 / 温度 / 时限
+		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS duties TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS thinking TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS temperature REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE bots ADD COLUMN IF NOT EXISTS wall_clock_min INT NOT NULL DEFAULT 0`,
 		`CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots (owner) WHERE archived = FALSE`,
 		`CREATE INDEX IF NOT EXISTS idx_bots_builtin ON bots (builtin) WHERE archived = FALSE`,
 	}
@@ -78,6 +95,25 @@ func EnsureBotsSchema(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// botInsertColumns 写入用列清单（UpsertBot 与 InsertBotIfAbsent 共用，防两处漂移）。
+// 不含 role_id / custom_post：退役列，插入时走默认值，更新时不碰。
+const (
+	botInsertColumns = `id, owner, name, avatar, persona, duties, description,
+                    tools, skills, model_id, thinking, temperature, wall_clock_min,
+                    max_parallel, ask_budget, builtin, enabled`
+	botInsertArgs = `$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17`
+)
+
+// botWriteArgs 行 → 写参数（与 botInsertColumns 一一对应）。
+func botWriteArgs(r BotRow) []any {
+	return []any{
+		r.ID, r.Owner, r.Name, r.Avatar, r.Persona, r.Duties, r.Description,
+		defaultJSONArray(r.Tools), defaultJSONArray(r.Skills), r.ModelID, r.Thinking,
+		r.Temperature, defaultWallClock(r.WallClockMin),
+		defaultInt(r.MaxParallel, 1), defaultInt(r.AskBudget, 3), r.Builtin, r.Enabled,
+	}
+}
+
 // UpsertBot 写入或更新一行 Bot。archived 不参与更新（归档走 ArchiveBot）。
 func UpsertBot(ctx context.Context, db *sql.DB, row BotRow) error {
 	if db == nil {
@@ -86,33 +122,27 @@ func UpsertBot(ctx context.Context, db *sql.DB, row BotRow) error {
 	if row.ID == "" {
 		return fmt.Errorf("upsert bot: id is required")
 	}
-	var customPost any
-	if row.CustomPost != "" {
-		customPost = row.CustomPost
-	}
 	_, err := db.ExecContext(ctx, `
-INSERT INTO bots (id, owner, name, avatar, persona, description, role_id, custom_post,
-                  tools, model_id, skills, max_parallel, ask_budget, builtin, enabled, updated_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
-ON CONFLICT (id) DO UPDATE SET
-    owner        = EXCLUDED.owner,
-    name         = EXCLUDED.name,
-    avatar       = EXCLUDED.avatar,
-    persona      = EXCLUDED.persona,
-    description  = EXCLUDED.description,
-    role_id      = EXCLUDED.role_id,
-    custom_post  = EXCLUDED.custom_post,
-    tools        = EXCLUDED.tools,
-    model_id     = EXCLUDED.model_id,
-    skills       = EXCLUDED.skills,
-    max_parallel = EXCLUDED.max_parallel,
-    ask_budget   = EXCLUDED.ask_budget,
-    builtin      = EXCLUDED.builtin,
-    enabled      = EXCLUDED.enabled,
-    updated_at   = now()`,
-		row.ID, row.Owner, row.Name, row.Avatar, row.Persona, row.Description, row.RoleID,
-		customPost, defaultJSONArray(row.Tools), row.ModelID, defaultJSONArray(row.Skills),
-		defaultInt(row.MaxParallel, 1), defaultInt(row.AskBudget, 3), row.Builtin, row.Enabled)
+	INSERT INTO bots (`+botInsertColumns+`, updated_at)
+	VALUES (`+botInsertArgs+`, now())
+	ON CONFLICT (id) DO UPDATE SET
+		owner          = EXCLUDED.owner,
+		name           = EXCLUDED.name,
+		avatar         = EXCLUDED.avatar,
+		persona        = EXCLUDED.persona,
+		duties         = EXCLUDED.duties,
+		description    = EXCLUDED.description,
+		tools          = EXCLUDED.tools,
+		skills         = EXCLUDED.skills,
+		model_id       = EXCLUDED.model_id,
+		thinking       = EXCLUDED.thinking,
+		temperature    = EXCLUDED.temperature,
+		wall_clock_min = EXCLUDED.wall_clock_min,
+		max_parallel   = EXCLUDED.max_parallel,
+		ask_budget     = EXCLUDED.ask_budget,
+		builtin        = EXCLUDED.builtin,
+		enabled        = EXCLUDED.enabled,
+		updated_at     = now()`, botWriteArgs(row)...)
 	if err != nil {
 		return fmt.Errorf("upsert bot %s: %w", row.ID, err)
 	}
@@ -173,17 +203,17 @@ func ArchiveBot(ctx context.Context, db *sql.DB, botID string) error {
 	return nil
 }
 
-const botSelectSQL = `SELECT id, owner, name, avatar, persona, description, role_id,
-       COALESCE(custom_post::text, ''), COALESCE(tools::text, '[]'), model_id,
-       COALESCE(skills::text, '[]'), max_parallel, ask_budget, builtin, enabled, archived,
+const botSelectSQL = `SELECT id, owner, name, avatar, persona, duties, description,
+       COALESCE(tools::text, '[]'), COALESCE(skills::text, '[]'), model_id, thinking,
+       temperature, wall_clock_min, max_parallel, ask_budget, builtin, enabled, archived,
        created_at, updated_at
 FROM bots`
 
 func scanBotRow(s interface{ Scan(...any) error }) (*BotRow, error) {
 	var r BotRow
-	err := s.Scan(&r.ID, &r.Owner, &r.Name, &r.Avatar, &r.Persona, &r.Description, &r.RoleID,
-		&r.CustomPost, &r.Tools, &r.ModelID, &r.Skills, &r.MaxParallel, &r.AskBudget,
-		&r.Builtin, &r.Enabled, &r.Archived, &r.CreatedAt, &r.UpdatedAt)
+	err := s.Scan(&r.ID, &r.Owner, &r.Name, &r.Avatar, &r.Persona, &r.Duties, &r.Description,
+		&r.Tools, &r.Skills, &r.ModelID, &r.Thinking, &r.Temperature, &r.WallClockMin,
+		&r.MaxParallel, &r.AskBudget, &r.Builtin, &r.Enabled, &r.Archived, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -201,9 +231,26 @@ func defaultJSONArray(v string) string {
 	return v
 }
 
+// isEmptyJSONArray JSONB 数组文本是否为空（NULL、空串、[]、null 都算空）。
+func isEmptyJSONArray(v string) bool {
+	switch strings.TrimSpace(v) {
+	case "", "[]", "null":
+		return true
+	}
+	return false
+}
+
 func defaultInt(v, def int) int {
 	if v <= 0 {
 		return def
+	}
+	return v
+}
+
+// defaultWallClock 时限 0 是合法值（= 用全局默认），不能走 defaultInt。
+func defaultWallClock(v int) int {
+	if v < 0 {
+		return 0
 	}
 	return v
 }
@@ -234,18 +281,10 @@ func InsertBotIfAbsent(ctx context.Context, db *sql.DB, row BotRow) (bool, error
 	if row.ID == "" {
 		return false, fmt.Errorf("insert bot: id is required")
 	}
-	var customPost any
-	if row.CustomPost != "" {
-		customPost = row.CustomPost
-	}
 	res, err := db.ExecContext(ctx, `
-INSERT INTO bots (id, owner, name, avatar, persona, description, role_id, custom_post,
-                  tools, model_id, skills, max_parallel, ask_budget, builtin, enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-ON CONFLICT (id) DO NOTHING`,
-		row.ID, row.Owner, row.Name, row.Avatar, row.Persona, row.Description, row.RoleID,
-		customPost, defaultJSONArray(row.Tools), row.ModelID, defaultJSONArray(row.Skills),
-		defaultInt(row.MaxParallel, 1), defaultInt(row.AskBudget, 3), row.Builtin, row.Enabled)
+	INSERT INTO bots (`+botInsertColumns+`)
+	VALUES (`+botInsertArgs+`)
+	ON CONFLICT (id) DO NOTHING`, botWriteArgs(row)...)
 	if err != nil {
 		return false, fmt.Errorf("insert bot %s: %w", row.ID, err)
 	}
@@ -254,4 +293,143 @@ ON CONFLICT (id) DO NOTHING`,
 		return false, nil
 	}
 	return n > 0, nil
+}
+
+// botGap 一个可补的空字段：库里怎么算空、补什么值、SQL 里怎么守卫。
+//
+// 守卫一律写在 SQL 的 CASE WHEN 里（而不是「先读再写」）——读与写之间有人改了配置
+// 也不会被覆盖，「只补缺不覆盖」不靠时序碰运气。
+type botGap struct {
+	field string
+	// value 取补入的值；返回 nil 表示这次没给，跳过。
+	value func(fill BotRow) any
+	// empty 库里这一格是否为空（为空才补）。
+	empty func(r BotRow) bool
+	// set 返回赋值表达式，n 是本字段参数在 args 里的序号。
+	set func(n int) string
+	// followsModel 模型相关的字段：只在行上从没有过自己的模型时才跟着补。
+	followsModel bool
+}
+
+func blank(s string) bool { return strings.TrimSpace(s) == "" }
+
+var botGapFields = []botGap{
+	{field: "duties",
+		value: func(f BotRow) any { return textArg(f.Duties) },
+		empty: func(r BotRow) bool { return blank(r.Duties) },
+		set: func(n int) string {
+			return fmt.Sprintf("duties = CASE WHEN btrim(COALESCE(duties,'')) = '' THEN $%d ELSE duties END", n)
+		}},
+	{field: "tools",
+		value: func(f BotRow) any {
+			if isEmptyJSONArray(f.Tools) {
+				return nil
+			}
+			return defaultJSONArray(f.Tools)
+		},
+		empty: func(r BotRow) bool { return isEmptyJSONArray(r.Tools) },
+		set: func(n int) string {
+			return fmt.Sprintf("tools = CASE WHEN COALESCE(tools::text,'') IN ('', '[]') THEN $%d::jsonb ELSE tools END", n)
+		}},
+	{field: "model_id",
+		value: func(f BotRow) any { return textArg(f.ModelID) },
+		empty: func(r BotRow) bool { return blank(r.ModelID) },
+		set: func(n int) string {
+			return fmt.Sprintf("model_id = CASE WHEN btrim(COALESCE(model_id,'')) = '' THEN $%d ELSE model_id END", n)
+		}},
+	{field: "thinking", followsModel: true,
+		value: func(f BotRow) any { return textArg(f.Thinking) },
+		empty: func(r BotRow) bool { return blank(r.Thinking) },
+		set: func(n int) string {
+			return fmt.Sprintf("thinking = CASE WHEN btrim(COALESCE(thinking,'')) = '' THEN $%d ELSE thinking END", n)
+		}},
+	{field: "temperature", followsModel: true,
+		value: func(f BotRow) any {
+			if f.Temperature == 0 {
+				return nil
+			}
+			return f.Temperature
+		},
+		empty: func(r BotRow) bool { return r.Temperature == 0 },
+		set: func(n int) string {
+			return fmt.Sprintf("temperature = CASE WHEN temperature = 0 THEN $%d ELSE temperature END", n)
+		}},
+	{field: "wall_clock_min", followsModel: true,
+		value: func(f BotRow) any {
+			if f.WallClockMin <= 0 {
+				return nil
+			}
+			return f.WallClockMin
+		},
+		empty: func(r BotRow) bool { return r.WallClockMin == 0 },
+		set: func(n int) string {
+			return fmt.Sprintf("wall_clock_min = CASE WHEN wall_clock_min = 0 THEN $%d ELSE wall_clock_min END", n)
+		}},
+}
+
+// textArg 空白串当「没给」。
+func textArg(s string) any {
+	if blank(s) {
+		return nil
+	}
+	return s
+}
+
+// FillBotGaps 给已存在的 Bot 行补空字段（预置 Bot 播种用，「只补缺不覆盖」）。
+//
+// 2026-12-02 之前播种的内置行只有 role_id：职责、工具面、模型那几列当时还不存在，
+// 补齐之后它们才是能干活的 Bot。逐字段「库里为空才补」；模型相关的字段
+// （思考强度 / 温度 / 时限）只在行上从没有过自己的模型时才跟着补，用户设过模型就不动。
+//
+// 返回本次补了哪些字段（按补之前的库值判断）；无需补时返回空切片。
+func FillBotGaps(ctx context.Context, db *sql.DB, fill BotRow) ([]string, error) {
+	if db == nil {
+		return nil, fmt.Errorf("fill bot gaps: db is nil")
+	}
+	if fill.ID == "" {
+		return nil, fmt.Errorf("fill bot gaps: id is required")
+	}
+	before, found, err := GetBot(ctx, db, fill.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("fill bot gaps: bot %s not found or archived", fill.ID)
+	}
+	modelUnset := blank(before.ModelID) && !blank(fill.ModelID)
+	var sets, filled []string
+	args := []any{fill.ID}
+	for _, g := range botGapFields {
+		val := g.value(fill)
+		if val == nil || !g.empty(*before) || (g.followsModel && !modelUnset) {
+			continue
+		}
+		args = append(args, val)
+		sets = append(sets, g.set(len(args)))
+		filled = append(filled, g.field)
+	}
+	if len(sets) == 0 {
+		return nil, nil
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE bots SET `+strings.Join(sets, ", ")+`, updated_at = now()
+		WHERE id = $1 AND archived = FALSE`, args...); err != nil {
+		return nil, fmt.Errorf("fill bot gaps %s: %w", fill.ID, err)
+	}
+	return filled, nil
+}
+
+// BackfillLegacyCustomPosts 旧格式的自定义岗位行（custom_post 非空）补上职责：
+// 取 custom_post.prompt，没有就取 title。幂等；返回补了几行。
+func BackfillLegacyCustomPosts(ctx context.Context, db *sql.DB) (int64, error) {
+	if db == nil {
+		return 0, fmt.Errorf("backfill custom posts: db is nil")
+	}
+	res, err := db.ExecContext(ctx, `
+	UPDATE bots SET duties = COALESCE(NULLIF(custom_post->>'prompt',''), custom_post->>'title', duties),
+		updated_at = now()
+	WHERE custom_post IS NOT NULL AND btrim(COALESCE(duties,'')) = '' AND archived = FALSE`)
+	if err != nil {
+		return 0, fmt.Errorf("backfill custom posts: %w", err)
+	}
+	return res.RowsAffected()
 }

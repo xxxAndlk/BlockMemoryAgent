@@ -61,11 +61,6 @@ func (r *memoryRoster) Get(botID string) (*BotSpec, bool) {
 		return nil, false
 	}
 	cp := spec
-	if spec.CustomPost != nil {
-		post := *spec.CustomPost
-		post.Tools = append([]string(nil), spec.CustomPost.Tools...)
-		cp.CustomPost = &post
-	}
 	cp.Tools = append([]string(nil), spec.Tools...)
 	cp.Skills = append([]string(nil), spec.Skills...)
 	return &cp, true

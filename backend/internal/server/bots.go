@@ -2,11 +2,11 @@ package server
 
 // bots.go Bot 名册 HTTP 端点（挂 /api/bots/*）。
 //
-// 端面（设计 §3.6）：
+// 端面（D27，2026-12-02）：
 //   - GET    /api/bots            — 名册（含内置与自定义）
-//   - GET    /api/bots/catalog    — 可引用工具目录 + 内置岗位清单（新建 Bot 时的选项来源）
-//   - POST   /api/bots            — 新建（自定义岗位）
-//   - PUT    /api/bots/:id        — 编辑（内置可改人设/头像/描述，岗位不可换）
+//   - GET    /api/bots/catalog    — 可引用工具目录 + 预置 Bot 模板（新建 Bot 的选项来源）
+//   - POST   /api/bots            — 新建（只给职责；工具不给就用一套标准动手能力）
+//   - PUT    /api/bots/:id        — 编辑（除 ID 与 builtin 外全部可改：职责/工具/模型/人设）
 //   - DELETE /api/bots/:id        — 归档（内置只归档，不物理删）
 //   - POST   /api/bots/reload     — 重载内存名册
 //
@@ -40,10 +40,8 @@ type BotHandler struct {
 	Store BotStore
 	// Roster 内存名册（可选）；接线后写操作会即时刷新，不必等全量 reload。
 	Roster bot.Roster
-	// Catalog 工具目录（自定义岗位工具面的合法来源）。
+	// Catalog 工具目录（Bot 工具面的合法来源）。
 	Catalog bot.ToolCatalog
-	// RoleIDs 内置岗位可选的角色 ID（8 个固定角色）。
-	RoleIDs func() []string
 	// Owner 默认归属；单用户部署下为空表示默认 owner。
 	Owner string
 }
@@ -105,20 +103,21 @@ func (h *BotHandler) List(c *gin.Context) {
 
 // CatalogHandler GET /api/bots/catalog —— 新建 Bot 时的选项来源。
 //
-// 刻意不暴露"某角色能碰哪些工具"的推断结果：自定义岗位的工具面来自 catalog，
-// 内置岗位的工具面由 roles.yaml 决定（前端只展示说明，不给编辑入口）。
+// 给两样东西：
+//   - tools：可引用的工具名。用户建 Bot 时从这里挑，工具面就是全部权限边界。
+//   - templates：8 个预置 Bot 的出厂定义。**它们是模板不是类型**——前端「复制一个来改」
+//     直接拿这份数据填进新建表单，建出来的是普通 Bot，与出厂行没有绑定关系。
 func (h *BotHandler) CatalogHandler(c *gin.Context) {
 	if !h.guard(c) {
 		return
 	}
-	resp := gin.H{
-		"builtin_posts": h.builtinPosts(),
-		"custom_post": gin.H{
-			"note":  "自定义岗位的工具面必须来自 tools 列表；内置岗位的工具面由角色配置决定，不可在此覆盖。",
-			"tools": h.catalogNames(),
-		},
-	}
-	c.JSON(http.StatusOK, resp)
+	c.JSON(http.StatusOK, gin.H{
+		"tools":         h.catalogNames(),
+		"templates":     bot.BuiltinSpecs(),
+		"default_tools": bot.DefaultTools(),
+		"note": "Bot 不需要选类型：写清职责即可，工具面就是它的权限边界。" +
+			"不指定工具时给一套标准动手能力（读写文件、跑命令、提问）。",
+	})
 }
 
 // Create POST /api/bots —— 新建 Bot。
@@ -137,35 +136,14 @@ func (h *BotHandler) Create(c *gin.Context) {
 	if strings.TrimSpace(req.ID) == "" {
 		req.ID = newBotID()
 	}
-	spec, err := req.toSpec(h.owner())
+	spec, err := req.toSpec(h.owner(), nil)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := spec.Validate(); err != nil {
+	if err := h.validate(spec); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	if indent := strings.TrimSpace(req.Indent); indent != "" {
-		if roleID, ok := h.mapIndent(indent); ok {
-			spec.RoleID = roleID
-			spec.CustomPost = nil
-			spec.Tools = nil
-			if err := spec.Validate(); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-				return
-			}
-		} else {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "unknown indent: " + indent})
-			return
-		}
-	}
-	// 自定义岗位的工具面必须过目录校验（与 RoleFor 同一判据，提前拒）。
-	if spec.IsCustomPost() && h.Catalog != nil {
-		if err := h.checkTools(spec.CustomPost.Tools); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
 	}
 	row := specToRow(spec)
 	if err := h.Store.UpsertBot(c.Request.Context(), row); err != nil {
@@ -179,6 +157,10 @@ func (h *BotHandler) Create(c *gin.Context) {
 }
 
 // Update PUT /api/bots/:id —— 编辑。
+//
+// 除 ID 与 builtin 外全部可改：职责、工具、模型、人设、并发、额度、时限。
+// 以前有一条「岗位不可换」的限制，D27 之后没有「岗位」这个概念了——改职责就是改这个
+// Bot 干什么，是编辑的核心用途。历史工单的归属靠 ticket 上的 bot id（不变）保证。
 func (h *BotHandler) Update(c *gin.Context) {
 	if !h.guard(c) {
 		return
@@ -200,26 +182,16 @@ func (h *BotHandler) Update(c *gin.Context) {
 	}
 	req.ID = id
 	req.Builtin = cur.Builtin
-	// 岗位不可换：内置 Bot 的 role_id 与自定义 Bot 的 custom_post 一旦建立即固定，
-	// 换岗位等于换人，应当新建一个 Bot（否则历史工单的归属语义会被悄悄改写）。
-	req.RoleID = cur.RoleID
-	if strings.TrimSpace(cur.CustomPost) != "" && cur.CustomPost != "null" {
-		req.CustomPost = json.RawMessage(cur.CustomPost)
-	} else {
-		req.CustomPost = nil
-	}
-
-	spec, err := req.toSpec(cur.Owner)
+	spec, err := req.toSpec(cur.Owner, cur)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := spec.Validate(); err != nil {
+	if err := h.validate(spec); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	row := specToRow(spec)
-	row.Builtin = cur.Builtin
 	if err := h.Store.UpsertBot(c.Request.Context(), row); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -270,10 +242,20 @@ func (h *BotHandler) Reload(c *gin.Context) {
 
 func (h *BotHandler) owner() string { return h.Owner }
 
-func (h *BotHandler) checkTools(tools []string) error {
+// validate 结构校验 + 工具目录校验。
+//
+// 目录校验放在这里而不是 RoleFor：写错的工具面应当在保存时就被拒绝并点名，
+// 而不是等到派工那刻才发现「这个 Bot 的角色注册失败」。
+func (h *BotHandler) validate(spec bot.BotSpec) error {
+	if err := spec.Validate(); err != nil {
+		return err
+	}
+	if h.Catalog == nil {
+		return nil
+	}
 	missing := make([]string, 0)
-	for _, name := range tools {
-		if !h.Catalog.HasTool(name) {
+	for _, name := range spec.Tools {
+		if !h.Catalog.HasTool(strings.TrimSpace(name)) {
 			missing = append(missing, name)
 		}
 	}
@@ -281,18 +263,6 @@ func (h *BotHandler) checkTools(tools []string) error {
 		return errors.New("unknown tools: " + strings.Join(missing, ", "))
 	}
 	return nil
-}
-
-// builtinPosts 内置岗位清单（前端新建 Bot 时可选"套用哪个岗位"）。
-func (h *BotHandler) builtinPosts() []gin.H {
-	if h.RoleIDs == nil {
-		return nil
-	}
-	out := make([]gin.H, 0, len(h.RoleIDs()))
-	for _, id := range h.RoleIDs() {
-		out = append(out, gin.H{"role_id": id, "label": roleLabel(id)})
-	}
-	return out
 }
 
 // catalogNames 可引用工具目录。返回空切片（而非 nil），前端可直接 for 循环。
@@ -306,160 +276,157 @@ func (h *BotHandler) catalogNames() []string {
 	return []string{}
 }
 
-// mapIndent 把"套用某内置岗位"解析成 role_id。
-func (h *BotHandler) mapIndent(indent string) (string, bool) {
-	if h.RoleIDs == nil {
-		return "", false
-	}
-	for _, id := range h.RoleIDs() {
-		if id == indent || roleLabel(id) == indent {
-			return id, true
-		}
-	}
-	return "", false
-}
-
-// roleLabel 岗位展示名（与 roles.yaml 的 name 对齐；未知 ID 原样返回）。
-func roleLabel(roleID string) string {
-	if label, ok := roleIDLabels[roleID]; ok {
-		return label
-	}
-	return roleID
-}
-
-var roleIDLabels = map[string]string{
-	"scout":           "侦察兵",
-	"light":           "轻骑",
-	"code_assistant":  "代码助手",
-	"ui_assistant":    "界面助手",
-	"prompt_reviewer": "提示词评审",
-	"code_reviewer":   "代码评审",
-	"test_assistant":  "测试助手",
-	"doc_assistant":   "文档助手",
-}
-
 // botPayload 创建/编辑请求体。
+//
+// Tools 为空表示「没挑」，新建时换成 DefaultTools()；编辑时为空则视为清空工具面
+// （Validate 会拒），避免「编辑页没带这个字段」把工具面悄悄重置成默认。
 type botPayload struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Avatar      string          `json:"avatar"`
-	Persona     string          `json:"persona"`
-	Description string          `json:"description"`
-	RoleID      string          `json:"role_id"`
-	CustomPost  json.RawMessage `json:"custom_post"`
-	Tools       []string        `json:"tools"`
-	ModelID     string          `json:"model_id"`
-	Skills      []string        `json:"skills"`
-	MaxParallel int             `json:"max_parallel"`
-	AskBudget   int             `json:"ask_budget"`
-	Builtin     bool            `json:"builtin"`
-	Enabled     *bool           `json:"enabled"`
-	// Indent 便利字段：套用某个内置岗位（role_id 或中文名），等价于设置 role_id。
-	Indent string `json:"indent"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Avatar       string   `json:"avatar"`
+	Persona      string   `json:"persona"`
+	Duties       string   `json:"duties"`
+	Description  string   `json:"description"`
+	Tools        []string `json:"tools"`
+	ModelID      string   `json:"model_id"`
+	Thinking     string   `json:"thinking"`
+	Temperature  *float64 `json:"temperature"`
+	WallClockMin int      `json:"wall_clock_min"`
+	Skills       []string `json:"skills"`
+	MaxParallel  int      `json:"max_parallel"`
+	AskBudget    int      `json:"ask_budget"`
+	Builtin      bool     `json:"builtin"`
+	Enabled      *bool    `json:"enabled"`
 }
 
-func (p botPayload) toSpec(owner string) (bot.BotSpec, error) {
+// toSpec 请求体 → 规格。cur 非 nil 表示编辑：请求里没给的字段沿用库里已有的值。
+func (p botPayload) toSpec(owner string, cur *store.BotRow) (bot.BotSpec, error) {
 	spec := bot.BotSpec{
-		ID:          strings.TrimSpace(p.ID),
-		Owner:       owner,
-		Name:        strings.TrimSpace(p.Name),
-		Avatar:      strings.TrimSpace(p.Avatar),
-		Persona:     p.Persona,
-		Description: strings.TrimSpace(p.Description),
-		RoleID:      strings.TrimSpace(p.RoleID),
-		Tools:       p.Tools,
-		ModelID:     strings.TrimSpace(p.ModelID),
-		Skills:      p.Skills,
-		MaxParallel: p.MaxParallel,
-		AskBudget:   p.AskBudget,
-		Builtin:     p.Builtin,
-		Enabled:     true,
+		ID:           strings.TrimSpace(p.ID),
+		Owner:        owner,
+		Name:         strings.TrimSpace(p.Name),
+		Avatar:       strings.TrimSpace(p.Avatar),
+		Persona:      p.Persona,
+		Duties:       p.Duties,
+		Description:  strings.TrimSpace(p.Description),
+		Tools:        p.Tools,
+		ModelID:      strings.TrimSpace(p.ModelID),
+		Thinking:     strings.TrimSpace(p.Thinking),
+		WallClockMin: p.WallClockMin,
+		Skills:       p.Skills,
+		MaxParallel:  p.MaxParallel,
+		AskBudget:    p.AskBudget,
+		Builtin:      p.Builtin,
+		Enabled:      true,
+	}
+	if p.Temperature != nil {
+		spec.Temperature = *p.Temperature
 	}
 	if p.Enabled != nil {
 		spec.Enabled = *p.Enabled
 	}
-	if len(p.CustomPost) > 0 && string(p.CustomPost) != "null" {
-		var post bot.CustomPost
-		if err := json.Unmarshal(p.CustomPost, &post); err != nil {
-			return spec, errors.New("invalid custom_post: " + err.Error())
+	if len(spec.Tools) == 0 {
+		if cur != nil {
+			// 编辑：沿用库里已有的工具面（前端只改职责时不必把工具再抄一遍）。
+			tools, err := decodeStrings(cur.Tools)
+			if err != nil {
+				return spec, err
+			}
+			spec.Tools = tools
+		} else {
+			spec.Tools = bot.DefaultTools()
 		}
-		spec.CustomPost = &post
-		if spec.RoleID == "" && len(spec.Tools) == 0 {
-			spec.Tools = post.Tools
+	}
+	if cur != nil {
+		if len(spec.Skills) == 0 {
+			skills, err := decodeStrings(cur.Skills)
+			if err != nil {
+				return spec, err
+			}
+			spec.Skills = skills
+		}
+		if strings.TrimSpace(p.Duties) == "" {
+			// 缺省沿用：只改工具/模型的编辑请求不该把职责清空（Validate 会拒，但报错
+			// 文案会误导成「职责必填」而不是「你漏传了这个字段」）。
+			spec.Duties = cur.Duties
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			spec.Name = cur.Name
 		}
 	}
 	return spec, nil
 }
 
 func rowToSpec(r store.BotRow) (bot.BotSpec, error) {
-	spec := bot.BotSpec{
-		ID:          r.ID,
-		Owner:       r.Owner,
-		Name:        r.Name,
-		Avatar:      r.Avatar,
-		Persona:     r.Persona,
-		Description: r.Description,
-		RoleID:      r.RoleID,
-		ModelID:     r.ModelID,
-		MaxParallel: r.MaxParallel,
-		AskBudget:   r.AskBudget,
-		Builtin:     r.Builtin,
-		Enabled:     r.Enabled,
+	tools, err := decodeStrings(r.Tools)
+	if err != nil {
+		return bot.BotSpec{}, err
 	}
-	if err := json.Unmarshal([]byte(defaultJSON(r.Tools)), &spec.Tools); err != nil {
-		return spec, err
+	skills, err := decodeStrings(r.Skills)
+	if err != nil {
+		return bot.BotSpec{}, err
 	}
-	if err := json.Unmarshal([]byte(defaultJSON(r.Skills)), &spec.Skills); err != nil {
-		return spec, err
-	}
-	if strings.TrimSpace(r.CustomPost) != "" && r.CustomPost != "null" {
-		var post bot.CustomPost
-		if err := json.Unmarshal([]byte(r.CustomPost), &post); err != nil {
-			return spec, err
-		}
-		spec.CustomPost = &post
-	}
-	return spec, nil
+	return bot.BotSpec{
+		ID:           r.ID,
+		Owner:        r.Owner,
+		Name:         r.Name,
+		Avatar:       r.Avatar,
+		Persona:      r.Persona,
+		Duties:       r.Duties,
+		Description:  r.Description,
+		Tools:        tools,
+		ModelID:      r.ModelID,
+		Thinking:     r.Thinking,
+		Temperature:  r.Temperature,
+		WallClockMin: r.WallClockMin,
+		Skills:       skills,
+		MaxParallel:  r.MaxParallel,
+		AskBudget:    r.AskBudget,
+		Builtin:      r.Builtin,
+		Enabled:      r.Enabled,
+	}, nil
 }
 
 func specToRow(s bot.BotSpec) store.BotRow {
 	toolsJSON, _ := json.Marshal(orEmptySlice(s.Tools))
 	skillsJSON, _ := json.Marshal(orEmptySlice(s.Skills))
-	customPost := ""
-	if s.CustomPost != nil {
-		if raw, err := json.Marshal(s.CustomPost); err == nil {
-			customPost = string(raw)
-		}
-	}
 	return store.BotRow{
-		ID:          s.ID,
-		Owner:       s.Owner,
-		Name:        s.Name,
-		Avatar:      s.Avatar,
-		Persona:     s.Persona,
-		Description: s.Description,
-		RoleID:      s.RoleID,
-		CustomPost:  customPost,
-		Tools:       string(toolsJSON),
-		ModelID:     s.ModelID,
-		Skills:      string(skillsJSON),
-		MaxParallel: s.EffectiveMaxParallel(),
-		AskBudget:   s.EffectiveAskBudget(),
-		Builtin:     s.Builtin,
-		Enabled:     s.Enabled,
+		ID:           s.ID,
+		Owner:        s.Owner,
+		Name:         s.Name,
+		Avatar:       s.Avatar,
+		Persona:      s.Persona,
+		Duties:       s.Duties,
+		Description:  s.Description,
+		Tools:        string(toolsJSON),
+		ModelID:      s.ModelID,
+		Skills:       string(skillsJSON),
+		Thinking:     s.Thinking,
+		Temperature:  s.Temperature,
+		WallClockMin: s.WallClockMin,
+		MaxParallel:  s.EffectiveMaxParallel(),
+		AskBudget:    s.EffectiveAskBudget(),
+		Builtin:      s.Builtin,
+		Enabled:      s.Enabled,
 	}
+}
+
+// decodeStrings JSONB 数组文本 → 字符串切片。空/null 一律当空切片。
+func decodeStrings(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, errors.New("decode json array: " + err.Error())
+	}
+	return out, nil
 }
 
 func orEmptySlice(v []string) []string {
 	if v == nil {
 		return []string{}
-	}
-	return v
-}
-
-func defaultJSON(v string) string {
-	if strings.TrimSpace(v) == "" {
-		return "[]"
 	}
 	return v
 }

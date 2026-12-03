@@ -90,10 +90,12 @@ func newTestExecutor(t *testing.T, roster bot.Roster) (*Executor, *Core, *fakeDi
 
 func makeBotRoster() *fakeRoster {
 	return &fakeRoster{bots: map[string]bot.BotSpec{
-		"bot_ok": {ID: "bot_ok", Name: "代码小匠", RoleID: "code_assistant",
-			Enabled: true},
-		"bot_off": {ID: "bot_off", Name: "停用的", RoleID: "code_assistant",
-			Enabled: false},
+		"bot_ok": {ID: "bot_ok", Name: "代码小匠",
+			Duties: "写实现，改完自己验证。", Description: "写实现的人",
+			Tools: []string{"ReadFile", "WriteFile"}, Enabled: true},
+		"bot_off": {ID: "bot_off", Name: "停用的",
+			Duties: "什么都不做。", Description: "停用的",
+			Tools: []string{"ReadFile"}, Enabled: false},
 	}}
 }
 
@@ -144,6 +146,16 @@ func TestExecutorRunHappyPath(t *testing.T) {
 	}
 	if spec.RoleID != "bot:bot_ok" {
 		t.Errorf("RoleID 应为 Bot 运行期角色, got %q", spec.RoleID)
+	}
+	// 职责边界取 Bot 的职责（duties），不是工单标题。
+	// 为什么：工单标题是「这一次要做什么」（会变），duties 是「这个人干什么、不碰什么」
+	// （不变）。内核把它注入子 Agent 头部做长循环里的角色漂移护栏——注入一个一次性
+	// 标题，跑十轮之后模型只会记得那一次的话术。
+	if !strings.Contains(spec.Responsibility, "改完自己验证") {
+		t.Errorf("Responsibility 应取 Bot 职责, got %q", spec.Responsibility)
+	}
+	if spec.Responsibility == "验证状态机写入" {
+		t.Error("Responsibility 不该只是工单标题")
 	}
 	if !strings.Contains(spec.Task, "验证状态机写入") {
 		t.Errorf("种子应含工单目标: %q", spec.Task)

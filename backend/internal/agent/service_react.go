@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blockmemory/agent/backend/internal/acceptctl" // 验收控制面（WP0 skip/off/停止围栏）
@@ -59,13 +60,18 @@ type AcceptanceRunner interface {
 // ReactService 是基于 ReAct（Reasoning + Acting）引擎的 Agent 接口实现。
 // 它持有内存中的会话存储，并将实际执行委托给 ReActAgent。
 type ReactService struct {
-	store        *reactSessionStore  // 内存会话存储，管理会话生命周期与事件
-	roleRegistry *role.Registry      // 角色注册表，用于获取 meta 角色等配置
-	modelFactory *model.ModelFactory // 模型工厂，负责构造大模型调用 provider
-	toolRegistry *tool.Registry      // 工具注册表，提供 ReAct 可调用的工具
-	mailbox      *mailbox.Mailbox    // 邮箱，用于跨组件消息通知
-	memory       MemoryPipeline      // 记忆管道，负责会话记忆的写入与查询
-	runtimeCfg   ReactRuntimeConfig  // ReAct 主循环运行时参数（轮数/超时/重试/历史滑窗）
+	store        *reactSessionStore // 内存会话存储，管理会话生命周期与事件
+	roleRegistry *role.Registry     // 角色注册表，用于获取 meta 角色等配置
+	// supervisorRole 会话顶层入口角色（Bot 模式的 bot_router）。
+	// 空 = 未启用 Bot 模式入口，按档位映射旧行为（fast→doc_assistant / daily→domain
+	// / cluster→meta）。由 bootstrap 在 superagent 接线成功后注入；原子写入是因为
+	// 主循环并发读（每轮 resolveGearMetaRole 都会读一次）。
+	supervisorRole atomic.Value        // string
+	modelFactory   *model.ModelFactory // 模型工厂，负责构造大模型调用 provider
+	toolRegistry   *tool.Registry      // 工具注册表，提供 ReAct 可调用的工具
+	mailbox        *mailbox.Mailbox    // 邮箱，用于跨组件消息通知
+	memory         MemoryPipeline      // 记忆管道，负责会话记忆的写入与查询
+	runtimeCfg     ReactRuntimeConfig  // ReAct 主循环运行时参数（轮数/超时/重试/历史滑窗）
 
 	// teamTokenBudget 会话累计 token 预算（B-04/B-10）：0=关闭；超限后 Dispatcher
 	// 拒绝新增派发（已有结果仍可收口）。bootstrap 按 agent.team_token_budget 注入。
@@ -4246,6 +4252,42 @@ func (s *ReactService) fallbackObserver(sessionID string) model.FallbackObserver
 	}
 }
 
+// SetSupervisorRole 注入会话顶层入口角色（Bot 模式的 bot_router）。
+//
+// 只有 superagent 接线成功（工单工具已注册、Bot 名册已装载）后才该调用——否则
+// 顶层角色会拿到一张没有任何工单工具的工具面，第一次调 create_ticket 就撞"工具不存在"。
+// 传空串 = 清除，回到档位映射的旧行为。
+//
+// 校验在这里做而不是在解析时回退：注入一个错名字/错类型，应当在启动日志里立刻看到
+// 失败，而不是等某个会话起跑后才悄悄退化成 meta。
+func (s *ReactService) SetSupervisorRole(roleID string) error {
+	roleID = strings.TrimSpace(roleID)
+	if roleID == "" {
+		s.supervisorRole.Store("")
+		return nil
+	}
+	if s.roleRegistry == nil {
+		return fmt.Errorf("supervisor role %q: role registry is nil", roleID)
+	}
+	rd := s.roleRegistry.Get(roleID)
+	if rd == nil {
+		return fmt.Errorf("supervisor role %q: not found", roleID)
+	}
+	if rd.Type != enums.RoleTypeMeta {
+		return fmt.Errorf("supervisor role %q: must be meta type, got %q（会话顶层语义与 CanCall 规则 3 都依赖它）", roleID, rd.Type)
+	}
+	s.supervisorRole.Store(roleID)
+	return nil
+}
+
+// SupervisorRole 当前注入的顶层入口角色（空 = 未启用）。
+func (s *ReactService) SupervisorRole() string {
+	if v, ok := s.supervisorRole.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
 // resolveGearMetaRole 按会话档位解析本轮顶层角色（TODO #14 三档全手动，2026-09-16）：
 //   - fast → "doc_assistant"（文档助手顶层直达，挂 escalate_gear 升档）；
 //   - daily → "domain"（DomainAgent 顶层直接执行，可自执行亦可自行下拆叶子）；
@@ -4253,7 +4295,20 @@ func (s *ReactService) fallbackObserver(sessionID string) model.FallbackObserver
 //
 // 角色未登记时回退 "meta"（配置残缺退化现行为而非报错）。返回角色定义与实际角色 ID
 // （D-1 模型随档按其解析）。
+//
+// Bot 模式（superagent 已接线）下这一整套被 SetSupervisorRole 注入的总管短路：
+// 见本函数第一段。
 func (s *ReactService) resolveGearMetaRole(session *reactInternalSession) (*types.RoleDefinition, string) {
+	// Bot 模式入口（D25）：注入总管后，顶层恒为它，与档位无关。
+	// 档位仍是旧概念（fast=文档助手直达 / daily=domain 直跑），Bot 模式下顶层的职责
+	// 只剩"拆工单 + 派活"，谁跑什么由工单决定——档位无从区分，保留字段只为兼容。
+	if sup := s.SupervisorRole(); sup != "" {
+		if r := s.roleRegistry.Get(sup); r != nil {
+			return r, sup
+		}
+		// 注入后被外部注销（热重载把角色删了）：告警并回落旧映射，不让会话起不来。
+		log.Printf("[agent] [WARN] 顶层入口角色 %q 已不在注册表，回落档位映射", sup)
+	}
 	roleID := "meta"
 	switch session.currentGear() {
 	case tool.GearFast:

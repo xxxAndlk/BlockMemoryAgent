@@ -158,6 +158,16 @@ fixed_roles:
     can_be_called: false
     parents: []
 
+  # ======== 以下 8 个固定角色自 2026-12-02 起废弃（D27，暂留）========
+  # Bot 不再引用任何固定角色：预置 8 个 Bot 的定义在 internal/bot/builtin.go，
+  # 自带职责/工具/模型，合成时复制 domain（「domain 复制做实事」）。
+  # 这几条只剩旧 meta/domain 路径在用（auto_dispatch_roles / judge_role /
+  # fast 档 / 验收测试），批次 K 一并删除。
+  # 新增能力不要往这里加角色：要一个能整块干活的 Worker，建一个 Bot。
+  #
+  # 下面这些 spec_exempt / parents / 墙钟的注释仍有效（旧路径的语义），
+  # 但对 Bot 不再适用——Bot 的时限是 bots.wall_clock_min，派发不再走这张表。
+
   # 侦察员（TODO 第七项②，借鉴 Claude Code Explore subagent）：轻量只读定位角色。
   # spec_exempt：侦察本身就是"先定位"的动作，WriteSpec 门对其倒置（豁免 + 缺省墙钟 5 分钟，
   # 见 types.RoleDefinition.SpecExempt 与 dispatchOne 兜底）。不进热驻池（domain-only 硬过滤天然排除）。

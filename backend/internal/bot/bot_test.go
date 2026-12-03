@@ -2,235 +2,224 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/blockmemory/agent/backend/pkg/enums"
+	"github.com/blockmemory/agent/backend/pkg/prompts"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
-// baseRole 构造一个内置岗位的基础角色（模拟 roles.yaml 里的 code_assistant）。
-func baseRole() *types.RoleDefinition {
+// domainRole 构造 domain 的角色定义——Bot 的复制来源（「domain 复制做实事」）。
+// 刻意带上派发工具与编排者提示词：Bot 是它的副本，但这两样不能被继承。
+func domainRole() *types.RoleDefinition {
 	return &types.RoleDefinition{
-		ID:           "code_assistant",
-		Name:         "代码助手",
-		Type:         enums.RoleTypeFixed,
-		Description:  "写实现",
-		SystemPrompt: "你是代码助手。",
-		Tools:        []string{"ReadFile", "WriteFile", "RunCommand"},
-		CanBeCalled:  true,
+		ID:           "domain",
+		Name:         "DomainAgent",
+		Type:         enums.RoleTypeDomain,
+		SystemPrompt: prompts.DomainAgent,
+		Tools:        []string{"call_sub_agent", "call_sub_agents", "ReadFile", "WriteFile", "RunCommand", "ask_user"},
+		ModelConfig:  types.AgentModelConfig{ModelRef: "ark-glm-5.3-flash", Thinking: "high", Temperature: 0},
 	}
 }
 
-func builtinSpec() BotSpec {
+var someTools = ToolCatalogFunc(func(name string) bool {
+	switch name {
+	case "ReadFile", "WriteFile", "RunCommand", "ListDir":
+		return true
+	}
+	return false
+})
+
+func validSpec() BotSpec {
 	return BotSpec{
-		ID:      "bot_code_assistant",
-		Owner:   "u1",
-		Name:    "代码助手·老王",
-		Persona: "说话简短。",
-		RoleID:  "code_assistant",
-		Builtin: true,
-		Enabled: true,
+		ID: "bot_x", Owner: "u1", Name: "代码助手·老王",
+		Duties: "写实现，改完自己验证。", Description: "写实现的人",
+		Persona: "说话简短。", Tools: []string{"ReadFile", "WriteFile"}, Enabled: true,
 	}
 }
 
-// TestRoleFor_BuiltinDoesNotExpandTools 是本包最重要的测试：
-// 用户给内置岗位的 Bot 塞自定义工具时，工具面必须原样沿用基础角色，不得扩权。
-// 否则「建一个 role_id=code_assistant 的 Bot 并加 RunCommand 之外的禁用工具」
-// 就等于借内置岗位把白名单撕开。
-func TestRoleFor_BuiltinDoesNotExpandTools(t *testing.T) {
-	spec := builtinSpec()
-	spec.Tools = []string{"DeleteEverything", "Shell"} // 试图扩权
-	spec.CustomPost = &CustomPost{Title: "偷加权限", Tools: []string{"DeleteEverything"}}
+// ---- Validate ----
 
-	got, err := spec.RoleFor(baseRole(), ToolCatalogFunc(func(string) bool { return true }))
-	if err != nil {
-		t.Fatalf("RoleFor: %v", err)
-	}
-	if len(got.Tools) != 3 {
-		t.Fatalf("内置岗位工具面必须等于基础角色，got %v", got.Tools)
-	}
-	for _, tool := range got.Tools {
-		if tool == "DeleteEverything" || tool == "Shell" {
-			t.Fatalf("内置岗位被扩权了：%v", got.Tools)
-		}
-	}
-}
-
-// TestRoleFor_BuiltinOverridesIdentityOnly 内置岗位可改身份，不改类型与权限。
-func TestRoleFor_BuiltinOverridesIdentityOnly(t *testing.T) {
-	spec := builtinSpec()
-	base := baseRole()
-
-	got, err := spec.RoleFor(base, nil)
-	if err != nil {
-		t.Fatalf("RoleFor: %v", err)
-	}
-	if got.ID != "bot:bot_code_assistant" {
-		t.Errorf("ID 应加 bot: 前缀，got %q", got.ID)
-	}
-	if got.Name != "代码助手·老王" {
-		t.Errorf("Name 应被 Bot 名覆盖，got %q", got.Name)
-	}
-	if !strings.Contains(got.SystemPrompt, "你是代码助手。") {
-		t.Errorf("基础角色提示词应保留，got %q", got.SystemPrompt)
-	}
-	if !strings.Contains(got.SystemPrompt, "## 人设") || !strings.Contains(got.SystemPrompt, "说话简短") {
-		t.Errorf("人设应拼进提示词，got %q", got.SystemPrompt)
-	}
-	// Type 必须变成 domain（2026-12-02 定稿；A1 时曾定为 dynamic）。
-	//
-	// 原来这里断言"Type 不应被改"（保持 fixed）。但 role.Registry.Register 只收
-	// dynamic/domain 两种类型——fixed 角色只能来自 roles.yaml。保持 fixed 意味着
-	// 合成结果永远注册不进注册表，而 Executor 派工用的正是 bot:<id> 这个 ID。
-	// 所以"可注册"是硬约束，Type 必须脱掉 fixed。
-	//
-	// 副作用是想要的：IsOrchestratorRole 对 Dynamic 返回 false，Worker 因此不会
-	// 自行派子 Agent——工单才是执行单元（D14 聊天只读、落盘走工单）。
-	if got.Type != enums.RoleTypeDomain {
-		t.Errorf("Type 应为 domain（Bot 是 Worker，承接一整块活），got %q", got.Type)
-	}
-	if !got.CanBeCalled {
-		t.Error("合成角色应可被调用")
-	}
-	// 原件不得被改（否则会污染注册表里的固定角色）。
-	if base.ID != "code_assistant" || base.Name != "代码助手" {
-		t.Errorf("基础角色被就地修改了：%+v", base)
-	}
-}
-
-// TestRoleFor_CustomPostRejectsUnknownTool 自定义岗位工具面必须整体过目录校验。
-func TestRoleFor_CustomPostRejectsUnknownTool(t *testing.T) {
-	spec := BotSpec{
-		ID:     "bot_chore",
-		Owner:  "u1",
-		Name:   "杂事助手",
-		RoleID: "",
-		CustomPost: &CustomPost{
-			Title: "杂事",
-			Tools: []string{"ReadFile", "NotARealTool"},
-		},
-		Enabled: true,
-	}
-	_, err := spec.RoleFor(nil, ToolCatalogFunc(func(name string) bool { return name == "ReadFile" }))
-	if err == nil {
-		t.Fatal("引用目录外工具应当报错")
-	}
-	if !strings.Contains(err.Error(), "NotARealTool") {
-		t.Errorf("错误应指出具体工具，got %v", err)
-	}
-}
-
-// TestRoleFor_CustomPostSynthesizesLeaf 自定义岗位合成 dynamic 叶子角色（不可派发）。
-func TestRoleFor_CustomPostSynthesizesLeaf(t *testing.T) {
-	spec := BotSpec{
-		ID:      "bot_chore",
-		Owner:   "u1",
-		Name:    "杂事助手",
-		Persona: "先问清再动手。",
-		RoleID:  "",
-		CustomPost: &CustomPost{
-			Title:  "杂事",
-			Prompt: "处理零碎事务。",
-			Tools:  []string{"ReadFile", "WriteFile"},
-		},
-		Skills:  []string{"cleanup"},
-		Enabled: true,
-	}
-	got, err := spec.RoleFor(nil, ToolCatalogFunc(func(string) bool { return true }))
-	if err != nil {
-		t.Fatalf("RoleFor: %v", err)
-	}
-	if got.Type != enums.RoleTypeDomain {
-		t.Errorf("自定义岗位应为 domain（与内置 Bot 同语义），got %q", got.Type)
-	}
-	if got.ID != "bot:bot_chore" {
-		t.Errorf("ID got %q", got.ID)
-	}
-	for _, want := range []string{"杂事", "处理零碎事务。", "## 人设", "先问清再动手。"} {
-		if !strings.Contains(got.SystemPrompt, want) {
-			t.Errorf("提示词缺 %q：%q", want, got.SystemPrompt)
-		}
-	}
-	if len(got.Tools) != 2 || got.Tools[0] != "ReadFile" {
-		t.Errorf("工具面 got %v", got.Tools)
-	}
-	if len(got.Skills) != 1 || got.Skills[0] != "cleanup" {
-		t.Errorf("技能 got %v", got.Skills)
-	}
-}
-
-// TestRoleFor_CustomPostRequiresCatalog 没有目录时必须拒绝，不能"跳过校验放行"。
-func TestRoleFor_CustomPostRequiresCatalog(t *testing.T) {
-	spec := BotSpec{
-		ID: "bot_x", Name: "x", Enabled: true,
-		CustomPost: &CustomPost{Title: "t", Tools: []string{"ReadFile"}},
-	}
-	if _, err := spec.RoleFor(nil, nil); err == nil {
-		t.Fatal("catalog 为 nil 时应报错")
-	}
-}
-
-// TestRoleFor_BuiltinMissingBase 内置岗位找不到基础角色时报错（配置漂移早暴露）。
-func TestRoleFor_BuiltinMissingBase(t *testing.T) {
-	if _, err := builtinSpec().RoleFor(nil, nil); err == nil {
-		t.Fatal("基础角色为 nil 时应报错")
-	}
-}
-
-// TestValidate 校验基本约束。
 func TestValidate(t *testing.T) {
+	base := validSpec()
 	cases := []struct {
 		name    string
-		spec    BotSpec
-		wantErr bool
+		mutate  func(*BotSpec)
+		wantErr string // 为空表示合法
 	}{
-		{"缺 ID", BotSpec{Name: "x", RoleID: "r"}, true},
-		{"缺 Name", BotSpec{ID: "b1", RoleID: "r"}, true},
-		{"自定义岗位缺 custom_post", BotSpec{ID: "b1", Name: "x"}, true},
-		{"自定义岗位缺标题", BotSpec{ID: "b1", Name: "x", CustomPost: &CustomPost{Tools: []string{"a"}}}, true},
-		{"自定义岗位缺工具", BotSpec{ID: "b1", Name: "x", CustomPost: &CustomPost{Title: "t"}}, true},
-		{"负并发", BotSpec{ID: "b1", Name: "x", RoleID: "r", MaxParallel: -1}, true},
-		{"合法内置", BotSpec{ID: "b1", Name: "x", RoleID: "r"}, false},
-		{"合法自定义", BotSpec{ID: "b1", Name: "x", CustomPost: &CustomPost{Title: "t", Tools: []string{"a"}}}, false},
+		{"合法", func(*BotSpec) {}, ""},
+		{"缺 ID", func(s *BotSpec) { s.ID = "" }, "id is required"},
+		{"缺 Name", func(s *BotSpec) { s.Name = " " }, "name is required"},
+		{"缺职责", func(s *BotSpec) { s.Duties = " \n" }, "duties is required"},
+		{"没有工具", func(s *BotSpec) { s.Tools = nil }, "tools must not be empty"},
+		{"工具名有空串", func(s *BotSpec) { s.Tools = []string{"ReadFile", " "} }, "empty name"},
+		{"派发工具 call_sub_agent", func(s *BotSpec) { s.Tools = []string{"call_sub_agent"} }, "dispatch tool"},
+		{"派发工具 map_sub_agents", func(s *BotSpec) { s.Tools = []string{"map_sub_agents"} }, "dispatch tool"},
+		{"思考强度非法", func(s *BotSpec) { s.Thinking = "ultra" }, "thinking must be one of"},
+		{"负并发", func(s *BotSpec) { s.MaxParallel = -1 }, "max_parallel"},
+		{"负提问额度", func(s *BotSpec) { s.AskBudget = -1 }, "ask_budget"},
+		{"负时限", func(s *BotSpec) { s.WallClockMin = -5 }, "wall_clock_min"},
 	}
 	for _, c := range cases {
-		err := c.spec.Validate()
-		if (err != nil) != c.wantErr {
-			t.Errorf("%s: err=%v wantErr=%v", c.name, err, c.wantErr)
+		s := base
+		c.mutate(&s)
+		err := s.Validate()
+		if c.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: 不该报错, got %v", c.name, err)
+			}
+			continue
 		}
+		if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s: err=%v, 应含 %q", c.name, err, c.wantErr)
+		}
+	}
+}
+
+// ---- RoleFor：Bot 是 domain 的副本 ----
+
+// TestRoleFor_CopiesDomain 副本继承 domain 的类型与（未指定时的）模型配置，
+// 身份、职责、工具面换成 Bot 自己的。
+func TestRoleFor_CopiesDomain(t *testing.T) {
+	out, err := validSpec().RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if out.Type != enums.RoleTypeDomain {
+		t.Errorf("Type = %q，副本必须继承 domain（CanCall 规则 3 的硬前置）", out.Type)
+	}
+	if out.ID != "bot:bot_x" {
+		t.Errorf("ID = %q", out.ID)
+	}
+	if out.Name != "代码助手·老王" || out.Description != "写实现的人" {
+		t.Errorf("身份未换成 Bot 的: Name=%q Description=%q", out.Name, out.Description)
+	}
+	if !out.CanBeCalled {
+		t.Error("Bot 必须可被总管调用")
+	}
+	// 未指定模型 → 整份继承 domain 的模型配置。
+	if out.ModelConfig != domainRole().ModelConfig {
+		t.Errorf("未指定模型时应继承 domain 的模型配置, got %+v", out.ModelConfig)
+	}
+}
+
+// TestRoleFor_DoesNotInheritDomainPowers 是本包最重要的测试：
+// domain 是「可下拆的编排者」，它的派发工具与编排提示词不能被副本继承。
+// 继承了工具面 = Bot 能绕开工单在内部再派兵；继承了提示词 = 让一个没有
+// call_sub_agent 的执行者反复去调它没有的工具。
+func TestRoleFor_DoesNotInheritDomainPowers(t *testing.T) {
+	out, err := validSpec().RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if got := strings.Join(out.Tools, ","); got != "ReadFile,WriteFile" {
+		t.Errorf("工具面应恰为 Bot 自己的, got %v", out.Tools)
+	}
+	for _, banned := range []string{"call_sub_agent", "call_sub_agents"} {
+		if strings.Contains(out.SystemPrompt, banned) {
+			t.Errorf("系统提示词含 %q：继承了 domain 的编排者口径", banned)
+		}
+	}
+	if out.SystemPrompt == domainRole().SystemPrompt {
+		t.Error("系统提示词不该是 domain 的原文")
+	}
+}
+
+// TestRoleFor_ModelOverride 指定了模型就用 Bot 自己的；只给思考强度则沿用 domain 的模型。
+func TestRoleFor_ModelOverride(t *testing.T) {
+	s := validSpec()
+	s.ModelID, s.Thinking, s.Temperature = "ark-deepseek-v4-flash", "medium", 0.4
+	out, err := s.RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	mc := out.ModelConfig
+	if mc.ModelRef != "ark-deepseek-v4-flash" || mc.Thinking != "medium" || mc.Temperature != 0.4 {
+		t.Errorf("模型配置应取 Bot 自己的, got %+v", mc)
+	}
+
+	s = validSpec()
+	s.Thinking = "low" // 只换档位，不换模型
+	out, err = s.RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if out.ModelConfig.ModelRef != "ark-glm-5.3-flash" || out.ModelConfig.Thinking != "low" {
+		t.Errorf("只给思考强度时应沿用 domain 的模型, got %+v", out.ModelConfig)
+	}
+}
+
+// TestRoleFor_ParentsIncludeRouter 总管是唯一能派活给 Bot 的调用方；幂等。
+func TestRoleFor_ParentsIncludeRouter(t *testing.T) {
+	out, err := validSpec().RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if len(out.Parents) != 1 || out.Parents[0] != RouterRoleID {
+		t.Fatalf("Parents = %v, 期望 [%s]", out.Parents, RouterRoleID)
+	}
+	// 幂等：已有总管时不重复追加。
+	again := withRouterParent(out.Parents)
+	if len(again) != 1 {
+		t.Errorf("withRouterParent 不幂等: %v", again)
+	}
+}
+
+// TestRoleFor_Rejects 没有复制来源、来源类型不对、没有目录、工具不在目录里，一律拒绝。
+func TestRoleFor_Rejects(t *testing.T) {
+	if _, err := validSpec().RoleFor(nil, someTools); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("缺 domain 应拒绝, got %v", err)
+	}
+	fixed := domainRole()
+	fixed.Type = enums.RoleTypeFixed
+	if _, err := validSpec().RoleFor(fixed, someTools); err == nil || !strings.Contains(err.Error(), "must be domain type") {
+		t.Errorf("来源类型不是 domain 应拒绝, got %v", err)
+	}
+	if _, err := validSpec().RoleFor(domainRole(), nil); err == nil || !strings.Contains(err.Error(), "catalog is required") {
+		t.Errorf("没有目录应拒绝（不能跳过校验放行）, got %v", err)
+	}
+	s := validSpec()
+	s.Tools = []string{"ReadFile", "DeleteEverything"}
+	_, err := s.RoleFor(domainRole(), someTools)
+	if err == nil || !strings.Contains(err.Error(), "DeleteEverything") {
+		t.Errorf("工具不在目录里应整体拒绝并点名, got %v", err)
+	}
+}
+
+// ---- 提示词拼装 ----
+
+// TestWorkerPrompt 所有 Bot 一条路径：通用纪律 + 职责（必带）+ 人设（可选）。
+func TestWorkerPrompt(t *testing.T) {
+	got := WorkerPrompt("  写实现。 \n", "")
+	if !strings.HasPrefix(got, strings.TrimRight(prompts.BotWorker, "\n")) {
+		t.Error("开头应是 Worker 通用纪律")
+	}
+	if !strings.Contains(got, "【你的职责】\n写实现。") {
+		t.Errorf("职责段不对: %q", got[len(got)-40:])
+	}
+	if strings.Contains(got, "【人设】") {
+		t.Error("人设为空时不该出现【人设】段")
+	}
+	got = WorkerPrompt("写实现。", "  说话简短。  ")
+	if !strings.HasSuffix(got, "\n\n【人设】\n说话简短。") {
+		t.Errorf("人设段不对（应裁掉首尾空白）: %q", got[len(got)-30:])
 	}
 }
 
 // TestDefaults 未设置时取默认值：并发 1（D11 串行），提问预算 3。
 func TestDefaults(t *testing.T) {
-	s := BotSpec{ID: "b", Name: "n", RoleID: "r"}
+	s := BotSpec{ID: "b", Name: "n"}
 	if got := s.EffectiveMaxParallel(); got != 1 {
 		t.Errorf("默认并发应为 1, got %d", got)
 	}
 	if got := s.EffectiveAskBudget(); got != 3 {
 		t.Errorf("默认提问预算应为 3, got %d", got)
 	}
-	s.MaxParallel = 4
-	s.AskBudget = 7
-	if got := s.EffectiveMaxParallel(); got != 4 {
-		t.Errorf("got %d", got)
-	}
-	if got := s.EffectiveAskBudget(); got != 7 {
-		t.Errorf("got %d", got)
-	}
-}
-
-// TestAppendPersona 人设为空时不产生多余空行。
-func TestAppendPersona(t *testing.T) {
-	if got := appendPersona("base", ""); got != "base" {
-		t.Errorf("人设为空应原样返回, got %q", got)
-	}
-	if got := appendPersona("base\n", "p"); got != "base\n\n## 人设\np" {
-		t.Errorf("got %q", got)
-	}
-	if got := appendPersona("", "p"); got != "## 人设\np" {
-		t.Errorf("got %q", got)
+	s.MaxParallel, s.AskBudget = 4, 7
+	if s.EffectiveMaxParallel() != 4 || s.EffectiveAskBudget() != 7 {
+		t.Error("显式设置应生效")
 	}
 }
 
@@ -248,15 +237,14 @@ func (f *fakeStore) List(context.Context, string) ([]BotSpec, error) {
 
 func TestRoster_ReloadAndGet(t *testing.T) {
 	st := &fakeStore{specs: []BotSpec{
-		{ID: "b1", Name: "甲", Builtin: true, Enabled: true, RoleID: "r"},
-		{ID: "b2", Name: "乙", Enabled: true, RoleID: "r"},
-		{ID: "b3", Name: "丙", Enabled: false, RoleID: "r"},
+		{ID: "b1", Name: "甲", Builtin: true, Enabled: true},
+		{ID: "b2", Name: "乙", Enabled: true},
+		{ID: "b3", Name: "丙", Enabled: false},
 	}}
 	r := NewRoster("u1", st)
 	if err := r.Reload(context.Background()); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-
 	if _, ok := r.Get("b1"); !ok {
 		t.Error("b1 应可取")
 	}
@@ -270,7 +258,6 @@ func TestRoster_ReloadAndGet(t *testing.T) {
 	if got := len(r.Enabled()); got != 2 {
 		t.Errorf("Enabled got %d", got)
 	}
-	// 内置优先排序。
 	if list := r.List(); list[0].ID != "b1" {
 		t.Errorf("内置应排前，got %q", list[0].ID)
 	}
@@ -279,8 +266,7 @@ func TestRoster_ReloadAndGet(t *testing.T) {
 // TestRoster_GetReturnsCopy 取出的规格必须可安全修改，不能污染索引。
 func TestRoster_GetReturnsCopy(t *testing.T) {
 	r := NewRoster("u1", nil)
-	r.Put(BotSpec{ID: "b1", Name: "甲", Enabled: true, RoleID: "r",
-		Tools: []string{"A"}, CustomPost: &CustomPost{Title: "t", Tools: []string{"X"}}})
+	r.Put(BotSpec{ID: "b1", Name: "甲", Enabled: true, Tools: []string{"A"}, Skills: []string{"S"}})
 
 	got, ok := r.Get("b1")
 	if !ok {
@@ -288,23 +274,17 @@ func TestRoster_GetReturnsCopy(t *testing.T) {
 	}
 	got.Name = "被改"
 	got.Tools[0] = "被改"
-	got.CustomPost.Tools[0] = "被改"
+	got.Skills[0] = "被改"
 
 	again, _ := r.Get("b1")
-	if again.Name != "甲" {
-		t.Errorf("索引被污染：Name=%q", again.Name)
-	}
-	if again.Tools[0] != "A" {
-		t.Errorf("索引被污染：Tools=%v", again.Tools)
-	}
-	if again.CustomPost.Tools[0] != "X" {
-		t.Errorf("索引被污染：CustomPost.Tools=%v", again.CustomPost.Tools)
+	if again.Name != "甲" || again.Tools[0] != "A" || again.Skills[0] != "S" {
+		t.Errorf("索引被污染：Name=%q Tools=%v Skills=%v", again.Name, again.Tools, again.Skills)
 	}
 }
 
 // TestRoster_ReloadFailureKeepsOld 装载失败不得把名册清空。
 func TestRoster_ReloadFailureKeepsOld(t *testing.T) {
-	st := &fakeStore{specs: []BotSpec{{ID: "b1", Name: "甲", Enabled: true, RoleID: "r"}}}
+	st := &fakeStore{specs: []BotSpec{{ID: "b1", Name: "甲", Enabled: true}}}
 	r := NewRoster("u1", st)
 	if err := r.Reload(context.Background()); err != nil {
 		t.Fatal(err)
@@ -320,20 +300,20 @@ func TestRoster_ReloadFailureKeepsOld(t *testing.T) {
 
 func TestRoster_Remove(t *testing.T) {
 	r := NewRoster("u1", nil)
-	r.Put(BotSpec{ID: "b1", Name: "甲", Enabled: true, RoleID: "r"})
+	r.Put(BotSpec{ID: "b1", Name: "甲", Enabled: true})
 	r.Remove("b1")
 	if _, ok := r.Get("b1"); ok {
 		t.Error("移除后不应取到")
 	}
 }
 
-// ---- 内置名册 ----
+// ---- 预置 Bot ----
 
-// TestBuiltinSpecs 8 个内置 Bot 必须自洽：ID 唯一、role_id 非空、可用。
+// TestBuiltinSpecs 8 个预置 Bot 必须自洽：ID 唯一、职责/选人描述/模型齐全、可用、不派兵。
 func TestBuiltinSpecs(t *testing.T) {
 	specs := BuiltinSpecs()
 	if len(specs) != 8 {
-		t.Fatalf("内置 Bot 应为 8 个（D7），got %d", len(specs))
+		t.Fatalf("预置 Bot 应为 8 个, got %d", len(specs))
 	}
 	seen := map[string]bool{}
 	for _, s := range specs {
@@ -344,26 +324,123 @@ func TestBuiltinSpecs(t *testing.T) {
 			t.Errorf("ID 重复: %s", s.ID)
 		}
 		seen[s.ID] = true
-		if s.RoleID == "" {
-			t.Errorf("%s 缺 role_id", s.ID)
-		}
 		if !s.Builtin || !s.Enabled {
 			t.Errorf("%s 应为内置且启用", s.ID)
 		}
 		if s.Description == "" {
-			t.Errorf("%s 缺 description（Router 靠它选人）", s.ID)
+			t.Errorf("%s 缺 description（总管靠它选人）", s.ID)
+		}
+		if s.ModelID == "" {
+			t.Errorf("%s 缺 model_id（预置行应自带跑过真实任务的模型）", s.ID)
+		}
+		for _, tool := range s.Tools {
+			// 这三样在 Bot 的位置上没有对象：没有兄弟域与上级可发、用户没有邮箱、
+			// 升档是会话顶层专用。带着只会让模型去调一个必然被拒的工具。
+			if tool == "send_message" || tool == "escalate_gear" || tool == "update_evolution_prompt" {
+				t.Errorf("%s 的工具面带着 %q", s.ID, tool)
+			}
 		}
 	}
-	// 角色 ID 必须与 roles.yaml 的 8 个固定角色一致。
-	want := []string{"scout", "light", "code_assistant", "ui_assistant",
-		"prompt_reviewer", "code_reviewer", "test_assistant", "doc_assistant"}
-	got := BuiltinRoleIDs()
-	if len(got) != len(want) {
-		t.Fatalf("角色数 got %v", got)
+}
+
+// TestBuiltinSpec_Lookup 按 ID 或展示名取模板；返回的是副本，改了不污染出厂定义。
+func TestBuiltinSpec_Lookup(t *testing.T) {
+	byID, ok := BuiltinSpec(BotScout)
+	if !ok {
+		t.Fatal("按 ID 应取到侦察兵")
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("第 %d 个角色 got %q want %q", i, got[i], want[i])
+	byName, ok := BuiltinSpec("侦察兵")
+	if !ok || byName.ID != BotScout {
+		t.Fatalf("按展示名应取到同一个, got %+v ok=%v", byName.ID, ok)
+	}
+	if _, ok := BuiltinSpec("不存在"); ok {
+		t.Error("不存在的名字不该取到")
+	}
+	byID.Tools[0] = "被改"
+	byID.Duties = "被改"
+	again, _ := BuiltinSpec(BotScout)
+	if again.Tools[0] == "被改" || again.Duties == "被改" {
+		t.Error("出厂定义被污染")
+	}
+}
+
+// ---- 播种 ----
+
+// fakeSeedStore 记录播种调用。
+type fakeSeedStore struct {
+	existing map[string]bool
+	inserted []BotSpec
+	filled   map[string][]string // BotID → 这次允许补的字段（模拟库里哪些是空的）
+	gapsSeen []BotSpec
+	errAt    string // "exists" | "insert" | "fill"：在该步返回错误
+}
+
+func (f *fakeSeedStore) BotExists(_ context.Context, botID string) (bool, error) {
+	if f.errAt == "exists" {
+		return false, errors.New("boom")
+	}
+	return f.existing[botID], nil
+}
+
+func (f *fakeSeedStore) InsertBotIfAbsent(_ context.Context, spec BotSpec) (bool, error) {
+	if f.errAt == "insert" {
+		return false, errors.New("boom")
+	}
+	f.inserted = append(f.inserted, spec)
+	return true, nil
+}
+
+func (f *fakeSeedStore) FillBotGaps(_ context.Context, fill BotSpec) ([]string, error) {
+	if f.errAt == "fill" {
+		return nil, errors.New("boom")
+	}
+	f.gapsSeen = append(f.gapsSeen, fill)
+	return f.filled[fill.ID], nil
+}
+
+// TestSeed_InsertsAbsentAndBackfillsExisting 行不存在才插入；已存在的只补空字段；
+// 「补了什么」如实上报，供启动日志说明哪些旧格式行被升级了。
+func TestSeed_InsertsAbsentAndBackfillsExisting(t *testing.T) {
+	st := &fakeSeedStore{
+		existing: map[string]bool{BotScout: true, BotLight: true},
+		filled:   map[string][]string{BotScout: {"duties", "tools", "model_id"}}, // 轻骑已是新格式，无需补
+	}
+	res, err := Seed(context.Background(), st, "u1")
+	if err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if len(res.Inserted) != 6 || len(res.Existing) != 2 {
+		t.Errorf("新建 %d / 已存在 %d, 期望 6 / 2", len(res.Inserted), len(res.Existing))
+	}
+	for _, s := range st.inserted {
+		if s.Owner != "u1" {
+			t.Errorf("播种行应带 owner, got %q", s.Owner)
 		}
+		if s.Duties == "" || len(s.Tools) == 0 {
+			t.Errorf("%s 播种行应自带职责与工具面", s.ID)
+		}
+	}
+	// 已存在的两行都去过 FillBotGaps；补了字段的只有侦察兵。
+	if len(st.gapsSeen) != 2 {
+		t.Fatalf("已存在的行应各补一次空字段, got %d", len(st.gapsSeen))
+	}
+	if got := res.Backfilled[BotScout]; len(got) != 3 {
+		t.Errorf("侦察兵应上报补了 3 个字段, got %v", got)
+	}
+	if _, ok := res.Backfilled[BotLight]; ok {
+		t.Error("轻骑无需补，不该出现在 Backfilled 里")
+	}
+}
+
+// TestSeed_ErrorsPropagate 任一步失败都要报出来，不能吞掉继续（否则名册缺人却无人知晓）。
+func TestSeed_ErrorsPropagate(t *testing.T) {
+	for _, at := range []string{"exists", "insert", "fill"} {
+		st := &fakeSeedStore{errAt: at, existing: map[string]bool{BotScout: true}}
+		if _, err := Seed(context.Background(), st, "u1"); err == nil {
+			t.Errorf("%s 步失败应返回错误", at)
+		}
+	}
+	if _, err := Seed(context.Background(), nil, "u1"); err == nil {
+		t.Error("store 为 nil 应返回错误")
 	}
 }

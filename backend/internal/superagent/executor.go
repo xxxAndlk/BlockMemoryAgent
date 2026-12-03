@@ -179,13 +179,25 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		acceptance = []string{tk.Acceptance}
 	}
 	seed := buildSeedGoal(tk.Goal, req.SeedGoal)
+	// 职责边界取 Bot 的职责（D27），不是工单标题。
+	//
+	// 两者是不同东西：标题是「这一次做什么」（每单都变），duties 是「这个人干什么、
+	// 做到什么程度、不碰什么」（不变）。内核把它注入子 Agent 头部，用来在长循环里
+	// 防角色漂移——注入一个一次性标题，跑十轮之后模型只记得那一次的话术。
+	// 没有 Bot（老路径按角色派发）时退回标题，语义与改动前一致。
+	responsibility := tk.Title
+	if spec != nil {
+		if d := strings.TrimSpace(spec.Duties); d != "" {
+			responsibility = d
+		}
+	}
 
 	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
 		SessionID: tk.SessionID,
 		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
 		TaskID: tk.ID, AttemptID: attemptID,
 		RoleID: roleID, Domain: botDisplayName(spec, tk.BotID),
-		Task: seed, Responsibility: tk.Title,
+		Task: seed, Responsibility: responsibility,
 		Mode: "execute", Acceptance: acceptance,
 		// Bot 模式四字段（本批扩展的正是它们）
 		WorkDir: tk.WorkDir, ProjectKey: tk.ProjectKey,
