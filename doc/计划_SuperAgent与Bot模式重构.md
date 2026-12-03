@@ -483,7 +483,7 @@
 | D4 | 工单落在哪 | **新建一等 `tickets` 表** | `team.LogicalTaskContract` 退为每次尝试的执行合同 |
 | D5 | 档位 fast / daily / cluster | **删除** | 并发上限、是否可开子单、是否追加验收 Bot、用哪种压缩引擎，改由总管按单决定 + 全局配置 |
 | D6 | 老版本模式 | **不保留**（用户已定） | 旧路径最后删除；回滚靠版本目录 |
-| D7 | 内置 Bot | **现有 8 个角色**（名字用现成的中文名） | 不预置杂事 Bot；需要时用自定义 Bot 做一个 |
+| D7 | 内置 Bot | **现有 8 个角色**（名字用现成的中文名） | 不预置杂事 Bot；需要时用自定义 Bot 做一个。合成后的角色类型一律 **domain**（见 D26）——8 个岗位的工具面都来自 `roles.yaml` 白名单，Bot 不扩权 |
 | D8 | 群的形态 | **多个项目群**（用户 2026-12-02 改定，取代 v0.6 的「一个整体大群」） | 群 = 项目边界；同一目录允许多群；子 Agent 折叠在父工单线程下，不另开群 |
 | D9 | 入口范围 | **每个群一条入口**（2026-12-02 改定，取代「全局一条」） | 进哪个群就已确定项目范围；顶层消息不再先判定仓库归属，只在群目录内收窄 |
 | D10 | TUI | **剔除**（用户已定） | 单独提交先做 |
@@ -492,6 +492,7 @@
 | D13 | 提问 | 少问 + 问对人 | §2.8 |
 | D14 | 聊天与干活 | **聊天上下文只读，落盘走工单** | 总管、Bot 对话上下文同一规则；代码约束 |
 | D15 | 执行面与问答面 | **群的两个面** | 稳定 Bot 名寻址；线程既是执行现场也是讨论现场 |
+| D26 | **角色类型体系**（2026-12-02 定稿） | **Router = Meta / Bot = Domain / 叶子 = Fixed** | 不是风格选择，是 `role.Registry.CanCall` 的硬前置：规则 3 写明「目标为 domain 时调用方必须是 meta」，Domain→Domain 一律拒绝（内核防同级乱派）。所以「Bot 是 domain」和「总管是 meta」绑定——写错一个，整条派工链在权限门静默失败，报错文案还是 `cannot be called by`（看着像工具面问题）。<br>• **Router（`bot_router`）**：yaml `type: meta`，12 个工单工具，零执行工具。Meta 类型同时让 `IsMetaRole` 的 ~20 处「会话顶层」判定正确（不注册 activity 心跳、不可直连、agentID==sessionID）。<br>• **Bot（`bot:<id>`）**：合成 `Type = domain`（不是 dynamic）。Bot 是「承接一整块活的 Worker」，domain 才是这个语义；dynamic 是「不可再派发」的叶子语义。<br>• **叶子助手（scout / light）**：`type: fixed`、`CanBeCalled = true`、**`Parents` 必须为空**。Parents 里写的是**字面量角色 ID**（`meta`/`domain`），不是类型——Bot 的 ID 形如 `bot:bot_code_assistant`，永远匹配不上，非空会让**任何** Bot 都派不动叶子，且静默无报错。<br>• **Bot 不派兵**：8 个内置岗位的工具面全部没有 `call_sub_agent`，由测试锁住。工单是唯一执行单元；Bot 内派兵会让工单状态机/预算/验收看不到中间层。拆活是 Router 的职责（`split_ticket` + 多张工单）。<br>• **小角色不是 Bot 的下属**：scout/light 自己也是 Bot（8 个内置名册成员），由 Router 按任务描述选中、直接开工单。Bot 之间平级，靠工单解耦 |
 | D25 | 入口 | **没有「大群」这个统一入口**（2026-12-02 用户第三次改定，取代 D1 的「唯一总体大群」） | 平时直接对总管（Router）下指令；总管按内容判定该进哪个群（已绑定工作区的群），把工单落在那个群里。群退化为**工作区边界 + 工单归属 + 成员范围**，不再是「必须先进入的页面/会话」。判定顺序（代码实现，不靠模型自由发挥）：① 工单明确给了 `group_id` 就用它；② 否则按工作目录找已绑定该目录的群（`bot_groups.work_dir`）；③ 都没有 → 问用户一次（选已有目录）或建议建群。不猜、不自动建群、不自动 `mkdir` |
 | D16 | 存量会话 | **直接清除，不留**（用户已定） | 保留工作目录、画像、记忆、技能；旧会话里的决定不导出不迁移 |
 | D17 | `.bma` | **整个不进 git**（用户已定） | `.gitignore` 改为任意层级 |
@@ -512,8 +513,8 @@
 | Super-agent 概念 | BMA 现状 | 目标落点 | 阶段 |
 |---|---|---|---|
 | 群（v0.6 无此概念，2026-12-02 新增） | 无 | `bot_groups` / `bot_group_members` + `server/groups.go`；派工边界 `TicketToolDeps.IsGroupMember` | P1 / P2（后端已落地；界面未建） |
-| Router | 无（meta / domain 自己干活） | 新角色 `bot_router`（`config/roles.yaml`；提示词 `pkg/prompts.BotRouter`）+ `internal/superagent/router.go` | P2（角色、工具面、提示词已落地；运行时未建） |
-| Worker | `call_sub_agent` 子 Agent（匿名、临时） | Bot 执行的工单尝试 | P1/P2 |
+| Router | 无（meta / domain 自己干活） | 新角色 `bot_router`（`config/roles.yaml`，**`type: meta`**；提示词 `pkg/prompts.BotRouter`）+ `internal/superagent/router.go` | P2（角色、工具面、提示词已落地；运行时未建） |
+| Worker | `call_sub_agent` 子 Agent（匿名、临时） | Bot 执行的工单尝试；合成角色 **`type: domain`**（`bot:<id>`） | P1/P2 |
 | Ticket | `board` 任务 + `subagent/task_ledger.go` + `team.LogicalTaskContract`（均挂一次会话） | `internal/ticket`：一等持久对象、带 owner、唯一状态写入者 | P2 |
 | backlog | 无 | `tickets.status ∈ {backlog, ready}` + 并发闸 + 预算闸 + 每 Bot 并发上限 | P2 |
 | goal / priority | 决策账本、验收标准锚 | 工单引用原文；工单级预算与截止 | P2 |

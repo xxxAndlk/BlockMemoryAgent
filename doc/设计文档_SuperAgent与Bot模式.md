@@ -88,14 +88,36 @@ type Store interface {
 **`RoleFor()` 是关键接缝**：把 `BotSpec` 变成 `types.RoleDefinition`。
 
 ```go
-// RoleFor 合成运行时角色定义。内置岗位直接映射；自定义岗位合成 type=dynamic 的叶子角色。
-// 返回的角色由 Registry.Register 注册（ID = "bot:" + bot.ID，避免与固定角色撞名）。
-func (s BotSpec) RoleFor() (*types.RoleDefinition, error)
+// RoleFor 合成运行时角色定义（内置与自定义岗位一律 type=domain）。
+// 返回的角色由 Registry.Register 注册（ID = RuntimeRoleID() = "bot:" + bot.ID，
+// 避免与固定角色撞名）。
+func (s BotSpec) RoleFor(base *types.RoleDefinition, catalog ToolCatalog) (*types.RoleDefinition, error)
 ```
 
-- 内置岗位（`RoleID != ""`）：直接返回 `registry.Get(RoleID)` 的副本，仅覆盖 `Name` 与 `SystemPrompt`（拼人设），**不覆盖工具面**——工具面仍由原角色的白名单决定，避免自定义 Bot 借内置岗位提权。
-- 自定义岗位（`RoleID == ""`）：合成 `Type: dynamic`、`CanBeCalled: true`、`Tools: CustomPost.Tools`。工具面**必须**再做一次目录校验（`/api/bots/catalog` 提供的集合），不在目录里的直接拒注册。
-- **总管角色例外**：`superagent_router` 以 `Type: domain` 注册（Phase 1 已放开），因此具备派发权。
+- 内置岗位（`RoleID != ""`）：直接返回 `registry.Get(RoleID)` 的副本，仅覆盖 `Name`、`SystemPrompt`（拼人设）与 `Type`，**不覆盖工具面**——工具面仍由原角色的白名单决定，避免自定义 Bot 借内置岗位提权。
+- 自定义岗位（`RoleID == ""`）：合成 `Type: domain`、`CanBeCalled: true`、`Tools: CustomPost.Tools`。工具面**必须**再做一次目录校验（`/api/bots/catalog` 提供的集合），不在目录里的直接拒注册。
+- **`Type` 必须改成 `domain`**：`role.Registry.Register` 只收 dynamic/domain（固定角色只能来自 yaml），值拷贝会把 `fixed` 带过来；而 `dynamic` 是「不可再派发」的叶子语义，与 Bot 的位置不符。见 §2.1.1。
+- **`Parents` 追加 `bot_router`**：基础角色声明的是 `[meta, domain]`，里面没有总管；`CanCall` 规则 4 要求「目标 Parents 非空时调用方必须在其中」，照抄会让总管派工在权限门被拒。
+
+#### 2.1.1 角色类型体系（2026-12-02 定稿，D26）
+
+三层，类型的选取由 `role.Registry.CanCall` 的硬规则决定，不是风格偏好：
+
+| 层 | 角色 ID | 类型 | 工具面 | 关键约束 |
+|---|---|---|---|---|
+| 总管 | `bot_router`（yaml 固定角色） | **meta** | 12 个工单/消息工具，零执行 | `can_be_called: false`；`IsMetaRole` 为真，因此享受「会话顶层」语义（不注册 activity 心跳、不可直连、agentID==sessionID） |
+| Bot | `bot:<id>`（运行时合成） | **domain** | 内置岗位取 yaml 白名单；自定义岗位取 `custom_post.tools`（逐个过目录） | `Parents` 含 `bot_router`；**工具面不含 `call_sub_agent`**（测试锁住） |
+| 叶子 | `scout` / `light`（yaml 固定角色） | **fixed** | 5 / 13 个只读或轻量工具 | `CanBeCalled: true`；**`Parents` 必须为空** |
+
+**为什么总管必须是 meta**：`CanCall` 规则 3 —— 「目标为 domain 时调用方必须是 meta」，`Domain→Domain` 一律拒绝。Bot 是 domain，所以总管只能是 meta。写 `fixed` 或 `domain` 都会让派工在权限门被拒，报错文案是 `cannot be called by`，极易误判成工具面问题。
+
+**为什么 Bot 是 domain 而不是 dynamic**：两者都能过 `Register`，但 `dynamic` 的语义是「不可再派发」的叶子。Bot 承接的是一整块活，位置在 Router 之下、叶子之上，只有 domain 与这个位置相符。这也让 `IsDomainRole` 的判定（注入兄弟名册、失败不自动重试、不注册 leaf 心跳）落在正确的地方。
+
+**为什么叶子 Parents 必须为空**：`Parents` 里写的是**字面量角色 ID**（`meta` / `domain`），不是类型。Bot 的 ID 形如 `bot:bot_code_assistant`，永远匹配不上这两项——非空配置会让**任何** Bot 都派不动叶子，而且没有任何报错，只是派工被静默拒绝。原配置 `[meta, domain]` 正是这个缺陷。
+
+**Bot 不派兵**：8 个内置岗位的工具面全部不含 `call_sub_agent` / `call_sub_agents`，由 `TestBotToolFace_NoDispatchTools` 锁住。工单是唯一执行单元；Bot 内派兵会让工单状态机、`spent_estimate` 预算与验收都看不到中间层。拆活是 Router 的职责（`split_ticket` + 多张工单）。
+
+**小角色的定位**：`scout` / `light` **自己也是 Bot**（8 个内置名册成员），由 Router 按任务描述选中、直接开工单——不是「Bot 的下属」。Bot 之间平级，靠工单解耦，不靠调用链。它们同时保留 `CanBeCalled`，因此任何编排者都能把它们作为子 Agent 调起做快速摸底；`Parents` 为空正是为此。
 
 ### 2.2 `internal/ticket`
 

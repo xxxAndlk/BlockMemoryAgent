@@ -110,23 +110,32 @@ A3 的实现二选一，做的时候定：① 对总管所在的会话强制按�
 
 用**真** `Dispatcher` 从总管的工具上下文走一遍 `assign_ticket`。读代码已能看出**三处预计**会被拦。它们都是推断，没有实跑证据——所以第一件事是跑，而不是修。
 
-> **A 批次之后的更新（2026-12-02）**：第 1 处（`bot:*` 未注册）与第 3 处（`Parents` 无总管）
-> 已由 A1 修掉，并有测试覆盖。**B0 现在主要验第 2 处**（调用方类型）。如果 A1 之后一次就通，
-> 那说明剩下的是纯验证，半天足够。
+> **2026-12-02 更新**：三处全部解决，**B0 现在只剩实跑验证**（半天足够）。
+>
+> 第 1 处（`bot:*` 未注册）与第 3 处（`Parents` 无总管）由 A1 修掉。
+> 第 2 处（调用方类型）由 D26 定稿解决——但**取值与原计划相反**：
+> 方案丙原本写「把 `bot_router` 的 type 改成 `domain`」，实际必须是 **`meta`**。
+> 原因：`CanCall` 规则 3 是「目标为 domain 时调用方必须是 meta」，`Domain→Domain`
+> 一律拒绝；Bot 定为 domain 之后，总管写 domain 仍然过不了权限门。
+> 所以 D26 的三层是 **Router=meta / Bot=domain / 叶子=fixed**，三者互相绑定，
+> 不是各自独立的风格选择。
 
 | # | 预计拦点 | 依据 |
 |---|---|---|
 | 1 | ~~**`bot:*` 角色没注册**~~ | **已由 A1 解决**（`registerBotRoles` + 测试） |
-| 2 | **调用方类型过不了 `CanCall`** | `DispatchBoundTask` 最终走 `dispatchOne`，后者用 `CanCall(父角色, 目标角色)` 校验；`CanCall` 规则 1 要求调用方是 Meta 或 Domain。总管是 `fixed`（yaml）/ `dynamic`（`RouterDefinition()`），两种都过不了，预计报 `role … cannot be called by …` |
+| 2 | ~~**调用方类型过不了 `CanCall`**~~ | **已由 D26 解决**：`roles.yaml` 的 `bot_router` 改为 `type: meta`。规则 1 要求调用方是 Meta/Domain（原 `fixed` 过不了），规则 3 要求 domain 目标的调用方是 meta（所以 `domain` 也不行）。变异验证见 `TestRolesYAMLRouterRoleShape` 与 `TestBotCallChain_RealRolesYAML` |
 | 3 | ~~**目标的 `Parents` 里没有总管**~~ | **已由 A1 解决**（`withRouterParent` 追加 `bot_router`，保留原父级） |
 
 锚点：`domain/subagent/continuation.go` `DispatchBoundTask`、`dispatcher.go` `dispatchOne` 的权限门、`domain/role/registry.go` `CanCall`。
 
-第 2 点的解法，**做之前需要你点头**：
+第 2 点**已按方案丙落地**（2026-12-02），取值修正为 `meta`（不是原计划写的 `domain`）：
+零内核改动，一行 yaml + 两条测试。选 meta 的附带收益是 `IsMetaRole` 的 ~20 处
+「会话顶层」判定全部自动正确（不注册 activity 心跳、不可直连、`agentID == sessionID`），
+这正是总管的位置。下面保留原始方案对比供回溯：
 
 | 方案 | 做法 | 代价 | 评价 |
 |---|---|---|---|
-| 丙（先试） | 把 `roles.yaml` 里 `bot_router` 的 `type` 改为 `domain`。有派发权的本来就是编排者类型；总管是「不干活的编排者」，工具面里没有 `call_sub_agent`，它没法用模型自己派子 Agent，只能经开单 → 受控入口 | 零内核改动。需确认 yaml 加载器接受该取值，以及按类型判定的那些 domain 语义（墙钟、软停、中止门）作用在顶层会话上是否合适——日常档顶层本来就是 `domain` 类型，有先例；附录 C.1 也实测过 Domain 类型的总管能调固定角色 | **推荐先试**：一行配置 + 一个启动期断言 |
+| 丙（已采用） | `roles.yaml` 里 `bot_router` 的 `type` 改为 **`meta`**。总管是「不干活的编排者」，工具面 12 个工单工具、零执行、无 `call_sub_agent`，它没法自己派子 Agent，只能经开单 → 受控入口 | 零内核改动 | **已落地**：`ce5ebfe`。取值从 `domain` 修正为 `meta`——因为 Bot 是 domain，`Domain→Domain` 被规则 3 拒绝 |
 | 乙（备选） | 最小内核改动：`team.TaskBinding` 加 `Authority`（谁授的权），只有受控入口填 `core`；`dispatchOne` 的权限门对「带 Core 授权的绑定派发」整体放行（四条规则都不过） | 动了 `dispatcher.go` 一处判断 | 丙的附带语义有问题时退到这里 |
 | 甲（不推荐） | 适配层：群会话树上挂一个不干活的「系统宿主」节点（Domain 类型、零工具）当 Worker 的父 | dispatcher 零改动，但树形状反直觉（Worker 的父不是总管），编排页上说不清 | — |
 
