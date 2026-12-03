@@ -162,6 +162,11 @@ type Registry struct {
 	// 现状行为不变（verifyloop ExecuteChild 等程序化派发依赖现状，默认关闭）。
 	// scope=调用方 agentID：供闭包叠加派发级工具授权覆盖（二期，heldToolGrant）。
 	roleToolGate func(roleID, scope string) []string
+	// enforcedRoleTools 「必须受门禁」的角色 → 白名单。与 roleToolGate 的区别：
+	// roleToolGate 受全局开关 role_tool_gate_enabled 控制，**关了整道门就消失**；
+	// 这里是硬要求，不看开关——安全门不该靠"记得把配置打开"。
+	// 目前装入的只有 bot_router（总管不干活是结构性约束，不是可选加固）。
+	enforcedRoleTools map[string][]string
 	// pluginMgr 是 plugin_* 工具（TODO #51）依赖的插件管理面，由 bootstrap 注入
 	// plugins.ToolManagerAdapter；nil 时工具返回未配置错误。
 	pluginMgr PluginManager
@@ -527,6 +532,21 @@ func (r *Registry) SetRoleToolGateResolver(fn func(roleID, scope string) []strin
 	}
 }
 
+// SetEnforcedRoleTools 声明"无论全局开关如何都必须按白名单裁决"的角色。
+//
+// 为什么需要它：role_tool_gate_enabled 默认 false，生产靠配置文件显式打开。
+// 一旦有人换了一份配置、或把它改回默认，普通角色会失去执行层硬门（只剩 Schema
+// 软过滤，模型幻觉出工具名照样能执行）。对绝大多数角色这是可接受的降级，
+// 但对总管不是——"总管没有手"是结构性约束（D1/D14），提示词只是第二道。
+//
+// 传 nil 清空。map 的 value 为该角色的工具白名单（空切片 = 该角色全禁）。
+func (r *Registry) SetEnforcedRoleTools(byRole map[string][]string) {
+	if r == nil {
+		return
+	}
+	r.enforcedRoleTools = byRole
+}
+
 // needsApproval 判定本次工具调用是否需要用户确认（破坏性分级 + 第10⑥ 三级信任模式）。
 // 信任模式经 ctx 携带的读取器实时读取（会话层注入闭包，会话中途切换模式下一工具调用即生效）：
 //   - suggest：全部变更类动作（WriteFile/EditFile/RestoreFile/RunCommand/动态 Destructive 工具）
@@ -726,15 +746,28 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 	// 发送工具调用进度事件，便于外部观测当前调用。
 	r.emitTool(ctx, "tool_call", name, "调用工具 "+name, string(argsStr))
 
-	// 角色工具白名单硬门（dormant opt-in，默认关闭）：resolver 非 nil 且 ctx 携带 roleID、
-	// 该角色白名单非空时，白名单外工具直接拒绝执行——Schema 白名单只是 LLM 可见性软过滤，
-	// 幻觉/提示注入出白名单外工具名此前仍会执行，此门把它变成执行层硬约束。
+	// 角色工具白名单硬门：ctx 携带 roleID 且该角色受限制时，白名单外工具直接拒绝执行——
+	// Schema 白名单只是 LLM 可见性软过滤，幻觉/提示注入出白名单外工具名此前仍会执行，
+	// 此门把它变成执行层硬约束。
+	//
+	// 两个来源：SetEnforcedRoleTools 声明的角色（**不看全局开关**，总管走这条）
+	// 与 SetRoleToolGateResolver 注入的通用 resolver（受 role_tool_gate_enabled 控制）。
 	// 拒绝返回工具级错误（Agent 可见并自行改用白名单内工具），不中止循环。
 	// 预挂载豁免（顶层必备插件工具）：授权来自 plugins.yaml 人工声明而非角色白名单，
 	// 对顶层 scope 的预挂载名放行（见 MountPreApprovedForScope）。
-	if r.roleToolGate != nil && !r.isPreMounted(scopeKeyFromCtx(ctx), name) {
-		if roleID := RoleIDFromContext(ctx); roleID != "" {
-			if allowed := r.roleToolGate(roleID, scopeKeyFromCtx(ctx)); len(allowed) > 0 && !slices.Contains(allowed, name) {
+	if !r.isPreMounted(scopeKeyFromCtx(ctx), name) {
+		roleID := RoleIDFromContext(ctx)
+		// 两条来源取并：强制集合（不看开关）优先，其余走全局 resolver。
+		if roleID != "" {
+			var allowed []string
+			enforced := false
+			if list, ok := r.enforcedRoleTools[roleID]; ok {
+				allowed, enforced = list, true
+			} else if r.roleToolGate != nil {
+				allowed = r.roleToolGate(roleID, scopeKeyFromCtx(ctx))
+			}
+			// 强制角色即便白名单为空也要裁决（空 = 全禁）；普通角色空白名单 = 不限制。
+			if (enforced || len(allowed) > 0) && !slices.Contains(allowed, name) {
 				log.Printf("[tool] role-tool-gate deny: role=%s tool=%s", roleID, name)
 				result := &Result{Tool: name, Error: fmt.Sprintf("角色 %s 的白名单不含工具 %s，执行被硬门拒绝。请改用白名单内工具推进任务。", roleID, name)}
 				r.fillResult(ctx, result, args)

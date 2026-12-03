@@ -94,3 +94,63 @@ func TestRoleToolGate_PassthroughEdgeCases(t *testing.T) {
 		t.Fatalf("unknown role should pass through, got success=%v err=%v", res.Success, err)
 	}
 }
+
+// TestRoleToolGate_EnforcedRolesIgnoreGlobalSwitch 指定角色的硬门不受全局开关影响。
+//
+// 背景（批次 A3）：role_tool_gate_enabled 的代码默认值是 false，生产靠
+// config/config.yaml 显式设 true。也就是说换一份配置文件、或有人把它改回默认，
+// 总管的白名单就只剩"模型看不见"这一层软过滤——而提示词是软约束，模型完全可以
+// 幻觉出一个 WriteFile 调过去。
+//
+// 安全门不该靠"记得把开关打开"。注册进 EnforcedRoles 的角色，无论 resolver 是否
+// 注入，都必须按白名单裁决。
+func TestRoleToolGate_EnforcedRolesIgnoreGlobalSwitch(t *testing.T) {
+	r := NewBuiltinRegistry(t.TempDir(), nil, nil)
+	r.Register(&gateStubTool{name: "probe-gate"})
+	// 只声明"这个角色必须受门禁"，**故意不注入 resolver**（模拟开关关闭）。
+	r.SetEnforcedRoleTools(map[string][]string{
+		"bot_router": {"create_ticket", "assign_ticket"},
+	})
+	ctx := WithRoleID(WithSessionID(context.Background(), "s1"), "bot_router")
+
+	res, err := r.Dispatch(ctx, "probe-gate", nil)
+	if err != nil {
+		t.Fatalf("硬门拒绝应返回工具级错误而非裸错误: %v", err)
+	}
+	if res.Success {
+		t.Fatal("bot_router 在开关关闭时仍必须被白名单拦住（安全门不依赖配置开关）")
+	}
+	if !strings.Contains(res.Error, "bot_router") || !strings.Contains(res.Error, "probe-gate") {
+		t.Fatalf("拒绝文案应点名角色与工具，得到: %s", res.Error)
+	}
+}
+
+// 白名单内的工具照常放行（硬门不能把整个角色封死）。
+func TestRoleToolGate_EnforcedRolesAllowWhitelisted(t *testing.T) {
+	r := NewBuiltinRegistry(t.TempDir(), nil, nil)
+	r.Register(&gateStubTool{name: "create_ticket"})
+	r.SetEnforcedRoleTools(map[string][]string{
+		"bot_router": {"create_ticket", "assign_ticket"},
+	})
+	ctx := WithRoleID(WithSessionID(context.Background(), "s1"), "bot_router")
+
+	res, err := r.Dispatch(ctx, "create_ticket", nil)
+	if err != nil || !res.Success {
+		t.Fatalf("白名单内工具应放行，got success=%v err=%v res=%+v", res.Success, err, res)
+	}
+}
+
+// EnforcedRoles 之外的角色不受影响：没声明的角色维持原语义（开关关闭时全放行）。
+func TestRoleToolGate_EnforcedRolesDoNotAffectOthers(t *testing.T) {
+	r := NewBuiltinRegistry(t.TempDir(), nil, nil)
+	r.Register(&gateStubTool{name: "probe-gate"})
+	r.SetEnforcedRoleTools(map[string][]string{
+		"bot_router": {"create_ticket"},
+	})
+	ctx := WithRoleID(WithSessionID(context.Background(), "s1"), "code_assistant")
+
+	res, err := r.Dispatch(ctx, "probe-gate", nil)
+	if err != nil || !res.Success {
+		t.Fatalf("未声明的角色不该被拦，got success=%v err=%v", res.Success, err)
+	}
+}

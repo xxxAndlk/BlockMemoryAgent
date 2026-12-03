@@ -45,6 +45,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/server"
 	"github.com/blockmemory/agent/backend/internal/skill"
 	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/superagent"
 	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/internal/userprofile"
 	"github.com/blockmemory/agent/backend/internal/widgets"
@@ -366,6 +367,14 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// guards 仅挡 VCS/IDE/构建产物目录；sandbox.go 拦截路径逃逸 workDirOf(ctx)。
 	roleRegistry := role.NewRegistry(roleCfg)
 	toolRegistry := tool.NewBuiltinRegistry(workDir, &cfg.Agent, nil) // 内置工具注册表
+	// 总管的白名单硬门**不看 role_tool_gate_enabled**（2026-12-02，批次 A3）。
+	// 那个开关的代码默认值是 false，生产靠 config.yaml 显式打开；一旦有人换配置或
+	// 改回默认，总管就只剩 Schema 软过滤——提示词是软约束，模型幻觉出 WriteFile
+	// 照样能执行。"总管没有手"是结构性约束（D1/D14），不该靠"记得把开关打开"。
+	// 显式声明而非跟随开关：这份白名单就是 superagent.RouterTools（有对拍测试守护）。
+	toolRegistry.SetEnforcedRoleTools(map[string][]string{
+		superagent.RouterRoleID: superagent.RouterTools,
+	})
 	// 把 yaml 中的 tool_sandbox_* 配置真正注入 Executor；否则 SafetyConfig 是死配置，
 	// Executor 永远跑 DefaultSandboxConfig（默认禁写工作目录外、保留命令黑名单）。
 	// C2 技能携带工具：把经验技能目录并入沙箱允许读前缀——agent 执行 scripts/ 前常先用
