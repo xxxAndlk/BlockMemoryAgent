@@ -352,6 +352,14 @@ func UpdateBotGroup(ctx context.Context, db *sql.DB, owner, id string, patch Bot
 
 // ProjectKeyForDir 由工作目录推导项目键。
 //
+// **必须与 NormalizeProjectKey 同口径**（转斜杠、统一小写、去尾斜杠）：
+// project_key 是记忆与决策账本的作用域键，建群用它造键、查记忆用
+// NormalizeProjectKey 造键。两边不一致就是"同一仓库记两套记忆"——
+// 记忆写进去了却查不到，症状极隐蔽。
+//
+// 简化点（后续计划批次 G 按附录 C.3 重做）：只认 .git **目录**，
+// linked worktree 的 .git 是文件，目前会回落到 worktree 目录本身而不是主仓库。
+//
 // **项目 = git 仓库**（用户 2026-12-01 D4）：从目录向上找 .git，命中就用仓库根
 // 的绝对路径当键；找不到就当独立目录用自身路径。键只用于记忆/经验归档的分组，
 // 不做唯一性约束——同一个键下允许有多个群（同目录多群）。
@@ -366,7 +374,7 @@ func ProjectKeyForDir(dir string) string {
 	cur := d
 	for {
 		if st, err := os.Stat(filepath.Join(cur, ".git")); err == nil && st.IsDir() {
-			return cur
+			return NormalizeProjectKey(cur)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -374,5 +382,5 @@ func ProjectKeyForDir(dir string) string {
 		}
 		cur = parent
 	}
-	return d
+	return NormalizeProjectKey(d)
 }

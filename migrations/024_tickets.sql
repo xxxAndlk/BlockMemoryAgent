@@ -14,7 +14,11 @@
 --   2. 状态迁移的唯一写入者是 internal/superagent/core，其他包只能发意图；
 --   3. "退回返工"不是独立状态：pending_acceptance → ready 且 attempt_no + 1；
 --   4. archived 软删除，查询一律 WHERE archived = FALSE；
---   5. 会话级联删除时纳入 sessionScopedTables 清单（tickets 带 session_id）。
+--   5. **工单不纳入 sessionScopedTables**（2026-12-02 更正，此前误写为"纳入"）。
+--      工单比会话长命：删会话不删工单，工单按 group_id 归属群、按 project_key
+--      归属仓库。群的会话可以重建（D23），工单与成员不随之丢失。
+--      会话删除的级联清单见 store/session_store.go 的 sessionScopedTables——
+--      tickets 有意不在其中。
 --
 -- 运行时权威 DDL 在 store.EnsureTicketSchema，本文件供 make migrate / 审计参照。
 

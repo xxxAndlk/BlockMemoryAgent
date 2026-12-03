@@ -12,6 +12,8 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -251,5 +253,58 @@ func TestBotGroup_Archive(t *testing.T) {
 	list, _ = ListBotGroups(ctx, db, owner, true)
 	if len(list) != 1 {
 		t.Errorf("含归档列群 %d 个，期望 1", len(list))
+	}
+}
+
+// TestProjectKeyForDir_MatchesNormalizeProjectKey 项目键必须与记忆层的口径一致。
+//
+// 为什么重要：project_key 是记忆与决策账本的作用域键（long_term_memory_items）。
+// 建群时用 ProjectKeyForDir 造键，查记忆时用 NormalizeProjectKey 造键——两边
+// 不一致就是"同一个仓库记两套记忆"，而且症状极隐蔽：记忆写进去了，查不到。
+//
+// 差异点：NormalizeProjectKey 会转斜杠（Windows 反斜杠 → 正斜杠）、统一小写
+// （Windows 路径大小写不敏感）、去尾斜杠；ProjectKeyForDir 原先原样返回。
+func TestProjectKeyForDir_MatchesNormalizeProjectKey(t *testing.T) {
+	// 造一个带 .git 目录的临时仓库
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	sub := filepath.Join(repo, "src", "pkg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+
+	got := ProjectKeyForDir(sub)
+	if want := NormalizeProjectKey(repo); got != want {
+		t.Errorf("ProjectKeyForDir(子目录) = %q\n期望 NormalizeProjectKey(仓库根) = %q\n"+
+			"两者口径不一致会让同一个仓库出现两套记忆", got, want)
+	}
+
+	// 大小写变体必须归一到同一个键（Windows 路径不敏感）
+	upper := strings.ToUpper(repo)
+	if k := ProjectKeyForDir(upper); k != got {
+		t.Errorf("大写路径 %q 得到 %q，期望与 %q 相同（Windows 路径大小写不敏感）", upper, k, got)
+	}
+
+	// 尾斜杠变体同样归一
+	if k := ProjectKeyForDir(repo + string(filepath.Separator)); k != got {
+		t.Errorf("带尾斜杠得到 %q，期望 %q", k, got)
+	}
+}
+
+// 找不到 .git 时回落到目录本身，同样要过规范化。
+func TestProjectKeyForDir_NoGitFallsBackNormalized(t *testing.T) {
+	dir := t.TempDir() // 无 .git
+	got := ProjectKeyForDir(dir)
+	if want := NormalizeProjectKey(dir); got != want {
+		t.Errorf("无 git 时 got %q, want %q", got, want)
+	}
+}
+
+// 空入参返回空串（调用方据此判断"没有项目键"）。
+func TestProjectKeyForDir_Empty(t *testing.T) {
+	if got := ProjectKeyForDir("   "); got != "" {
+		t.Errorf("空白入参应返回空串，得到 %q", got)
 	}
 }
