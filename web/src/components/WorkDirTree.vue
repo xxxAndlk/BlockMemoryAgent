@@ -96,7 +96,8 @@ const groups = computed<DirGroup[]>(() => {
 async function load() {
   loading.value = true
   try {
-    sessions.value = (await listSessions(SESSION_LIST_LIMIT)) || []
+    // 群会话（kind=superagent_home）归「群聊」页管，不进目录树（否则同一会话两处出现）。
+    sessions.value = ((await listSessions(SESSION_LIST_LIMIT)) || []).filter((s) => s.kind !== 'superagent_home')
   } catch {
     // 侧栏加载失败不弹错（后端重启期间每次路由切换都会响）；保留上次结果，由用户手动刷新。
   } finally {

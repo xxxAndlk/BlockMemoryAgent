@@ -27,24 +27,24 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: '工作目录', icon: 'FolderOpened' }
       },
       // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
-      // 群页是项目边界（成员 + 工单 + 群会话入口）；群详情不进菜单，经 /groups/:id 进入。
+      // 群聊页（微信群式）：/groups 未选中、/groups/:id 选中，同一页面；选中态可分享/刷新恢复。
       {
         path: 'groups',
         name: 'Groups',
         component: () => import('@/views/groups/index.vue'),
-        meta: { title: '群', icon: 'ChatLineSquare' }
+        meta: { title: '群聊', icon: 'ChatDotRound' }
       },
       {
         path: 'groups/:id',
-        name: 'GroupDetail',
-        component: () => import('@/views/groups/detail.vue'),
-        meta: { title: '群详情', icon: 'ChatLineSquare' }
+        name: 'GroupChat',
+        component: () => import('@/views/groups/index.vue'),
+        meta: { title: '群聊', icon: 'ChatDotRound' }
       },
       {
         path: 'bots',
         name: 'Bots',
         component: () => import('@/views/bots/index.vue'),
-        meta: { title: 'Bot 花名册', icon: 'Avatar' }
+        meta: { title: '花名册', icon: 'Avatar' }
       },
       {
         path: 'tickets',

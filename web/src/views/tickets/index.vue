@@ -1,174 +1,153 @@
 <script setup lang="ts">
-// 工单列表页（批次 C1/C2）：跨群查看所有工单。
-//
-// 工单是 Bot 模式唯一的执行单元：状态机与账本都在后端，这一页只读——
-// 用户的操作（接受/驳回/取消）走群会话的 Gate 控制命令（B5），不在这里改状态。
-import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { listTickets, type TicketRow } from '@/api/tickets'
+// 工单页（双栏）：左列工单列表（状态分段 + 按群筛选 + 搜索），右侧工单详情（TicketDetail）。
+// 只读：接受 / 驳回 / 取消走群里的控制命令（Gate，批次 B5），这里不开写入口。
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import type { TicketRow } from '@/api/tickets'
+import { listTickets } from '@/api/tickets'
 import { listGroups, type BotGroup } from '@/api/groups'
 import { listBots, type BotSpec } from '@/api/bots'
-import { ticketStatusMeta, needsHuman, formatTokens } from '@/utils/ticket'
-import TicketDrawer from '@/components/TicketDrawer.vue'
-import { useRouter } from 'vue-router'
+import { ticketStatusMeta, needsHuman, isTerminalTicket } from '@/utils/ticket'
+import TicketDetail from '@/components/TicketDetail.vue'
 
 const router = useRouter()
 const tickets = ref<TicketRow[]>([])
 const groups = ref<BotGroup[]>([])
 const bots = ref<BotSpec[]>([])
 const loading = ref(false)
-const drawerVisible = ref(false)
-const activeTicketId = ref('')
+const seg = ref<'human' | 'active' | 'closed' | 'all'>('human')
+const groupFilter = ref('')
+const keyword = ref('')
+const selectedId = ref('')
+const detailRef = ref<InstanceType<typeof TicketDetail> | null>(null)
 
-const filter = reactive({
-  group: '',
-  bot: '',
-  status: '',
+const groupMap = computed(() => new Map(groups.value.map((g) => [g.id, g])))
+const botMap = computed(() => new Map(bots.value.map((b) => [b.id, b])))
+
+const counts = computed(() => ({
+  human: tickets.value.filter((t) => needsHuman(t.status)).length,
+  active: tickets.value.filter((t) => ['open', 'ready', 'assigned', 'running', 'discussing', 'awaiting_router', 'waiting_human'].includes(t.status)).length,
+  closed: tickets.value.filter((t) => isTerminalTicket(t.status)).length,
+}))
+
+const shown = computed(() => {
+  let arr = [...tickets.value].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+  if (seg.value === 'human') arr = arr.filter((t) => needsHuman(t.status))
+  else if (seg.value === 'active') arr = arr.filter((t) => ['open', 'ready', 'assigned', 'running', 'discussing', 'awaiting_router', 'waiting_human'].includes(t.status))
+  else if (seg.value === 'closed') arr = arr.filter((t) => isTerminalTicket(t.status))
+  if (groupFilter.value) arr = arr.filter((t) => t.group_id === groupFilter.value)
+  const k = keyword.value.trim()
+  if (k) arr = arr.filter((t) => (t.title || '').includes(k) || (t.goal || '').includes(k))
+  return arr
 })
 
-const statusOptions = [
-  { value: '', label: '全部状态' },
-  { value: 'pending_acceptance', label: '待验收' },
-  { value: 'running,assigned', label: '在跑' },
-  { value: 'ready,open', label: '待派' },
-  { value: 'done', label: '已完成' },
-  { value: 'failed', label: '失败' },
-  { value: 'cancelled', label: '已取消' },
-]
-
-const botMap = computed(() => {
-  const m = new Map<string, string>()
-  for (const b of bots.value) m.set(b.id, b.name)
-  return m
-})
-const groupMap = computed(() => {
-  const m = new Map<string, string>()
-  for (const g of groups.value) m.set(g.id, g.name)
-  return m
-})
-
-function botName(id: string): string {
-  return botMap.value.get(id) || id || '未指派'
-}
-function groupName(id: string): string {
-  return groupMap.value.get(id) || '（非群工单）'
-}
+const current = computed(() => tickets.value.find((t) => t.id === selectedId.value) || null)
 
 async function load() {
   loading.value = true
-  try {
-    const res = await listTickets({
-      group: filter.group || undefined,
-      bot: filter.bot || undefined,
-      status: filter.status || undefined,
-      limit: 200,
-    })
-    tickets.value = res.tickets || []
-  } catch (e) {
-    ElMessage.error('工单加载失败：' + (e instanceof Error ? e.message : String(e)))
-  } finally {
-    loading.value = false
-  }
+  try { tickets.value = (await listTickets({ limit: 200 })).tickets || [] } catch { tickets.value = [] }
+  finally { loading.value = false }
+  if (selectedId.value && !tickets.value.some((t) => t.id === selectedId.value)) selectedId.value = shown.value[0]?.id || ''
+  else if (!selectedId.value && shown.value.length) selectedId.value = shown.value[0].id
 }
 
-async function loadOptions() {
-  try {
-    const [gs, bs] = await Promise.all([listGroups(), listBots()])
-    groups.value = gs.groups || []
-    bots.value = bs.bots || []
-  } catch {
-    // 选项加载失败不影响工单列表本身。
-  }
-}
-
-function openTicket(t: TicketRow) {
-  activeTicketId.value = t.id
-  drawerVisible.value = true
-}
-
-const humanCount = computed(() => tickets.value.filter((t) => needsHuman(t.status)).length)
-
-onMounted(() => {
-  loadOptions()
-  load()
+watch([seg, groupFilter], () => {
+  if (!shown.value.some((t) => t.id === selectedId.value)) selectedId.value = shown.value[0]?.id || ''
 })
+
+let timer: ReturnType<typeof setInterval> | null = null
+onMounted(async () => {
+  await load()
+  try { groups.value = (await listGroups(true)).groups || [] } catch { groups.value = [] }
+  try { bots.value = (await listBots()).bots || [] } catch { bots.value = [] }
+  // 有在跑的工单就 6s 轮询一次，没有就不打扰
+  timer = setInterval(() => {
+    if (tickets.value.some((t) => ['assigned', 'running', 'discussing', 'awaiting_router'].includes(t.status))) load()
+  }, 6000)
+})
+onUnmounted(() => { if (timer) clearInterval(timer) })
+
+function fmtTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4 gap-3 flex-wrap">
-      <div>
-        <h2 class="text-lg font-bold text-ink">工单</h2>
-        <p class="text-xs text-ink-2 mt-1">
-          工单是 Bot 模式唯一的执行单元：从开到验收的每一步都落在账本里。当前待人工处理 {{ humanCount }} 张。
-        </p>
+  <div class="h-full flex min-h-0 text-ink">
+    <!-- 左列：列表 -->
+    <aside class="w-[360px] shrink-0 flex flex-col bg-card border-r border-line">
+      <div class="px-4 pt-4 pb-2 flex items-center gap-2">
+        <h2 class="text-base font-bold flex-1">工单</h2>
+        <el-button circle text size="small" class="!text-ink-2" title="刷新" :loading="loading" @click="load"><el-icon><Refresh /></el-icon></el-button>
       </div>
-      <div class="flex items-center gap-2">
-        <el-select v-model="filter.group" clearable size="small" class="!w-[180px]" placeholder="全部群" @change="load">
+      <div class="px-3 pb-2 flex items-center gap-2">
+        <el-input v-model="keyword" size="small" clearable placeholder="搜标题 / 目标" class="flex-1 min-w-0">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-select v-model="groupFilter" size="small" clearable placeholder="全部群" class="!w-[120px] shrink-0">
           <el-option v-for="g in groups" :key="g.id" :value="g.id" :label="g.name" />
         </el-select>
-        <el-select v-model="filter.bot" clearable size="small" class="!w-[160px]" placeholder="全部 Bot" @change="load">
-          <el-option v-for="b in bots" :key="b.id" :value="b.id" :label="b.name" />
-        </el-select>
-        <el-select v-model="filter.status" size="small" class="!w-[140px]" placeholder="全部状态" @change="load">
-          <el-option v-for="o in statusOptions" :key="o.value" :value="o.value" :label="o.label" />
-        </el-select>
-        <el-button size="small" plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="load">
-          <el-icon class="mr-1"><Refresh /></el-icon> 刷新
-        </el-button>
       </div>
-    </div>
-
-    <el-table :data="tickets" v-loading="loading" size="small" class="!bg-card !border-line"
-              @row-click="openTicket" :row-style="{ cursor: 'pointer' }">
-      <template #empty>
-        <div class="text-center text-sm text-ink-2 py-8">
-          还没有工单。去群页和总管说一句要做什么，它会开单。
-          <div class="mt-3">
-            <el-button size="small" @click="router.push('/groups')">去群列表</el-button>
+      <div class="px-3 pb-2 flex items-center gap-1 text-xs">
+        <button v-for="s in (['human', 'active', 'closed', 'all'] as const)" :key="s" type="button" class="seg" :class="{ 'seg-on': seg === s }" @click="seg = s">
+          {{ s === 'human' ? `待我处理 ${counts.human}` : s === 'active' ? `在办 ${counts.active}` : s === 'closed' ? `已结束 ${counts.closed}` : '全部' }}
+        </button>
+      </div>
+      <div class="flex-1 overflow-y-auto min-h-0">
+        <button
+          v-for="t in shown"
+          :key="t.id"
+          type="button"
+          class="list-item"
+          :class="{ 'list-item-on': t.id === selectedId }"
+          @click="selectedId = t.id"
+        >
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <el-tag size="small" round effect="light" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
+              <span class="text-xs text-ink-3 truncate">{{ groupMap.get(t.group_id)?.name || '未挂群' }}</span>
+              <span class="ml-auto text-[11px] text-ink-3 shrink-0">{{ fmtTime(t.updated_at || t.created_at) }}</span>
+            </div>
+            <div class="text-sm truncate mt-1">{{ t.title || t.goal?.slice(0, 40) }}</div>
+            <div class="text-[11px] text-ink-3 truncate mt-0.5">
+              {{ botMap.get(t.bot_id)?.name || t.bot_id || '未指派' }}
+              <span v-if="t.waiting_on"> · 等 {{ t.waiting_on }}</span>
+            </div>
           </div>
+        </button>
+        <div v-if="!shown.length && !loading" class="px-4 py-12 text-center text-xs text-ink-3 leading-relaxed">
+          <template v-if="!tickets.length">
+            还没有工单。去群聊里对总管说一句要做什么，它会开单。
+            <div class="mt-3"><el-button size="small" @click="router.push('/groups')">去群聊</el-button></div>
+          </template>
+          <template v-else>这一栏没有工单</template>
         </div>
-      </template>
-      <el-table-column label="状态" width="92">
-        <template #default="{ row }">
-          <el-tag size="small" :type="ticketStatusMeta(row.status).type" effect="plain">
-            {{ ticketStatusMeta(row.status).label }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column prop="title" label="标题" min-width="220">
-        <template #default="{ row }">
-          <div class="font-bold text-xs truncate">{{ row.title }}</div>
-          <div class="text-[11px] text-ink-2 truncate">{{ row.acceptance || row.goal }}</div>
-        </template>
-      </el-table-column>
-      <el-table-column label="群" width="140">
-        <template #default="{ row }">
-          <span class="text-xs truncate" :title="row.group_id">{{ groupName(row.group_id) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="执行 Bot" width="120">
-        <template #default="{ row }">
-          <span class="text-xs">{{ botName(row.bot_id) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="尝试" width="64">
-        <template #default="{ row }">
-          <span class="text-xs">{{ row.attempt_no }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="花费" width="84">
-        <template #default="{ row }">
-          <span class="text-xs">{{ formatTokens(row.spent_tokens) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="创建时间" width="160">
-        <template #default="{ row }">
-          <span class="text-[11px] text-ink-2">{{ new Date(row.created_at).toLocaleString() }}</span>
-        </template>
-      </el-table-column>
-    </el-table>
+      </div>
+      <div class="px-4 py-2 border-t border-line text-[11px] text-ink-3">只读视图：接受 / 驳回 / 取消在群聊里对总管说</div>
+    </aside>
 
-    <TicketDrawer v-model:visible="drawerVisible" :ticket-id="activeTicketId" />
+    <!-- 右侧：详情 -->
+    <main class="flex-1 min-w-0 overflow-y-auto bg-page">
+      <div v-if="!current" class="h-full flex items-center justify-center text-ink-3 text-sm">选一张工单看详情</div>
+      <div v-else class="max-w-2xl mx-auto px-8 py-6">
+        <div class="rounded-xl bg-card border border-line shadow-card p-6">
+          <TicketDetail ref="detailRef" :ticket-id="current.id" :bots="bots" />
+        </div>
+      </div>
+    </main>
   </div>
 </template>
+
+<style scoped>
+.list-item {
+  display: block; width: 100%; padding: 10px 14px; text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--bma-border) 60%, transparent); transition: background .15s;
+}
+.list-item:hover { background: var(--bma-page); }
+.list-item-on, .list-item-on:hover { background: var(--bma-primary-soft); }
+.seg { padding: 3px 9px; border-radius: 999px; color: var(--bma-text-2); }
+.seg-on { background: var(--bma-primary-soft); color: var(--bma-primary); font-weight: 500; }
+</style>

@@ -44,6 +44,7 @@ import {
   InfoFilled,
   Link,
   Lock,
+  More,
   List,
   Loading,
   MagicStick,
@@ -151,6 +152,7 @@ const icons = [
   VideoPlay,
   Warning,
   WarningFilled,
+  More,
 ]
 
 icons.forEach((component) => {

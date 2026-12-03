@@ -1,186 +1,67 @@
 <script setup lang="ts">
-// Bot 花名册页（批次 C3）：查看/新建/编辑/归档 Bot。
-//
-// 产品口径（与后端 bot 包一致）：
-// - Bot 不选类型，只写职责；工具面 = 权限边界，不得含派发类工具（Bot 不派兵）。
-// - 8 个内置 Bot 是模板不是类型：可以拿它们的定义填进新建表单，建出来是普通 Bot。
-// - 模型留空 = 继承 domain 的模型配置；模型注册表为空时页头提示先配模型。
-import { computed, onMounted, reactive, ref } from 'vue'
+// 花名册页（通讯录式）：左列联系人（搜索 / 新建 / 分组：我的 Bot、预置 Bot），右侧联系人名片。
+// 点「编辑」弹出 BotEditorDialog；预置 Bot 可「复制为新建」。
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import {
-  listBots,
-  getBotCatalog,
-  createBot,
-  updateBot,
-  archiveBot,
-  reloadBots,
-  type BotSpec,
-  type BotPayload,
-  type BotCatalog,
-} from '@/api/bots'
+import { listBots, archiveBot, reloadBots, type BotSpec } from '@/api/bots'
 import { listModels, type ModelEntryView } from '@/api/models'
+import type { BotGroup } from '@/api/groups'
+import { listGroups } from '@/api/groups'
+import BotAvatar from '@/components/BotAvatar.vue'
+import BotEditorDialog from '@/components/BotEditorDialog.vue'
 
+const router = useRouter()
 const bots = ref<BotSpec[]>([])
-const catalog = ref<BotCatalog>({ tools: [], templates: [], default_tools: [] })
 const models = ref<ModelEntryView[]>([])
+const groups = ref<BotGroup[]>([])
 const loading = ref(false)
-const saving = ref(false)
+const keyword = ref('')
+const selectedId = ref('')
+const editorVisible = ref(false)
+const editing = ref<BotSpec | null>(null)
+const template = ref<BotSpec | null>(null)
 
-const dialogVisible = ref(false)
-const editingId = ref('') // 空 = 新建
-const form = reactive({
-  name: '',
-  description: '',
-  duties: '',
-  persona: '',
-  tools: [] as string[],
-  skills: [] as string[],
-  model_id: '',
-  thinking: '',
-  temperature: 0,
-  wall_clock_min: 0,
-  max_parallel: 0,
-  ask_budget: 0,
-  enabled: true,
-})
-
-const editingBuiltin = computed(() => {
-  const cur = bots.value.find((b) => b.id === editingId.value)
-  return !!cur?.builtin
-})
-
-/** 工单执行工具目录：去掉派发类（Bot 内部再派兵会让状态机与验收看不到中间层）。 */
-const DISPATCH_TOOLS = new Set(['call_sub_agent', 'call_sub_agents', 'map_sub_agents'])
-const toolOptions = computed(() => catalog.value.tools.filter((t) => !DISPATCH_TOOLS.has(t)))
+const mine = computed(() => bots.value.filter((b) => !b.builtin))
+const builtin = computed(() => bots.value.filter((b) => b.builtin))
+const filtered = (arr: BotSpec[]) => {
+  const k = keyword.value.trim()
+  return k ? arr.filter((b) => b.name.includes(k) || (b.description || '').includes(k) || (b.duties || '').includes(k)) : arr
+}
+const current = computed(() => bots.value.find((b) => b.id === selectedId.value) || null)
+const groupsOf = (bot: BotSpec) => groups.value.filter((g) => !g.archived && g.router_bot_id === bot.id)
 
 async function load() {
   loading.value = true
-  try {
-    const [res, cat] = await Promise.all([listBots(), getBotCatalog()])
-    bots.value = res.bots || []
-    catalog.value = cat
-  } catch (e) {
-    ElMessage.error('Bot 名册加载失败：' + (e instanceof Error ? e.message : String(e)))
+  try { bots.value = (await listBots()).bots || [] } catch (e) {
+    ElMessage.error('名册加载失败：' + (e instanceof Error ? e.message : String(e)))
   } finally {
     loading.value = false
   }
+  if (!selectedId.value && bots.value.length) selectedId.value = bots.value[0].id
+  if (selectedId.value && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[0]?.id || ''
 }
-
 async function loadModels() {
-  try {
-    const res = await listModels()
-    models.value = res.models || []
-  } catch {
-    // 模型注册表不可用不阻断 Bot 编辑：留空继承 domain 即可。
-    models.value = []
-  }
+  try { models.value = (await listModels()).models || [] } catch { models.value = [] }
+}
+async function loadGroups() {
+  try { groups.value = (await listGroups()).groups || [] } catch { groups.value = [] }
 }
 
-function resetForm() {
-  form.name = ''
-  form.description = ''
-  form.duties = ''
-  form.persona = ''
-  form.tools = [...(catalog.value.default_tools || [])]
-  form.skills = []
-  form.model_id = ''
-  form.thinking = ''
-  form.temperature = 0
-  form.wall_clock_min = 0
-  form.max_parallel = 0
-  form.ask_budget = 0
-  form.enabled = true
-}
-
-function openCreate(template?: BotSpec) {
-  editingId.value = ''
-  resetForm()
-  if (template) {
-    form.name = template.name
-    form.description = template.description
-    form.duties = template.duties
-    form.persona = template.persona
-    form.tools = [...template.tools]
-    form.skills = [...template.skills]
-    form.model_id = template.model_id
-    form.thinking = template.thinking
-    form.temperature = template.temperature
-    form.wall_clock_min = template.wall_clock_min
-    form.max_parallel = template.max_parallel
-    form.ask_budget = template.ask_budget
-  }
-  dialogVisible.value = true
-}
-
-function openEdit(b: BotSpec) {
-  editingId.value = b.id
-  form.name = b.name
-  form.description = b.description
-  form.duties = b.duties
-  form.persona = b.persona
-  form.tools = [...b.tools]
-  form.skills = [...b.skills]
-  form.model_id = b.model_id
-  form.thinking = b.thinking
-  form.temperature = b.temperature
-  form.wall_clock_min = b.wall_clock_min
-  form.max_parallel = b.max_parallel
-  form.ask_budget = b.ask_budget
-  form.enabled = b.enabled
-  dialogVisible.value = true
-}
-
-async function save() {
-  if (!form.name.trim()) {
-    ElMessage.warning('Bot 名称不能为空')
-    return
-  }
-  if (!form.duties.trim()) {
-    ElMessage.warning('职责必填：写清做什么、做到什么程度、不碰什么')
-    return
-  }
-  const payload: BotPayload = {
-    name: form.name.trim(),
-    description: form.description.trim(),
-    duties: form.duties,
-    persona: form.persona,
-    tools: form.tools,
-    skills: form.skills,
-    model_id: form.model_id,
-    thinking: form.thinking,
-    temperature: form.temperature,
-    wall_clock_min: form.wall_clock_min,
-    max_parallel: form.max_parallel,
-    ask_budget: form.ask_budget,
-    enabled: form.enabled,
-  }
-  saving.value = true
-  try {
-    if (editingId.value) await updateBot(editingId.value, payload)
-    else await createBot(payload)
-    ElMessage.success(editingId.value ? '已保存' : '已新建 Bot')
-    dialogVisible.value = false
-    await load()
-  } catch (e) {
-    ElMessage.error('保存失败：' + (e instanceof Error ? e.message : String(e)))
-  } finally {
-    saving.value = false
-  }
-}
+function openCreate() { editing.value = null; template.value = null; editorVisible.value = true }
+function openEdit(b: BotSpec) { editing.value = b; template.value = null; editorVisible.value = true }
+function copyOf(b: BotSpec) { editing.value = null; template.value = b; editorVisible.value = true }
 
 async function remove(b: BotSpec) {
   try {
-    await ElMessageBox.confirm(
-      `归档 Bot「${b.name}」？归档后不再出现在名册里，历史工单的归属不变。`,
-      '归档 Bot',
-      { type: 'warning', confirmButtonText: '归档', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
+    await ElMessageBox.confirm(`归档 Bot「${b.name}」？归档后不再出现在名册里，历史工单的归属不变。`, '归档 Bot', {
+      type: 'warning', confirmButtonText: '归档', cancelButtonText: '取消',
+    })
+  } catch { return }
   try {
     await archiveBot(b.id)
     ElMessage.success('已归档')
+    selectedId.value = ''
     await load()
   } catch (e) {
     ElMessage.error('归档失败：' + (e instanceof Error ? e.message : String(e)))
@@ -203,203 +84,149 @@ function modelLabel(b: BotSpec): string {
   return m ? `${m.name || m.model}（${m.provider}）` : b.model_id
 }
 
-const thinkingOptions = [
-  { value: '', label: '跟随模型/角色默认' },
-  { value: 'off', label: 'off · 关闭显式思考' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-]
+async function onSaved() {
+  await load()
+  if (editing.value) selectedId.value = editing.value.id
+  else if (bots.value.length && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[bots.value.length - 1].id
+}
 
-onMounted(() => {
-  load()
-  loadModels()
-})
+onMounted(() => { load(); loadModels(); loadGroups() })
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4 gap-3 flex-wrap">
-      <div>
-        <h2 class="text-lg font-bold text-ink">Bot 花名册</h2>
-        <p class="text-xs text-ink-2 mt-1">
-          群里的"人"。每个 Bot 只写职责与工具面——没有岗位类型，工具面就是它的权限边界。
-        </p>
+  <div class="h-full flex min-h-0 text-ink">
+    <!-- 左列：联系人 -->
+    <aside class="w-[300px] shrink-0 flex flex-col bg-card border-r border-line">
+      <div class="px-4 pt-4 pb-2 flex items-center gap-2">
+        <h2 class="text-base font-bold flex-1">花名册</h2>
+        <el-button circle size="small" type="primary" title="新建 Bot" @click="openCreate"><el-icon><Plus /></el-icon></el-button>
       </div>
-      <div class="flex items-center gap-2">
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="handleReload">
-          <el-icon class="mr-1"><Refresh /></el-icon> 重载名册
-        </el-button>
-        <el-button type="primary" @click="openCreate()">
-          <el-icon class="mr-1"><Plus /></el-icon> 新建 Bot
-        </el-button>
+      <div class="px-3 pb-2">
+        <el-input v-model="keyword" size="small" clearable placeholder="搜索 Bot" class="!w-full">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
       </div>
-    </div>
-
-    <!-- 没有模型时提示：Bot 可以留空继承，但第一次真跑之前得有模型 -->
-    <div v-if="!models.length" class="mb-4 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-600 dark:text-amber-400">
-      模型注册表为空。Bot 的模型留空会继承 domain 的配置；真跑工单前请先在会话输入栏的模型选择里新增一个模型。
-    </div>
-
-    <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3 items-stretch">
-      <el-card v-for="b in bots" :key="b.id" class="!border-line !bg-card bot-card" shadow="never">
-        <div class="flex items-start gap-3">
-          <div class="w-9 h-9 rounded-lg bg-page border border-line flex items-center justify-center text-sm font-bold shrink-0">
-            {{ (b.avatar && !b.avatar.startsWith('http') && !b.avatar.includes('/') ? b.avatar.slice(0, 2) : b.name.slice(0, 2)) }}
-          </div>
+      <div class="flex-1 overflow-y-auto min-h-0">
+        <div v-if="filtered(mine).length" class="px-4 pt-2 pb-1 text-[11px] text-ink-3">我的 Bot（{{ filtered(mine).length }}）</div>
+        <button v-for="b in filtered(mine)" :key="b.id" type="button" class="list-item" :class="{ 'list-item-on': b.id === selectedId }" @click="selectedId = b.id">
+          <BotAvatar :name="b.name" :avatar="b.avatar" :size="40" />
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-bold text-ink truncate">{{ b.name }}</span>
-              <el-tag v-if="b.builtin" size="small" effect="plain" type="info">内置模板</el-tag>
-              <el-tag size="small" :type="b.enabled ? 'success' : 'info'" effect="plain">
-                {{ b.enabled ? '启用' : '停用' }}
-              </el-tag>
+            <div class="text-sm truncate">{{ b.name }}</div>
+            <div class="text-xs text-ink-2 truncate">{{ b.description || b.duties?.slice(0, 30) }}</div>
+          </div>
+        </button>
+        <div v-if="filtered(builtin).length" class="px-4 pt-3 pb-1 text-[11px] text-ink-3">预置 Bot（{{ filtered(builtin).length }}）</div>
+        <button v-for="b in filtered(builtin)" :key="b.id" type="button" class="list-item" :class="{ 'list-item-on': b.id === selectedId }" @click="selectedId = b.id">
+          <BotAvatar :name="b.name" :avatar="b.avatar" :size="40" />
+          <div class="min-w-0 flex-1">
+            <div class="text-sm truncate">{{ b.name }}</div>
+            <div class="text-xs text-ink-2 truncate">{{ b.description || b.duties?.slice(0, 30) }}</div>
+          </div>
+        </button>
+        <div v-if="!filtered(mine).length && !filtered(builtin).length && !loading" class="px-4 py-10 text-center text-xs text-ink-3">
+          没有匹配的 Bot
+        </div>
+      </div>
+      <div class="px-4 py-2 border-t border-line flex items-center justify-between text-[11px] text-ink-3">
+        <span>{{ bots.length }} 人</span>
+        <el-button text size="small" class="!text-ink-3" @click="handleReload">重载名册</el-button>
+      </div>
+    </aside>
+
+    <!-- 右侧：名片 -->
+    <main class="flex-1 min-w-0 overflow-y-auto bg-page">
+      <div v-if="!current" class="h-full flex items-center justify-center text-ink-3 text-sm">
+        {{ bots.length ? '从左侧选一个 Bot' : '名册里还没有 Bot，点右上角「+」新建' }}
+      </div>
+      <div v-else class="max-w-2xl mx-auto px-8 py-8">
+        <!-- 名片头 -->
+        <div class="rounded-xl bg-card border border-line shadow-card p-6">
+          <div class="flex items-start gap-5">
+            <BotAvatar :name="current.name" :avatar="current.avatar" :size="72" />
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h3 class="text-xl font-bold">{{ current.name }}</h3>
+                <el-tag v-if="current.builtin" size="small" effect="plain" round>预置</el-tag>
+                <el-tag v-if="current.enabled" size="small" effect="plain" round type="success">可派工</el-tag>
+                <el-tag v-else size="small" effect="plain" round type="info">已停用</el-tag>
+              </div>
+              <p class="text-sm text-ink-2 mt-1">{{ current.description || '（没有一句话介绍）' }}</p>
+              <p class="text-[11px] text-ink-3 font-mono mt-2">{{ current.id }}</p>
             </div>
-            <p v-if="b.description" class="text-xs text-ink-2 mt-0.5 line-clamp-2">{{ b.description }}</p>
-            <p class="text-[11px] text-ink-2 mt-1 font-mono">{{ b.id }}</p>
+            <div class="flex items-center gap-2 shrink-0">
+              <el-button text size="small" class="!text-ink-2" @click="copyOf(current)">复制为新建</el-button>
+              <el-button size="small" type="primary" plain class="!bg-transparent" @click="openEdit(current)">编辑</el-button>
+              <el-dropdown v-if="!current.builtin" trigger="click">
+                <el-button text size="small" class="!text-ink-3">···</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item @click="remove(current)">归档</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
           </div>
-          <el-dropdown trigger="click" class="shrink-0">
-            <el-button text>···</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item @click="openEdit(b)">编辑</el-dropdown-item>
-                <el-dropdown-item @click="openCreate(b)">复制为新建</el-dropdown-item>
-                <el-dropdown-item v-if="!b.builtin" divided @click="remove(b)">归档</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
-        </div>
 
-        <div class="mt-3 rounded bg-page border border-line px-2.5 py-2 text-xs whitespace-pre-wrap break-words">{{ b.duties }}</div>
-
-        <div class="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-ink-2">
-          <div class="truncate" :title="modelLabel(b)">模型：{{ modelLabel(b) }}</div>
-          <div>并发：{{ b.max_parallel || '默认' }}</div>
-          <div>时限：{{ b.wall_clock_min ? b.wall_clock_min + ' 分钟' : '全局默认' }}</div>
-          <div>提问额度：{{ b.ask_budget || '默认' }}</div>
-          <div class="col-span-2 truncate" :title="b.tools.join(', ')">工具面：{{ b.tools.length ? b.tools.join('、') : '（空）' }}</div>
-        </div>
-      </el-card>
-    </div>
-
-    <div v-if="!loading && !bots.length" class="text-center text-sm text-ink-2 py-16">
-      <p>名册里还没有 Bot。</p>
-      <p class="mt-2">可以点「新建 Bot」从空白开始，也可以复制一个内置模板来改。</p>
-      <div v-if="catalog.templates.length" class="mt-4 flex flex-wrap gap-2 justify-center">
-        <el-button v-for="t in catalog.templates" :key="t.id" size="small" plain @click="openCreate(t)">
-          复制「{{ t.name }}」
-        </el-button>
-      </div>
-    </div>
-
-    <!-- 新建/编辑 -->
-    <el-dialog
-      :model-value="dialogVisible"
-      :title="editingId ? '编辑 Bot' : '新建 Bot'"
-      width="680px"
-      :close-on-click-modal="false"
-      @update:model-value="dialogVisible = $event"
-    >
-      <div class="space-y-3 max-h-[62vh] overflow-y-auto pr-1">
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="text-xs text-ink-2">名称 *</label>
-            <el-input v-model="form.name" placeholder="展示名，如「前端工程师」" />
-          </div>
-          <div>
-            <label class="text-xs text-ink-2">一句话介绍（总管选人看这句）</label>
-            <el-input v-model="form.description" placeholder="什么活找他" />
+          <div class="mt-5 grid grid-cols-2 gap-x-6 gap-y-2 text-xs">
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">模型</span><span class="truncate" :title="modelLabel(current)">{{ modelLabel(current) }}</span></div>
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">思考强度</span>{{ current.thinking || '跟随默认' }}</div>
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">并发上限</span>{{ current.max_parallel || '默认' }}</div>
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">单件时限</span>{{ current.wall_clock_min ? current.wall_clock_min + ' 分钟' : '全局默认' }}</div>
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">提问额度</span>{{ current.ask_budget || '默认' }}</div>
+            <div class="flex items-center gap-1.5"><span class="text-ink-3 w-14 shrink-0">温度</span>{{ current.temperature }}</div>
           </div>
         </div>
 
-        <div>
-          <label class="text-xs text-ink-2">职责 *（做什么、做到什么程度、不碰什么）</label>
-          <el-input v-model="form.duties" type="textarea" :rows="5" placeholder="例：只改 web/src 下的页面与组件；不动后端接口；改完自测构建通过…" />
-        </div>
+        <!-- 职责 -->
+        <section class="mt-4 rounded-xl bg-card border border-line p-5">
+          <h4 class="text-xs font-bold text-ink-2 mb-2">职责</h4>
+          <div class="text-sm leading-relaxed whitespace-pre-wrap break-words">{{ current.duties || '（未填写）' }}</div>
+        </section>
 
-        <div>
-          <label class="text-xs text-ink-2">人设（可选，只影响说话风格，不影响能力）</label>
-          <el-input v-model="form.persona" type="textarea" :rows="3" placeholder="例：说话直接、先给结论再解释…" />
-        </div>
+        <section v-if="current.persona" class="mt-4 rounded-xl bg-card border border-line p-5">
+          <h4 class="text-xs font-bold text-ink-2 mb-2">人设</h4>
+          <div class="text-sm leading-relaxed whitespace-pre-wrap break-words text-ink-2">{{ current.persona }}</div>
+        </section>
 
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="text-xs text-ink-2">模型</label>
-            <el-select v-model="form.model_id" class="!w-full" clearable placeholder="留空 = 继承 domain">
-              <el-option v-for="m in models" :key="m.id" :value="m.id" :label="`${m.name || m.model}（${m.provider}）`" />
-            </el-select>
+        <!-- 工具面 = 权限边界 -->
+        <section class="mt-4 rounded-xl bg-card border border-line p-5">
+          <h4 class="text-xs font-bold text-ink-2 mb-2">工具面（{{ current.tools.length }}）<span class="font-normal text-ink-3"> · 勾选即授权，没勾的用不了</span></h4>
+          <div v-if="current.tools.length" class="flex flex-wrap gap-1.5">
+            <span v-for="t in current.tools" :key="t" class="font-mono text-[11px] rounded-md bg-page border border-line px-2 py-0.5">{{ t }}</span>
           </div>
-          <div>
-            <label class="text-xs text-ink-2">思考强度</label>
-            <el-select v-model="form.thinking" class="!w-full">
-              <el-option v-for="o in thinkingOptions" :key="o.value" :value="o.value" :label="o.label" />
-            </el-select>
-          </div>
-        </div>
+          <div v-else class="text-xs text-ink-3">空 = 标准动手能力</div>
+          <template v-if="current.skills?.length">
+            <h4 class="text-xs font-bold text-ink-2 mt-4 mb-2">技能</h4>
+            <div class="flex flex-wrap gap-1.5">
+              <span v-for="s in current.skills" :key="s" class="text-[11px] rounded-md bg-primary-soft text-primary px-2 py-0.5">{{ s }}</span>
+            </div>
+          </template>
+        </section>
 
-        <div>
-          <label class="text-xs text-ink-2">工具面（勾选即授权；派发类工具已屏蔽）</label>
-          <el-select v-model="form.tools" multiple filterable allow-create default-first-option class="!w-full" placeholder="不选 = 标准动手能力">
-            <el-option v-for="t in toolOptions" :key="t" :value="t" :label="t" />
-          </el-select>
-        </div>
+        <!-- 所在群 -->
+        <section class="mt-4 rounded-xl bg-card border border-line p-5">
+          <h4 class="text-xs font-bold text-ink-2 mb-2">在哪些群当总管</h4>
+          <div v-if="!groupsOf(current).length" class="text-xs text-ink-3">没有。去群页的「群信息」里指定。</div>
+          <div v-else class="flex flex-wrap gap-2">
+            <el-button v-for="g in groupsOf(current)" :key="g.id" size="small" text type="primary" @click="router.push(`/groups/${g.id}`)">{{ g.name }}</el-button>
+          </div>
+        </section>
 
-        <div>
-          <label class="text-xs text-ink-2">技能（可选，输入后回车新增）</label>
-          <el-select v-model="form.skills" multiple filterable allow-create default-first-option class="!w-full" placeholder="技能名" />
-        </div>
-
-        <div class="grid grid-cols-4 gap-3">
-          <div>
-            <label class="text-xs text-ink-2">并发上限</label>
-            <el-input-number v-model="form.max_parallel" :min="0" :step="1" controls-position="right" class="!w-full" placeholder="0=默认" />
-          </div>
-          <div>
-            <label class="text-xs text-ink-2">单件时限（分钟）</label>
-            <el-input-number v-model="form.wall_clock_min" :min="0" :step="5" controls-position="right" class="!w-full" placeholder="0=默认" />
-          </div>
-          <div>
-            <label class="text-xs text-ink-2">提问额度</label>
-            <el-input-number v-model="form.ask_budget" :min="0" :step="1" controls-position="right" class="!w-full" placeholder="0=默认" />
-          </div>
-          <div>
-            <label class="text-xs text-ink-2">温度</label>
-            <el-input-number v-model="form.temperature" :min="0" :max="2" :step="0.1" controls-position="right" class="!w-full" />
-          </div>
-        </div>
-
-        <div class="flex items-center gap-2">
-          <el-switch v-model="form.enabled" :disabled="editingBuiltin" />
-          <span class="text-xs text-ink-2">启用（停用后不再参与派工；内置模板不可停用/归档）</span>
+        <div v-if="!models.length" class="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+          模型注册表为空。Bot 的模型留空会继承 domain 的配置；真跑工单前先在会话输入栏的模型选择里新增一个模型。
         </div>
       </div>
+    </main>
 
-      <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
-      </template>
-    </el-dialog>
+    <BotEditorDialog v-model:visible="editorVisible" :bot="editing" :template="template" @saved="onSaved" />
   </div>
 </template>
 
 <style scoped>
-.line-clamp-2 {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.list-item {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 14px; text-align: left;
+  transition: background .15s;
 }
-.line-clamp-4 {
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.bot-card {
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
-}
-.bot-card:hover {
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  border-color: var(--bma-primary, #409eff) !important;
-}
+.list-item:hover { background: var(--bma-page); }
+.list-item-on, .list-item-on:hover { background: var(--bma-primary-soft); }
 </style>

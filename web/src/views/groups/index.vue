@@ -1,259 +1,257 @@
 <script setup lang="ts">
-// 群列表页（批次 C2）：群 = 项目边界。
+// 群聊页（微信群式）：左列群列表（头像 / 名字 / 最后一条 / 时间），右侧当前群的聊天窗口，
+// 右上角「···」展开群信息侧栏（成员 / 工单 / 总管 / 归档）。
 //
-// 页面只做三件事：列出现有的群、建新群、进群页。群页里才是成员/工单/群会话。
-// **建群不拦截同目录复用**：同项目开需求/修 bug/重构三个群是合理的，后端只回 hint。
-import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { listGroups, createGroup, archiveGroup, type BotGroup } from '@/api/groups'
-import { listBots, type BotSpec } from '@/api/bots'
+// 路由：/groups（未选中群）与 /groups/:id（选中）共用本页，选中态可分享、刷新可恢复。
+// 群会话（kind=superagent_home）是本群唯一的"聊天记录"：首次发言时自动建立，之后续发。
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import type { Session, SessionSummary } from '@/types'
 import { listSessions } from '@/api/session'
-import { normDir } from '@/utils/dir'
-import WorkDirPicker from '@/components/WorkDirPicker.vue'
-import { useRouter } from 'vue-router'
+import { listGroups, type BotGroup } from '@/api/groups'
+import { listBots, type BotSpec } from '@/api/bots'
+import { listTickets, type TicketRow } from '@/api/tickets'
+import { needsHuman } from '@/utils/ticket'
+import GroupAvatar from '@/components/GroupAvatar.vue'
+import TicketDrawer from '@/components/TicketDrawer.vue'
+import GroupChatPane from './GroupChatPane.vue'
+import GroupInfoPanel from './GroupInfoPanel.vue'
+import CreateGroupDialog from './CreateGroupDialog.vue'
 
+const route = useRoute()
 const router = useRouter()
+
 const groups = ref<BotGroup[]>([])
 const bots = ref<BotSpec[]>([])
-const knownDirs = ref<string[]>([])
+const sessions = ref<SessionSummary[]>([])
+const tickets = ref<TicketRow[]>([])
 const loading = ref(false)
-const dialogVisible = ref(false)
-const saving = ref(false)
+const showArchived = ref(false)
+const keyword = ref('')
+const panelOpen = ref(false)
+const createVisible = ref(false)
+const drawerVisible = ref(false)
+const activeTicketId = ref('')
 
-const form = reactive({
-  name: '',
-  description: '',
-  work_dir: '',
-  router_bot_id: '',
-  bots: [] as string[],
-})
+const groupId = computed(() => String(route.params.id || ''))
+const group = computed(() => groups.value.find((g) => g.id === groupId.value) || null)
 
-const routerCandidates = computed(() => bots.value.filter((b) => b.enabled))
-const memberCandidates = computed(() => bots.value.filter((b) => b.enabled))
+const botMap = computed(() => new Map(bots.value.map((b) => [b.id, b])))
 
-const botName = computed(() => {
-  const m = new Map<string, string>()
-  for (const b of bots.value) m.set(b.id, b.name)
+/** 每个群的群会话（kind=superagent_home + group_id）：优先运行中的，其次最近开始的。 */
+const sessionOfGroup = computed(() => {
+  const m = new Map<string, SessionSummary>()
+  const mine = sessions.value.filter((s) => s.kind === 'superagent_home' && s.group_id)
+  mine.sort((a, b) => (a.started_at < b.started_at ? 1 : -1))
+  for (const s of mine) {
+    if (!m.has(s.group_id!)) m.set(s.group_id!, s)
+    else if (s.status === 'running') m.set(s.group_id!, s)
+  }
   return m
 })
 
-function routerName(id: string): string {
-  if (!id) return '未指定（默认 bot_router）'
-  return botName.value.get(id) || id
+const visibleGroups = computed(() => {
+  const arr = groups.value.filter((g) => (showArchived.value ? true : !g.archived))
+  const k = keyword.value.trim()
+  return k ? arr.filter((g) => g.name.includes(k) || (g.description || '').includes(k)) : arr
+})
+
+/** 群头像要成员，但列表接口不带成员：用群内工单的执行 Bot + 总管先凑，不够就只显示首字。 */
+const groupMembers = ref<Record<string, BotSpec[]>>({})
+
+function fmtListTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const sameDay = d.toDateString() === now.toDateString()
+  return sameDay ? d.toTimeString().slice(0, 5) : `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-async function load() {
+function previewOf(g: BotGroup): string {
+  const s = sessionOfGroup.value.get(g.id)
+  if (!s) return '还没有聊过'
+  if (s.status === 'running' || s.status === 'awaiting_child') return '总管正在处理…'
+  if (s.status === 'awaiting_clarify') return '总管在等你答复'
+  const human = tickets.value.filter((t) => t.group_id === g.id && needsHuman(t.status)).length
+  if (human) return `${human} 张工单等你处理`
+  return s.goal || '已聊过'
+}
+
+async function loadGroups() {
   loading.value = true
   try {
-    const res = await listGroups()
+    const res = await listGroups(true)
     groups.value = res.groups || []
   } catch (e) {
-    ElMessage.error('群列表加载失败：' + (e instanceof Error ? e.message : String(e)))
+    groups.value = []
   } finally {
     loading.value = false
   }
 }
-
 async function loadBots() {
+  try { bots.value = (await listBots()).bots || [] } catch { bots.value = [] }
+}
+async function loadSessions() {
+  try { sessions.value = (await listSessions(1000)) || [] } catch { sessions.value = [] }
+}
+async function loadTickets() {
+  try { tickets.value = (await listTickets({ limit: 200 })).tickets || [] } catch { tickets.value = [] }
+}
+
+async function loadMembersFor(gid: string) {
+  if (!gid || groupMembers.value[gid]) return
   try {
-    const res = await listBots()
-    bots.value = res.bots || []
-  } catch {
-    bots.value = []
-  }
+    const { listGroupMembers } = await import('@/api/groups')
+    const res = await listGroupMembers(gid)
+    groupMembers.value = { ...groupMembers.value, [gid]: (res.members || []).map((m) => botMap.value.get(m.bot_id)).filter(Boolean) as BotSpec[] }
+  } catch { /* 头像凑不出来就只显示首字 */ }
 }
 
-async function loadDirs() {
-  try {
-    const sessions = await listSessions(1000)
-    const map = new Map<string, string>()
-    for (const s of sessions) {
-      const d = s.work_dir || ''
-      if (!d) continue
-      map.set(normDir(d), d)
-    }
-    knownDirs.value = Array.from(map.values())
-  } catch {
-    knownDirs.value = []
-  }
+function select(g: BotGroup) {
+  if (g.id === groupId.value) return
+  router.push(`/groups/${g.id}`)
 }
 
-function openCreate() {
-  form.name = ''
-  form.description = ''
-  form.work_dir = ''
-  form.router_bot_id = ''
-  form.bots = []
-  dialogVisible.value = true
+const groupSessionSummary = computed(() => (group.value ? sessionOfGroup.value.get(group.value.id) || null : null))
+
+function onSessionCreated(s: Session) {
+  sessions.value = [{ ...s, kind: 'superagent_home', group_id: group.value?.id } as SessionSummary, ...sessions.value.filter((x) => x.id !== s.id)]
 }
 
-async function save() {
-  if (!form.name.trim()) {
-    ElMessage.warning('群名不能为空')
-    return
-  }
-  saving.value = true
-  try {
-    const res = await createGroup({
-      name: form.name.trim(),
-      description: form.description.trim(),
-      work_dir: form.work_dir.trim(),
-      router_bot_id: form.router_bot_id,
-      bots: form.bots,
-    })
-    dialogVisible.value = false
-    if (res.member_errors?.length) {
-      ElMessage.warning('群已建好，但部分 Bot 未拉入：' + res.member_errors.slice(0, 3).join('；'))
-    } else {
-      ElMessage.success('群已创建')
-    }
-    if (res.existing?.length) {
-      ElMessage.info(`该工作目录下已有 ${res.existing.length} 个群（同目录多群是允许的）`)
-    }
-    await load()
-    if (res.group?.id) router.push(`/groups/${res.group.id}`)
-  } catch (e) {
-    ElMessage.error('建群失败：' + (e instanceof Error ? e.message : String(e)))
-  } finally {
-    saving.value = false
-  }
+let ticketTimer: ReturnType<typeof setInterval> | null = null
+function scheduleTicketRefresh() {
+  if (ticketTimer) clearInterval(ticketTimer)
+  ticketTimer = setInterval(() => {
+    if (groupSessionSummary.value?.status === 'running') loadTickets()
+  }, 6000)
 }
 
-async function remove(g: BotGroup) {
-  try {
-    await archiveGroup(g.id)
-    ElMessage.success('已归档群')
-    await load()
-  } catch (e) {
-    ElMessage.error('归档失败：' + (e instanceof Error ? e.message : String(e)))
+watch(group, async (g) => {
+  panelOpen.value = false
+  if (g) {
+    await loadMembersFor(g.id)
+    loadTickets()
   }
-}
-
-onMounted(() => {
-  load()
-  loadBots()
-  loadDirs()
 })
+
+watch(() => route.path, () => { loadSessions() })
+
+onMounted(async () => {
+  await Promise.all([loadGroups(), loadBots()])
+  await Promise.all([loadSessions(), loadTickets()])
+  // 群头像需要成员：对列表里的群逐个补（量小，串行足够）
+  for (const g of groups.value.slice(0, 30)) await loadMembersFor(g.id)
+  // 没有 :id 时默认选中第一个群（像微信一样进来就有聊天窗口）
+  if (!groupId.value && visibleGroups.value.length) router.replace(`/groups/${visibleGroups.value[0].id}`)
+  scheduleTicketRefresh()
+})
+
+function openTicket(id: string) {
+  activeTicketId.value = id
+  drawerVisible.value = true
+}
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4 gap-3 flex-wrap">
-      <div>
-        <h2 class="text-lg font-bold text-ink">群</h2>
-        <p class="text-xs text-ink-2 mt-1">
-          群是项目边界：工单只能落在群目录里，总管只能派群成员。在群页里和总管说话、看工单进度。
-        </p>
+  <div class="h-full flex min-h-0 text-ink">
+    <!-- 左列：群列表 -->
+    <aside class="w-[300px] shrink-0 flex flex-col bg-card border-r border-line">
+      <div class="px-4 pt-4 pb-2 flex items-center gap-2">
+        <h2 class="text-base font-bold flex-1">群聊</h2>
+        <el-button circle size="small" title="发起群聊" @click="createVisible = true"><el-icon><Plus /></el-icon></el-button>
       </div>
-      <div class="flex items-center gap-2">
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="load">
-          <el-icon class="mr-1"><Refresh /></el-icon> 刷新
-        </el-button>
-        <el-button type="primary" @click="openCreate">
-          <el-icon class="mr-1"><Plus /></el-icon> 新建群
-        </el-button>
+      <div class="px-3 pb-2">
+        <el-input v-model="keyword" size="small" clearable placeholder="搜索群" class="!w-full">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
       </div>
-    </div>
-
-    <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3 items-stretch">
-      <el-card v-for="g in groups" :key="g.id" class="!border-line !bg-card group-card" shadow="never">
-        <div class="flex items-start gap-3">
-          <div class="w-9 h-9 rounded-lg bg-page border border-line flex items-center justify-center text-sm font-bold shrink-0">
-            {{ g.name.slice(0, 2) }}
-          </div>
+      <div class="flex-1 overflow-y-auto min-h-0">
+        <button
+          v-for="g in visibleGroups"
+          :key="g.id"
+          type="button"
+          class="list-item"
+          :class="{ 'list-item-on': g.id === groupId }"
+          @click="select(g)"
+        >
+          <GroupAvatar :name="g.name" :members="groupMembers[g.id]" :size="44" />
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-bold text-ink truncate">{{ g.name }}</span>
-              <el-tag v-if="g.archived" size="small" effect="plain" type="info">已归档</el-tag>
+            <div class="flex items-center gap-1.5">
+              <span class="text-sm font-medium truncate">{{ g.name }}</span>
+              <span v-if="g.archived" class="text-[10px] text-ink-3 border border-line rounded px-1 shrink-0">已归档</span>
+              <span class="ml-auto text-[11px] text-ink-3 shrink-0">{{ fmtListTime(sessionOfGroup.get(g.id)?.started_at) }}</span>
             </div>
-            <p class="text-[11px] text-ink-2 mt-0.5 font-mono truncate" :title="g.work_dir">{{ g.work_dir || '未指定工作目录' }}</p>
+            <div class="text-xs text-ink-2 truncate mt-0.5">{{ previewOf(g) }}</div>
           </div>
-          <el-dropdown trigger="click" class="shrink-0">
-            <el-button text>···</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item @click="router.push(`/groups/${g.id}`)">进入群</el-dropdown-item>
-                <el-dropdown-item divided @click="remove(g)">归档</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+        </button>
+        <div v-if="!visibleGroups.length && !loading" class="px-4 py-10 text-center text-xs text-ink-3">
+          还没有群。点右上角「+」发起一个。
         </div>
-
-        <p v-if="g.description" class="text-xs text-ink-2 mt-2 line-clamp-2 min-h-[2em]">{{ g.description }}</p>
-
-        <div class="mt-3 pt-2 border-t border-line text-[11px] text-ink-2 space-y-1">
-          <div class="truncate">总管：{{ routerName(g.router_bot_id) }}</div>
-          <div class="truncate" :title="g.project_key">项目键：{{ g.project_key || '-' }}</div>
-        </div>
-
-        <div class="mt-3 flex justify-end">
-          <el-button size="small" type="primary" plain @click="router.push(`/groups/${g.id}`)">进入群</el-button>
-        </div>
-      </el-card>
-    </div>
-
-    <div v-if="!loading && !groups.length" class="text-center text-sm text-ink-2 py-16">
-      <p>还没有群。</p>
-      <p class="mt-2">先建一个群（选一个已存在的工作目录），再拉几个 Bot 进去，就可以和总管说话了。</p>
-    </div>
-
-    <!-- 建群 -->
-    <el-dialog :model-value="dialogVisible" title="新建群" width="640px" :close-on-click-modal="false" @update:model-value="dialogVisible = $event">
-      <div class="space-y-3">
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="text-xs text-ink-2">群名 *</label>
-            <el-input v-model="form.name" placeholder="如「官网重构」「支付联调」" />
-          </div>
-          <div>
-            <label class="text-xs text-ink-2">群总管</label>
-            <el-select v-model="form.router_bot_id" class="!w-full" clearable placeholder="默认 bot_router">
-              <el-option v-for="b in routerCandidates" :key="b.id" :value="b.id" :label="b.name" />
-            </el-select>
-          </div>
-        </div>
-
-        <div>
-          <label class="text-xs text-ink-2">一句话说明</label>
-          <el-input v-model="form.description" placeholder="这个群在做什么" />
-        </div>
-
-        <div>
-          <label class="text-xs text-ink-2">工作目录（必须已存在；工单只能落在这个目录里）</label>
-          <WorkDirPicker v-model="form.work_dir" placeholder="选择已存在的工作目录" :existing="knownDirs" />
-        </div>
-
-        <div>
-          <label class="text-xs text-ink-2">拉入 Bot（可稍后在本群页里再拉）</label>
-          <el-select v-model="form.bots" multiple filterable class="!w-full" placeholder="选择 Bot">
-            <el-option v-for="b in memberCandidates" :key="b.id" :value="b.id" :label="`${b.name}${b.description ? ' · ' + b.description : ''}`" />
-          </el-select>
-        </div>
-
-        <p class="text-[11px] text-ink-2">
-          提示：同一工作目录允许多个群；总管只能在这个群的成员里挑人执行工单，挑不到就说明"该拉人"。
-        </p>
       </div>
-      <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">创建</el-button>
-      </template>
-    </el-dialog>
+      <div class="px-4 py-2 border-t border-line flex items-center justify-between text-[11px] text-ink-3">
+        <span>{{ visibleGroups.length }} 个群</span>
+        <el-checkbox v-model="showArchived" size="small" label="显示已归档" />
+      </div>
+    </aside>
+
+    <!-- 右侧：聊天窗口 -->
+    <main v-if="group" class="flex-1 flex min-w-0 min-h-0">
+      <div class="flex-1 flex flex-col min-w-0 min-h-0">
+        <header class="h-[52px] shrink-0 px-5 flex items-center gap-3 bg-card border-b border-line">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <h3 class="text-sm font-bold truncate">{{ group.name }}</h3>
+              <span class="text-xs text-ink-3">{{ groupMembers[groupId]?.length || 0 }} 人</span>
+              <span v-if="groupSessionSummary?.status === 'running'" class="text-[11px] text-primary">· 总管在忙</span>
+            </div>
+            <div class="text-[11px] text-ink-3 font-mono truncate" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
+          </div>
+          <el-button v-if="groupSessionSummary" text size="small" class="!text-ink-2" title="在会话页打开（完整思考链与监控）" @click="router.push({ path: '/session', query: { id: groupSessionSummary.id } })">会话页</el-button>
+          <el-button circle text size="small" class="!text-ink-2" title="群信息" :class="{ '!text-primary': panelOpen }" @click="panelOpen = !panelOpen">
+            <el-icon><More /></el-icon>
+          </el-button>
+        </header>
+        <GroupChatPane
+          :key="groupId"
+          :group="group"
+          :bots="bots"
+          :tickets="tickets.filter((t) => t.group_id === groupId)"
+          :session-summary="groupSessionSummary"
+          @session-created="onSessionCreated"
+          @settled="loadTickets(); loadSessions()"
+          @open-ticket="openTicket"
+        />
+      </div>
+      <aside v-if="panelOpen" class="w-[300px] shrink-0 border-l border-line bg-card overflow-hidden">
+        <GroupInfoPanel
+          :group="group"
+          :members="groupMembers[groupId] || []"
+          :bots="bots"
+          :tickets="tickets.filter((t) => t.group_id === groupId)"
+          @changed="loadGroups(); groupMembers = {}; loadMembersFor(groupId)"
+          @open-ticket="openTicket"
+        />
+      </aside>
+    </main>
+    <main v-else class="flex-1 flex items-center justify-center bg-page">
+      <div class="text-center text-ink-3">
+        <el-icon class="text-5xl"><ChatDotRound /></el-icon>
+        <div class="text-sm mt-3">{{ groups.length ? '从左侧选一个群' : '还没有群' }}</div>
+        <div class="text-xs mt-1">{{ groups.length ? '' : '点左上角「+」发起群聊，拉 Bot 进来，然后对总管说要做什么' }}</div>
+      </div>
+    </main>
+
+    <CreateGroupDialog v-model:visible="createVisible" @created="loadGroups().then(() => router.push(`/groups/${$event.id}`))" />
+    <TicketDrawer v-model:visible="drawerVisible" :ticket-id="activeTicketId" :bots="bots" />
   </div>
 </template>
 
 <style scoped>
-.line-clamp-2 {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.list-item {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px; text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--bma-border) 60%, transparent); transition: background .15s;
 }
-.group-card {
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
-}
-.group-card:hover {
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  border-color: var(--bma-primary, #409eff) !important;
-}
+.list-item:hover { background: var(--bma-page); }
+.list-item-on, .list-item-on:hover { background: var(--bma-primary-soft); }
 </style>

@@ -122,8 +122,8 @@ const menuGroups = [
     // SuperAgent / Bot 模式（2026-12-04，批次 C）：群是项目边界，Bot 是群里的人，工单是执行单元。
     title: '协作',
     items: [
-      { path: '/groups', title: '群', icon: 'ChatLineSquare' },
-      { path: '/bots', title: 'Bot 花名册', icon: 'Avatar' },
+      { path: '/groups', title: '群聊', icon: 'ChatDotRound' },
+      { path: '/bots', title: '花名册', icon: 'Avatar' },
       { path: '/tickets', title: '工单', icon: 'Tickets' },
     ],
   },
