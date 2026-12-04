@@ -62,6 +62,11 @@ export function updateGroup(id: string, req: UpdateGroupRequest): Promise<{ grou
   return fetchJson(`/groups/${id}`, { method: 'PUT', body: JSON.stringify(req) })
 }
 
+/** 让轻量模型按群里的需求重新取名（返回「××工作群」）；context 可选=首句/最近几条发言。 */
+export function autoNameGroup(id: string, context?: string): Promise<{ name: string }> {
+  return fetchJson(`/groups/${id}/auto-name`, { method: 'POST', body: JSON.stringify({ context: context || '' }) })
+}
+
 /** 归档群（软删除：群比会话长命，底账不物理删）。 */
 export function archiveGroup(id: string): Promise<{ archived: string }> {
   return fetchJson(`/groups/${id}`, { method: 'DELETE' })

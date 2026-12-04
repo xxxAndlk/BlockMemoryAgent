@@ -11,7 +11,7 @@ import { ElMessage } from 'element-plus'
 import type { Session, SessionEvent, ClarifyPending } from '@/types'
 import { createSession, getSession, sendMessage, stopSession } from '@/api/session'
 import type { SessionSummary } from '@/types'
-import { updateGroup, type BotGroup } from '@/api/groups'
+import { autoNameGroup, type BotGroup } from '@/api/groups'
 import type { BotSpec } from '@/api/bots'
 import type { TicketRow } from '@/api/tickets'
 import { useSessionStream } from '@/composables/useSessionStream'
@@ -20,7 +20,7 @@ import { groupEventsToTurns, settleTurnsBySessionStatus, toolHeadline, type Turn
 import { submitClarify } from '@/views/session/chat/utils/clarifySubmit'
 import { renderMd } from '@/utils/markdown'
 import { ticketStatusMeta } from '@/utils/ticket'
-import { workGroupName } from '@/utils/naming'
+
 import BotAvatar from '@/components/BotAvatar.vue'
 
 const props = defineProps<{
@@ -284,16 +284,15 @@ async function send() {
   }
 }
 
-/** 按群里第一句话改群名。群名是用户可见的"这个群在做什么"，比「未命名工作群」好认得多；
- *  命名失败只提示不阻断——聊天照常。 */
+/** 按群里第一句话起群名：交给后端轻量模型读懂语义后取名（「××工作群」），
+ *  这里不再拿首句截几个字——截出来的既不是项目也不是动作。
+ *  后端只覆盖占位名（「未命名工作群」），命名失败静默，聊天照常。 */
 async function nameGroupFromMessage(text: string) {
-  const name = workGroupName(text)
-  if (!name || name === props.group.name) return
   try {
-    const res = await updateGroup(props.group.id, { name })
-    if (res?.group?.name) emit('group-renamed', res.group.name)
+    const res = await autoNameGroup(props.group.id, text)
+    if (res?.name) emit('group-renamed', res.name)
   } catch {
-    /* 改名失败不影响这次对话 */
+    /* 起名失败不影响这次对话，群名保持占位名，用户可在群信息里改名或重新取名 */
   }
 }
 

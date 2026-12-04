@@ -1790,6 +1790,11 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	go s.runSession(sess)
 	// 会话短标题（2026-11-26）：轻量模型异步生成，不阻塞会话启动；失败回落 goal 首行截断。
 	go s.generateSessionTitle(sess, goal)
+	// 群名（2026-12-04）：总管入口第一句话落地后，让轻量模型读懂后起名（「××工作群」）。
+	// 只在占位名时生效——用户自己起的群名不覆盖。
+	if kind == KindSuperagentHome && groupID != "" {
+		go s.generateGroupName(groupID, goal)
+	}
 	// 返回转换后的公共 Session DTO。
 	return toReactAgentSession(sess), nil
 }

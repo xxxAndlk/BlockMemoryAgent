@@ -350,6 +350,40 @@ func UpdateBotGroup(ctx context.Context, db *sql.DB, owner, id string, patch Bot
 	return nil
 }
 
+// GetBotGroupByID 按 id 取群（自动命名用：群 id 全局唯一，不需要 owner）。
+func GetBotGroupByID(ctx context.Context, db *sql.DB, id string) (BotGroupRow, bool, error) {
+	if db == nil {
+		return BotGroupRow{}, false, fmt.Errorf("get bot group: db is nil")
+	}
+	var g BotGroupRow
+	err := db.QueryRowContext(ctx, `
+		SELECT id, owner, name, work_dir, project_key, description, router_bot_id,
+		       created_at, updated_at, archived
+		  FROM bot_groups WHERE id = $1`, id).
+		Scan(&g.ID, &g.Owner, &g.Name, &g.WorkDir, &g.ProjectKey, &g.Description,
+			&g.RouterBotID, &g.CreatedAt, &g.UpdatedAt, &g.Archived)
+	if err == sql.ErrNoRows {
+		return BotGroupRow{}, false, nil
+	}
+	if err != nil {
+		return BotGroupRow{}, false, fmt.Errorf("get bot group %s: %w", id, err)
+	}
+	return g, true, nil
+}
+
+// RenameBotGroupByID 按 id 改名（轻量模型自动命名落库；群 id 唯一，不需要 owner）。
+// 只动 name 与 updated_at，其他列一概不碰。
+func RenameBotGroupByID(ctx context.Context, db *sql.DB, id, name string) error {
+	if db == nil {
+		return fmt.Errorf("rename bot group: db is nil")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE bot_groups SET name = $1, updated_at = now() WHERE id = $2`, name, id); err != nil {
+		return fmt.Errorf("rename bot group %s: %w", id, err)
+	}
+	return nil
+}
+
 // ProjectKeyForDir 由工作目录推导项目键。
 //
 // **必须与 NormalizeProjectKey 同口径**（转斜杠、统一小写、去尾斜杠）：

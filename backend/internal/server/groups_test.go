@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"errors"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -222,12 +223,18 @@ func TestGroupCreate_RejectsMissingWorkDir(t *testing.T) {
 }
 
 // 群名必填。
-func TestGroupCreate_RequiresName(t *testing.T) {
+// 群名可留空（2026-12-04）：前端按群里第一句话让轻量模型取名，建群时只落占位名
+// 「未命名工作群」；这里断言 200 且名字是占位名（不是 400 拒绝）。
+func TestGroupCreate_EmptyNameFallsBackToPlaceholder(t *testing.T) {
 	fs := newFakeGroupStore()
 	r, _ := newGroupTestServer(t, fs)
-	w, _ := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"work_dir": t.TempDir()})
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("空群名 code=%d，期望 400", w.Code)
+	w, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"work_dir": t.TempDir()})
+	if w.Code != http.StatusOK {
+		t.Fatalf("空群名 code=%d，期望 200", w.Code)
+	}
+	g := out["group"].(map[string]any)
+	if g["name"] != "未命名工作群" {
+		t.Errorf("空群名落库 name=%v，期望占位名「未命名工作群」", g["name"])
 	}
 }
 
@@ -304,5 +311,38 @@ func TestGroupCreate_NormalizesWorkDir(t *testing.T) {
 	got := g["work_dir"].(string)
 	if !filepath.IsAbs(got) {
 		t.Errorf("work_dir = %q，期望绝对路径", got)
+	}
+}
+
+// 重新取名端点：AutoNameFn 未接线时 503，接线后返回模型名并原样透出错误。
+func TestGroupAutoName(t *testing.T) {
+	fs := newFakeGroupStore()
+	r, _ := newGroupTestServer(t, fs)
+	dir := t.TempDir()
+	_, out := groupDoJSON(t, r, http.MethodPost, "/groups", map[string]any{"name": "未命名工作群", "work_dir": dir})
+	gid := out["group"].(map[string]any)["id"].(string)
+
+	// 未接线 → 503（模型/存储不可用时不假装成功）
+	w, _ := groupDoJSON(t, r, http.MethodPost, "/groups/"+gid+"/auto-name", map[string]any{})
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未接线 code=%d，期望 503", w.Code)
+	}
+
+	_, h := newGroupTestServer(t, fs)
+	rg := gin.New()
+	h.AutoNameFn = func(ctx context.Context, groupID, seed string) (string, error) {
+		if seed == "" {
+			return "", errors.New("这个群还没有可据以取名的内容")
+		}
+		return "登录接口加限流工作群", nil
+	}
+	h.RegisterRoutes(rg)
+	w, out = groupDoJSON(t, rg, http.MethodPost, "/groups/"+gid+"/auto-name", map[string]any{"context": "把登录接口加上限流"})
+	if w.Code != http.StatusOK || out["name"] != "登录接口加限流工作群" {
+		t.Errorf("取名失败 code=%d body=%v", w.Code, out)
+	}
+	w, out = groupDoJSON(t, rg, http.MethodPost, "/groups/"+gid+"/auto-name", map[string]any{})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("无种子 code=%d，期望 400（body=%v）", w.Code, out)
 	}
 }

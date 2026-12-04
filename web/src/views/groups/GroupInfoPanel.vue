@@ -4,7 +4,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  addGroupMember, removeGroupMember, setGroupRouter, archiveGroup, updateGroup,
+  addGroupMember, removeGroupMember, setGroupRouter, archiveGroup, updateGroup, autoNameGroup,
   type BotGroup,
 } from '@/api/groups'
 import type { BotSpec } from '@/api/bots'
@@ -52,6 +52,23 @@ async function addMember() {
     ElMessage.error('拉人失败：' + (e instanceof Error ? e.message : String(e)))
   } finally {
     adding.value = false
+  }
+}
+
+// 让模型读懂群里的需求重新取名（「××工作群」）。种子交给后端：它回落到本群最近的会话 goal。
+const naming = ref(false)
+async function autoName() {
+  naming.value = true
+  try {
+    const res = await autoNameGroup(props.group.id)
+    if (res?.name) {
+      ElMessage.success('群名已更新：' + res.name)
+      emit('changed')
+    }
+  } catch (e) {
+    ElMessage.error('取名失败：' + (e instanceof Error ? e.message : String(e)))
+  } finally {
+    naming.value = false
   }
 }
 
@@ -121,6 +138,7 @@ async function archive() {
       <div class="flex items-center gap-1.5">
         <h3 class="text-sm font-bold truncate">{{ group.name }}</h3>
         <button type="button" class="text-[11px] text-ink-3 hover:text-primary shrink-0" title="改群名" @click="rename">改名</button>
+        <button type="button" class="text-[11px] text-ink-3 hover:text-primary shrink-0 disabled:opacity-50" title="让模型按群里的需求重新取名" :disabled="naming" @click="autoName">{{ naming ? '取名中…' : '重新取名' }}</button>
       </div>
       <p class="text-xs text-ink-2 mt-1 leading-relaxed">{{ group.description || '暂无群说明' }}</p>
       <div class="mt-2 text-[11px] text-ink-3 font-mono break-all" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>

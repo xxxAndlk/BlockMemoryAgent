@@ -379,6 +379,26 @@ func (s *SessionStore) RecentHistories(ctx context.Context, limit int) ([]*Sessi
 //   - id:  会话 ID (session-N)。
 //
 // 返回: 历史记录指针; 未找到返回 (nil, nil)。
+// SessionGoalByGroup 取某个群最近一条会话的 goal（自动命名种子）：群会话是"这个群在做什么"
+// 的原始表述，没有会话就返回空串（调用方回落到群名/目录）。
+func (s *SessionStore) SessionGoalByGroup(ctx context.Context, groupID string) (string, error) {
+	if s.db == nil || groupID == "" {
+		return "", nil
+	}
+	var goal string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT goal FROM session_history
+		 WHERE group_id = $1 AND goal <> ''
+		 ORDER BY created_at DESC LIMIT 1`, groupID).Scan(&goal)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("session goal by group %s: %w", groupID, err)
+	}
+	return goal, nil
+}
+
 func (s *SessionStore) GetHistoryByID(ctx context.Context, id string) (*SessionHistoryRecord, error) {
 	var r SessionHistoryRecord
 	var toolRaw, memRaw []byte

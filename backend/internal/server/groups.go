@@ -10,6 +10,7 @@
 //   - POST   /api/groups/:id/members        — 拉 Bot 进群
 //   - DELETE /api/groups/:id/members/:bot   — 踢 Bot 出群（只标 left_at）
 //   - POST   /api/groups/:id/router         — 指定群总管 Bot
+//   - POST   /api/groups/:id/auto-name      — 让轻量模型按群里的需求重新取名（「××工作群」）
 //
 // **三条已定语义（2026-12-02 用户认可）在这里的落点**：
 //  1. 建群不做"复用"拦截：同一 work_dir 允许多群，响应里附 existing 提示已有群；
@@ -55,6 +56,9 @@ type GroupHandler struct {
 	Owner string
 	// BotExists 校验 Bot 存在（拉人进群前），nil 时跳过校验（测试路径）。
 	BotExists func(ctx context.Context, botID string) (bool, error)
+	// AutoNameFn 让轻量模型按需求文本重新给群取名并落库（返回新名）。
+	// nil 时端点 503（模型/存储未接线）；失败返回 error 由 handler 转 400。
+	AutoNameFn func(ctx context.Context, groupID, seed string) (string, error)
 }
 
 // RegisterRoutes 注册 /groups/* 路由（挂在 /api 鉴权组下）。
@@ -68,6 +72,7 @@ func (h *GroupHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.POST("/groups/:id/members", h.AddMember)
 	rg.DELETE("/groups/:id/members/:bot_id", h.RemoveMember)
 	rg.POST("/groups/:id/router", h.SetRouter)
+	rg.POST("/groups/:id/auto-name", h.AutoName)
 }
 
 func (h *GroupHandler) guard(c *gin.Context) bool {
@@ -266,6 +271,38 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 }
 
 // ListMembers GET /api/groups/:id/members —— 在线成员。
+// AutoName 让轻量模型读懂群里的需求后重新取名（用户点「重新取名」时调用）。
+// 请求体可选 {context}：给了就用它当种子（前端可带首句 + 最近几条），
+// 空则回落到本群最近一条会话的 goal。返回 {name}。
+func (h *GroupHandler) AutoName(c *gin.Context) {
+	if !h.guard(c) {
+		return
+	}
+	if h.AutoNameFn == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "自动命名未接线（模型或存储不可用）"})
+		return
+	}
+	var req struct {
+		Context string `json:"context"`
+	}
+	_ = c.ShouldBindJSON(&req) // 允许空体
+	group, ok, err := h.Store.GetBotGroup(c.Request.Context(), h.Owner, c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "读群失败: " + err.Error()})
+		return
+	}
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "群不存在"})
+		return
+	}
+	name, err := h.AutoNameFn(c.Request.Context(), group.ID, strings.TrimSpace(req.Context))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"name": name})
+}
+
 func (h *GroupHandler) ListMembers(c *gin.Context) {
 	if !h.guard(c) {
 		return

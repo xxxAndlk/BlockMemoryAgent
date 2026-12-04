@@ -1633,6 +1633,13 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 				return ok, err
 			}
 		}
+		// 群名自动生成（2026-12-04）：轻量模型读懂群里的需求后起名，返回「××工作群」。
+		// 会话创建时也会异步自动命名（占位名才覆盖），这里是用户点「重新取名」的手动入口。
+		if agentSvc != nil {
+			groupHandler.AutoNameFn = func(ctx context.Context, groupID, seed string) (string, error) {
+				return agentSvc.AutoNameGroup(ctx, groupID, seed)
+			}
+		}
 	}
 
 	// 第十九步附a3：工单只读端点（2026-12-04，批次 C1）。
