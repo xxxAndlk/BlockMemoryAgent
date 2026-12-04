@@ -192,6 +192,17 @@ func wireSuperagentRuntime(
 	superagent.ReconcileOpenTickets(ctx, db, owner)
 
 	// 3) 控制命令（B5）：群会话里的 /accept /return /cancel /status 直接落状态机。
+	//    /return 后自动重派同一 Bot：退回的那张单没有模型轮次接手（见 Gate.Redispatch）。
+	w.Gate.Redispatch = func(ctx context.Context, ticketID, seed string) error {
+		tk, err := w.Core.Get(ctx, ticketID)
+		if err != nil {
+			return err
+		}
+		_, err = w.Executor.Run(redispatchCtx(ctx, tk.SessionID), superagent.RunRequest{
+			TicketID: ticketID, SeedGoal: seed,
+		})
+		return err
+	}
 	svc.SetTicketCommandHandler(func(ctx context.Context, _ string, groupID, text string) (bool, string, error) {
 		res := w.Gate.ExecuteCommand(ctx, w.Core, owner, groupID, text)
 		superagent.LogCommand(groupID, text, res)
@@ -247,4 +258,19 @@ func wireSuperagentRuntime(
 // truncateForWire 截断用于审计载荷的文本（runes，不切坏 UTF-8）。
 func truncateForWire(s string, max int) string {
 	return textutil.TruncateRunes(s, max, "…")
+}
+
+// redispatchCtx 给"非模型轮次里发起的派工"补上父 Agent 身份。
+//
+// 控制命令（/return）走的是 HTTP 请求 ctx，里面没有 agent/session——派发内核
+// 会直接报 "missing parent agent context"（2026-12-04 实测：退回自动重派立刻失败，
+// 工单掉进 failed）。会话顶层 Agent 的 ID 就是会话 ID（子 Agent 形如
+// `<session>/bot:<id>-N`，前缀即父），所以补这两个值即可，与 workflow 的
+// `tool.WithAgentID(ctx, run.SessionID)` 同一口径。
+func redispatchCtx(ctx context.Context, sessionID string) context.Context {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ctx
+	}
+	return tool.WithAgentID(tool.WithSessionID(ctx, sessionID), sessionID)
 }

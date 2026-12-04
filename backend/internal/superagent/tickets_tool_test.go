@@ -41,6 +41,17 @@ func seedGroup(t *testing.T, core *Core, owner, groupID string) {
 	})
 }
 
+// requireCoreDB 真库用例的统一跳过口径（仓库约定：TICKET_TEST_PG_DSN 未设即 skip）。
+//
+// 为什么单独抽一个：这些用例要验"状态机 + 落库"的联合效果，没有库时 Core 全是
+// ErrCoreNotReady，断言只能失败——直接 skip 比让 CI 变红诚实。
+func requireCoreDB(t *testing.T, core *Core) {
+	t.Helper()
+	if core == nil || core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+}
+
 func newTestCore(t *testing.T) *Core {
 	t.Helper()
 	if os.Getenv("TICKET_TEST_PG_DSN") == "" {
@@ -86,6 +97,7 @@ func TestCreateTicketTool_MissingFieldsRejected(t *testing.T) {
 // session_id（工单必须落在当前大群会话下，否则跨会话泄漏）。
 func TestCreateTicketTool_SessionAndOwnerFromContext(t *testing.T) {
 	core := newTestCore(t)
+	requireCoreDB(t, core)
 	tool := &createTicketTool{deps: NewTicketToolDeps(core, "sess-real", nil)}
 
 	res := tool.Execute(context.Background(), map[string]any{
@@ -126,6 +138,7 @@ func TestCreateTicketTool_SessionAndOwnerFromContext(t *testing.T) {
 // 而不是被工具自己放行。
 func TestAssignTicketTool_GoesThroughStateMachine(t *testing.T) {
 	core := newTestCore(t)
+	requireCoreDB(t, core)
 	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
 	res := mk.Execute(context.Background(), map[string]any{
 		"title": "T", "goal": "G", "bot_id": "bot-scout",
@@ -174,6 +187,7 @@ func TestAssignTicketTool_GoesThroughStateMachine(t *testing.T) {
 // 派工时指定不存在的 Bot 必须拒绝，不能落一个指向空的身份。
 func TestAssignTicketTool_UnknownBotRejected(t *testing.T) {
 	core := newTestCore(t)
+	requireCoreDB(t, core)
 	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s1", nil)}
 	res := mk.Execute(context.Background(), map[string]any{"title": "T", "goal": "G"})
 	var created struct {
@@ -229,7 +243,9 @@ func TestGetTicketTool_NotFound(t *testing.T) {
 }
 
 func TestListTicketsTool_DefaultLimitCapped(t *testing.T) {
-	tool := &listTicketsTool{deps: NewTicketToolDeps(newTestCore(t), "s1", nil)}
+	core := newTestCore(t)
+	requireCoreDB(t, core)
+	tool := &listTicketsTool{deps: NewTicketToolDeps(core, "s1", nil)}
 	res := tool.Execute(context.Background(), map[string]any{"limit": 99999})
 	if !res.Success {
 		t.Fatalf("失败: %s", res.Error)
@@ -400,6 +416,7 @@ func TestTicketTool_SessionFollowsContext(t *testing.T) {
 // 把 Bot 拉进来，而不是换个 Bot 瞎猜。
 func TestAssignTicketTool_RejectsNonGroupMember(t *testing.T) {
 	core := newTestCore(t)
+	requireCoreDB(t, core)
 	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s-group", nil)}
 	res := mk.Execute(context.Background(), map[string]any{
 		"title": "T", "goal": "G",
@@ -461,6 +478,7 @@ func TestAssignTicketTool_RejectsNonGroupMember(t *testing.T) {
 // 但生产装配必须接上——wireSuperAgent 里接了。
 func TestAssignTicketTool_NoGroupHookSkipsCheck(t *testing.T) {
 	core := newTestCore(t)
+	requireCoreDB(t, core)
 	mk := &createTicketTool{deps: NewTicketToolDeps(core, "s-nohook", nil)}
 	res := mk.Execute(context.Background(), map[string]any{"title": "T", "goal": "G"})
 	var created struct {

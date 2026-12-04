@@ -56,7 +56,7 @@ func (g *Gate) ExecuteCommand(ctx context.Context, core *Core, owner, groupID, t
 	case "accept":
 		return g.cmdTransition(ctx, core, owner, groupID, arg, name, ticket.StatusDone, "验收通过", "已验收")
 	case "return":
-		return g.cmdTransition(ctx, core, owner, groupID, arg, name, ticket.StatusReady, "退回返工", "已退回返工")
+		return g.cmdReturn(ctx, core, owner, groupID, arg)
 	case "cancel":
 		return g.cmdTransition(ctx, core, owner, groupID, arg, name, ticket.StatusCancelled, "取消工单", "已取消")
 	default:
@@ -89,6 +89,41 @@ func (g *Gate) cmdTransition(ctx context.Context, core *Core, owner, groupID, ar
 	return CommandResult{Handled: true,
 		Reply: fmt.Sprintf("%s：%s（%s，当前 %s）", doneText, ticketTitle(row), shortTicketID(row.ID),
 			ticket.Status(row.Status).Label())}
+}
+
+// cmdReturn 退回返工 + 自动重派（`pending_acceptance → ready → assigned`）。
+//
+// 与 cmdTransition 的差别只有一步：退完必须把同一个 Bot 再拉起来。不退而只
+// 标 ready 会让工单停在"已退回、没人管"——用户在群里看到的是一条回复，
+// 背后什么也没发生（2026-12-04 真跑实证：attempt 2 的 ready 单挂了 120 秒）。
+// 重派失败不回滚 ready（ready 是事实），把原因写进回复让用户看到。
+func (g *Gate) cmdReturn(ctx context.Context, core *Core, owner, groupID, arg string) CommandResult {
+	ref, extra := splitRefNote(arg)
+	id, reply, rerr := resolveTicketRef(ctx, core, owner, groupID, ref)
+	if id == "" {
+		return CommandResult{Handled: true, Reply: reply, Err: rerr}
+	}
+	note := "退回返工"
+	if extra != "" {
+		note = note + "：" + extra
+	}
+	row, err := core.Transition(ctx, TransitionRequest{
+		TicketID: id, To: ticket.StatusReady, Actor: ticket.ActorHuman, ActorID: "human", Note: note,
+	})
+	if err != nil {
+		return CommandResult{Handled: true,
+			Reply: fmt.Sprintf("/return %s 未执行：%v", shortTicketID(id), err), Err: err}
+	}
+	head := fmt.Sprintf("已退回返工：%s（%s，第 %d 次尝试）", ticketTitle(row), shortTicketID(row.ID), row.AttemptNo)
+	if strings.TrimSpace(row.BotID) == "" || g.Redispatch == nil {
+		// 没有接单 Bot / 执行器未接线：只能停在 ready，让用户知道要人工派工。
+		return CommandResult{Handled: true, Reply: head + "；没有接单 Bot，工单停在待派发状态"}
+	}
+	if derr := g.Redispatch(ctx, row.ID, note); derr != nil {
+		return CommandResult{Handled: true,
+			Reply: fmt.Sprintf("%s；重新派发失败：%v（工单停在待派发，可用 /status 查看）", head, derr), Err: derr}
+	}
+	return CommandResult{Handled: true, Reply: head + "，已重新派给 " + row.BotID + " 继续做"}
 }
 
 // cmdStatus 只读状态查询。

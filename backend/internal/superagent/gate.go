@@ -13,6 +13,7 @@ package superagent
 //   5. 其他（大群顶层）  → Router
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -119,7 +120,16 @@ func ParseCommand(text string) (name, arg string, ok bool) {
 }
 
 // Gate 分流闸门。无状态，可并发使用。
-type Gate struct{}
+type Gate struct {
+	// Redispatch 退回返工后的自动重派（`/return` 专用，nil = 只退不派）。
+	//
+	// 为什么需要它：`/return` 把单退回 ready 后**没有人会再去 assign**——总管
+	// 已在这一轮回答完，用户在群里退回的下一跳没有模型轮次接手。实测工单会
+	// 停在 ready（attempt+1）直到下次有人说话，等于"退回"这个动作什么也没发生。
+	// 接单 Bot 已经记在 tickets.bot_id 上，重派是确定性的续跑而不是路由决策，
+	// 所以由命令层直接派（等价于 assign_ticket 的第二步）。
+	Redispatch func(ctx context.Context, ticketID, seed string) error
+}
 
 // NewGate 构造闸门。
 func NewGate() *Gate { return &Gate{} }
