@@ -255,6 +255,11 @@ const (
 	// 经 ForwardLiveEvent 注入）：会话层落 kind=workflow_unit 事件（Detail 带
 	// run_id/unit_id/from/to），监控页可见。Tool 字段承载 run_id。
 	LiveEventWorkflowUnit = "workflow_unit"
+	// LiveEventTicketStatus 是工单状态迁移播报（2026-12-05，SuperAgent C2 事件档）：
+	// superagent.Core 的观察者经 ForwardLiveEvent 注入，会话层落 kind=ticket_status，
+	// Detail 带 ticket_id/from/to/title/bot_id。群页拿它即时刷新工单卡，不再只靠轮询。
+	// 值与 server/eventkind.TicketStatus、superagent.EventTicketStatus 同一字面量。
+	LiveEventTicketStatus = "ticket_status"
 )
 
 // LiveEvent 是 ReAct 运行过程中的实时进度事件，

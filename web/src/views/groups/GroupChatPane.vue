@@ -38,6 +38,9 @@ const emit = defineEmits<{
   'open-ticket': [id: string]
   /** 群名按第一条消息自动生成并已落库：父级刷新列表与标题 */
   'group-renamed': [name: string]
+  /** 收到工单状态类事件（ticket_status / ticket_result / ticket_notice）：
+   *  父级立即重拉工单，不必等 6 秒轮询（事件档是即时刷新的来源，轮询只是兜底）。 */
+  'tickets-changed': []
 }>()
 
 const session = ref<Session | null>(null)
@@ -111,6 +114,10 @@ function startStream(s: Session) {
         clarifyAck.value = false
         if (session.value) session.value = { ...session.value, status: 'awaiting_clarify' }
         return
+      }
+      // 工单状态类事件：立刻通知父级重拉（后端每次迁移/建单都会发一条）。
+      if (['ticket_status', 'ticket_result', 'ticket_notice'].includes(String((ev as any).kind || ''))) {
+        emit('tickets-changed')
       }
       if ((ev as any).type === 'tool_call' || (ev as any).type === 'user_message' || (ev as any).kind === 'assistant_text') {
         liveStreaming.value = ''

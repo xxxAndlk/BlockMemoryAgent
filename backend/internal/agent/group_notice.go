@@ -25,6 +25,23 @@ import (
 
 // AppendGroupNotice 往会话里追加一条工单回执（Outbox.Deliver 的实体）。
 func (s *ReactService) AppendGroupNotice(ctx context.Context, sessionID, text string) error {
+	return s.appendGroupEvent(ctx, sessionID, text, "", eventkind.TicketResult, true)
+}
+
+// AppendTicketStatusEvent 追加一条工单状态播报（C2 事件档，`kind=ticket_status`）。
+//
+// 与回执的区别：回执进 system 角色（总管下一轮要读到"这张单完成了"），状态播报
+// **不进消息体**——它只是给 UI 的事件（前端折进调试档）。每迁移一次发一条，
+// 若也塞进 session.Messages，总管会被一串"待就绪→就绪→已派工"淹没。
+//
+// 会话可能已结算不在内存（/accept 发生在回合结束之后）：懒恢复再写，写不进去
+// 只告警——状态迁移本身已经落库，UI 少一条播报不算事实丢失。
+func (s *ReactService) AppendTicketStatusEvent(ctx context.Context, sessionID, text, detailJSON string) error {
+	return s.appendGroupEvent(ctx, sessionID, text, detailJSON, eventkind.TicketStatus, false)
+}
+
+// appendGroupEvent 懒恢复会话后追加一条事件（systemText 非空时同时进 system 消息）。
+func (s *ReactService) appendGroupEvent(ctx context.Context, sessionID, text, detailJSON, kind string, intoMessages bool) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return fmt.Errorf("append group notice: empty text")
@@ -45,13 +62,25 @@ func (s *ReactService) AppendGroupNotice(ctx context.Context, sessionID, text st
 		return fmt.Errorf("append group notice: session %s vanished", sessionID)
 	}
 	// 回执进 system 角色：下一轮 LLM 读到的是"事实"，不是用户新指令。
-	session.Messages = append(session.Messages, Message{
-		Role:      string(enums.ChatRoleSystem),
-		Content:   "[工单回执] " + text,
-		Timestamp: time.Now(),
-	})
+	if intoMessages {
+		session.Messages = append(session.Messages, Message{
+			Role:      string(enums.ChatRoleSystem),
+			Content:   "[工单回执] " + text,
+			Timestamp: time.Now(),
+		})
+	}
 	s.store.mu.Unlock()
 
-	s.store.addEvent(session, eventkind.System, "System", text, eventkind.TicketResult, "", "", "", "", true)
+	agentName := "System"
+	eventType := eventkind.System
+	if kind == eventkind.TicketStatus {
+		// 状态播报是调试档事件（stats），不是对白里的 system 消息。
+		agentName, eventType = "工单", eventkind.Stats
+	}
+	if detailJSON != "" {
+		s.store.addEventDetail(session, eventType, agentName, text, kind, "", "", "", "", true, detailJSON)
+	} else {
+		s.store.addEvent(session, eventType, agentName, text, kind, "", "", "", "", true)
+	}
 	return nil
 }

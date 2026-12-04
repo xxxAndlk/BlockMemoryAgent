@@ -28,6 +28,8 @@ type Core struct {
 	// maxRetry CAS 冲突时的重读重算次数。冲突意味着并发改同一工单，
 	// 重读后重算通常一次就成功；给 3 次余量，再多说明真在打架，交上层处理。
 	maxRetry int
+	// statusObserver 状态变化播报（nil = 不播报）。见 SetStatusObserver。
+	statusObserver TicketStatusObserver
 }
 
 // CoreOption Core 的可选配置。
@@ -73,6 +75,62 @@ type TransitionRequest struct {
 	// Outbox 非空时与迁移同事务入队一条群回执（B4）。
 	// 入队与状态变更原子：不会出现"状态改了、回执丢了"。
 	Outbox *store.OutboxRow
+}
+
+// EventTicketStatus 工单状态迁移的播报 kind（值与 server/eventkind.TicketStatus 一致）。
+//
+// 为什么在 superagent 里再定义一个：superagent 是内层包，不能 import server/eventkind
+// （适配层方向），也不能 import agent（agent 反过来 import superagent）。字面量对齐由
+// bootstrap 装配处保证——那边两边都能看见。
+const EventTicketStatus = "ticket_status"
+
+// TicketStatusEvent 一次工单状态变化（建单与迁移共用；Created=true 时 From 为空）。
+//
+// 播报出去的只有元数据：标题/状态/接单 Bot/尝试号。工单正文（goal/acceptance）不进
+// 事件流——群里的每条状态播报都带一遍正文，会把会话事件表撑爆，也没有人看。
+type TicketStatusEvent struct {
+	SessionID string
+	GroupID   string
+	TicketID  string
+	Title     string
+	From      string
+	To        string
+	BotID     string
+	AttemptNo int
+	ActorType string
+	ActorID   string
+	Note      string
+	Created   bool
+}
+
+// TicketStatusObserver 状态变化播报回调（nil = 不播报）。
+type TicketStatusObserver func(ctx context.Context, ev TicketStatusEvent)
+
+// SetStatusObserver 注入播报回调（bootstrap 接群会话事件流）。
+//
+// **只播报不改状态**：观察者做的事（写事件、推 SSE）失败都不能影响迁移本身，
+// 所以调用处一律 recover + 忽略错误。
+func (c *Core) SetStatusObserver(fn TicketStatusObserver) {
+	if c == nil {
+		return
+	}
+	c.statusObserver = fn
+}
+
+// notifyStatus 尽力播报一次状态变化（观察者 panic 也不外溢）。
+func (c *Core) notifyStatus(ctx context.Context, ev TicketStatusEvent) {
+	if c == nil || c.statusObserver == nil {
+		return
+	}
+	if ev.SessionID == "" {
+		return // 没有会话就没有地方播（私聊工单/纯 API 建单）
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[superagent] status observer panic: ticket=%s %v", ev.TicketID, r)
+		}
+	}()
+	c.statusObserver(ctx, ev)
 }
 
 // Transition 执行一次状态迁移。判定 → CAS 落库 → 冲突重读重算。
@@ -125,7 +183,17 @@ func (c *Core) Transition(ctx context.Context, req TransitionRequest) (*store.Ti
 			Note: req.Note, Detail: detail, Outbox: req.Outbox,
 		})
 		if err == nil {
-			return store.GetTicket(ctx, c.db, req.TicketID)
+			row2, gerr := store.GetTicket(ctx, c.db, req.TicketID)
+			if gerr != nil {
+				return nil, gerr
+			}
+			c.notifyStatus(ctx, TicketStatusEvent{
+				SessionID: row2.SessionID, GroupID: row2.GroupID, TicketID: row2.ID,
+				Title: row2.Title, From: row.Status, To: row2.Status, BotID: row2.BotID,
+				AttemptNo: row2.AttemptNo, ActorType: string(req.Actor), ActorID: req.ActorID,
+				Note: req.Note,
+			})
+			return row2, nil
 		}
 		if !errors.Is(err, store.ErrTicketConflict) {
 			return nil, err
@@ -221,7 +289,19 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 		// 但要让调用方知道（记日志的责任在上层，这里只回错误）。
 		return nil, fmt.Errorf("create ticket %s: created but audit failed: %w", t.ID, err)
 	}
-	return store.GetTicket(ctx, c.db, t.ID)
+	row2, err := store.GetTicket(ctx, c.db, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	// 建单也播报一次（前态为空、"开了"这条同样要让群页看见——否则工单卡
+	// 只能等下一次 6 秒轮询才出现）。
+	c.notifyStatus(ctx, TicketStatusEvent{
+		SessionID: row2.SessionID, GroupID: row2.GroupID, TicketID: row2.ID,
+		Title: row2.Title, To: row2.Status, BotID: row2.BotID,
+		AttemptNo: row2.AttemptNo, ActorType: string(ticket.ActorCore), ActorID: "core",
+		Created: true,
+	})
+	return row2, nil
 }
 
 // mandateJSON 把聚合层的授权快照文本转成 store 层的 JSONB 参数。

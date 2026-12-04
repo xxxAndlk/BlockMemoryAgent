@@ -12,6 +12,7 @@ package bootstrap
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -209,6 +210,33 @@ func wireSuperagentRuntime(
 		return res.Handled, res.Reply, res.Err
 	})
 
+	// 3.5) 工单状态播报（C2 事件档）：每次迁移/建单落一条 kind=ticket_status。
+	//      群页据此即时刷新工单卡与计数，不再只靠 6 秒轮询；播报失败不影响迁移。
+	w.Core.SetStatusObserver(func(ctx context.Context, ev superagent.TicketStatusEvent) {
+		sessionID := strings.TrimSpace(ev.SessionID)
+		if sessionID == "" {
+			return
+		}
+		detail, _ := json.Marshal(map[string]any{
+			"ticket_id": ev.TicketID, "title": ev.Title,
+			"from": ev.From, "to": ev.To, "bot_id": ev.BotID,
+			"attempt_no": ev.AttemptNo, "created": ev.Created,
+			"actor_type": ev.ActorType, "actor_id": ev.ActorID,
+			"note": truncateForWire(ev.Note, 200),
+		})
+		text := fmt.Sprintf("工单 %s：%s → %s", shortTicketIDForWire(ev.TicketID),
+			statusLabelForWire(ev.From), statusLabelForWire(ev.To))
+		if ev.Created {
+			text = fmt.Sprintf("工单开了：%s（%s）", ev.Title, shortTicketIDForWire(ev.TicketID))
+		}
+		// 走 AppendTicketStatusEvent（懒恢复 + 直接落事件），不用 ForwardLiveEvent：
+		// 后者要求会话在内存里，而 /accept、/return 多发生在回合结束之后（会话已结算），
+		// 那样"验收了"这条播报会被静默丢掉。
+		if err := svc.AppendTicketStatusEvent(ctx, sessionID, text, string(detail)); err != nil {
+			log.Printf("[bootstrap] ticket status event: ticket=%s err=%v", ev.TicketID, err)
+		}
+	})
+
 	// 4) Worker 提问 → 工单标 waiting_human（B5 过渡；问答面属批次 D）。
 	//    找不到工单（普通子 Agent 提问）时静默跳过。
 	svc.SetTicketAskNotifier(func(ctx context.Context, _ string, agentID, question string) {
@@ -273,4 +301,45 @@ func redispatchCtx(ctx context.Context, sessionID string) context.Context {
 		return ctx
 	}
 	return tool.WithAgentID(tool.WithSessionID(ctx, sessionID), sessionID)
+}
+
+// shortTicketIDForWire 是短 id 的装配层版本（与 superagent.shortTicketID 同口径但不跨包）。
+func shortTicketIDForWire(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) <= 16 {
+		return id
+	}
+	return id[:16] + "…"
+}
+
+// statusLabelForWire 把工单状态转成播报用中文（空串表示"无前态"，如建单）。
+func statusLabelForWire(status string) string {
+	switch status {
+	case "":
+		return "新建"
+	case "backlog":
+		return "待就绪"
+	case "ready":
+		return "就绪"
+	case "assigned":
+		return "已派工"
+	case "running":
+		return "执行中"
+	case "discussing":
+		return "讨论中"
+	case "waiting_human":
+		return "等你答复"
+	case "awaiting_router":
+		return "等总管"
+	case "pending_acceptance":
+		return "待验收"
+	case "done":
+		return "已完成"
+	case "failed":
+		return "失败"
+	case "cancelled":
+		return "已取消"
+	default:
+		return status
+	}
 }

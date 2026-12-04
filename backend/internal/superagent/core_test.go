@@ -527,3 +527,78 @@ func randomSuffix(t *testing.T) string {
 	t.Helper()
 	return strings.ToLower(strconv.FormatUint(uint64(time.Now().UnixNano())+uint64(rand.Int63n(1000)), 36))
 }
+
+// 状态播报（C2 事件档）：建单与每次迁移都要播一次，带 from/to 与接单 Bot。
+//
+// 为什么必须测：群页的即时刷新完全依赖它。播报丢了不会报错——工单照常迁移，
+// 只是页面要等下一次轮询才更新，属于"静默降级"，线上很难发现。
+func TestCoreEmitsStatusEvents(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	ctx := context.Background()
+	owner := "u_ev_" + randomSuffix(t)
+	groupID := "g_ev_" + randomSuffix(t)
+	seedGroup(t, core, owner, groupID)
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM ticket_events WHERE ticket_id IN (SELECT id FROM tickets WHERE owner=$1)`, owner)
+		_, _ = core.db.Exec(`DELETE FROM tickets WHERE owner=$1`, owner)
+	})
+
+	var got []TicketStatusEvent
+	core.SetStatusObserver(func(_ context.Context, ev TicketStatusEvent) { got = append(got, ev) })
+
+	row, err := core.CreateTicket(ctx, ticket.Ticket{
+		Owner: owner, SessionID: "s_ev", GroupID: groupID, Title: "播报", Goal: "x",
+	})
+	if err != nil {
+		t.Fatalf("建单: %v", err)
+	}
+	if len(got) != 1 || !got[0].Created || got[0].To != string(ticket.StatusBacklog) {
+		t.Fatalf("建单应播一条 created 事件，got %+v", got)
+	}
+	if got[0].SessionID != "s_ev" || got[0].GroupID != groupID || got[0].Title != "播报" {
+		t.Errorf("播报应带会话/群/标题，got %+v", got[0])
+	}
+
+	if _, err := core.Transition(ctx, TransitionRequest{
+		TicketID: row.ID, To: ticket.StatusReady, Actor: ticket.ActorRouter, ActorID: "router",
+	}); err != nil {
+		t.Fatalf("迁移: %v", err)
+	}
+	last := got[len(got)-1]
+	if last.From != string(ticket.StatusBacklog) || last.To != string(ticket.StatusReady) {
+		t.Errorf("迁移播报 from/to 不对: %+v", last)
+	}
+
+	// 非法迁移不播报（状态没变就没有"变化"可播）。
+	before := len(got)
+	if _, err := core.Transition(ctx, TransitionRequest{
+		TicketID: row.ID, To: ticket.StatusDone, Actor: ticket.ActorHuman, ActorID: "human",
+	}); err == nil {
+		t.Fatal("ready → done 应被状态机拒")
+	}
+	if len(got) != before {
+		t.Errorf("被拒的迁移不该播报，多出 %d 条", len(got)-before)
+	}
+}
+
+// 播报 panic 不能外溢到迁移本身：观察者是 UI 通道，不能让它把业务搞挂。
+func TestCoreStatusObserverPanicIsContained(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	ctx := context.Background()
+	owner := "u_pk_" + randomSuffix(t)
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM tickets WHERE owner=$1`, owner)
+	})
+	core.SetStatusObserver(func(context.Context, TicketStatusEvent) { panic("boom") })
+	if _, err := core.CreateTicket(ctx, ticket.Ticket{
+		Owner: owner, SessionID: "s_pk", Title: "崩", Goal: "x",
+	}); err != nil {
+		t.Fatalf("观察者 panic 不该让建单失败: %v", err)
+	}
+}

@@ -128,9 +128,21 @@ function onSessionCreated(s: Session) {
 let ticketTimer: ReturnType<typeof setInterval> | null = null
 function scheduleTicketRefresh() {
   if (ticketTimer) clearInterval(ticketTimer)
+  // 20 秒是**兜底**而不是主路径：工单状态由后端 ticket_status 事件即时推送，
+  // 这里只防"事件漏了/断线重连后没补"（6 秒轮询以前是唯一来源，纯属浪费）。
   ticketTimer = setInterval(() => {
     if (groupSessionSummary.value?.status === 'running') loadTickets()
-  }, 6000)
+  }, 20000)
+}
+
+let ticketDebounce: ReturnType<typeof setTimeout> | null = null
+/** SSE 里出现工单类事件时重拉工单（300ms 去抖：一轮迁移会连发好几条）。 */
+function onTicketsChanged() {
+  if (ticketDebounce) return
+  ticketDebounce = setTimeout(() => {
+    ticketDebounce = null
+    loadTickets()
+  }, 300)
 }
 
 watch(group, async (g) => {
@@ -236,6 +248,7 @@ function openTicket(id: string) {
           :session-summary="groupSessionSummary"
           @session-created="onSessionCreated"
           @settled="loadTickets(); loadSessions()"
+          @tickets-changed="onTicketsChanged"
           @group-renamed="onGroupRenamed"
           @open-ticket="openTicket"
         />

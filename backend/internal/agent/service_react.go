@@ -5280,6 +5280,11 @@ func (s *ReactService) handleLiveEvent(session *reactInternalSession, ev LiveEve
 		if strings.TrimSpace(ev.Text) != "" {
 			s.store.addEventDetail(session, eventkind.Message, "Workflow", ev.Text, eventkind.WorkflowUnit, ev.Tool, "", "", "", true, ev.Detail)
 		}
+	case LiveEventTicketStatus:
+		// 工单状态迁移播报（SuperAgent C2）：落 kind=ticket_status，detail_json 带
+		// ticket_id/from/to/title/bot_id/attempt_no。Text 是给监控页看的一句话，
+		// 不进对话正文（前端把它折进调试档）。
+		s.store.addEventDetail(session, eventkind.Stats, "工单", ev.Text, eventkind.TicketStatus, ev.Tool, "", "", "", true, ev.Detail)
 	case LiveEventContextInjection:
 		// U-02/B-08：子 Agent 上下文注入审计（来源/作用域/字符数/丢弃原因），
 		// 落 stats 调试事件（detail_json 可查），不进入对话正文。
