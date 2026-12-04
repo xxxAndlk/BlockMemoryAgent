@@ -3,6 +3,7 @@ package superagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	toolpkg "github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/internal/ticket"
 )
 
@@ -583,5 +585,83 @@ func TestCreateTicketTool_NoGroupLeavesOriginEmpty(t *testing.T) {
 	}
 	if got.ThreadID != got.ID {
 		t.Errorf("ThreadID 应仍等于工单 ID，得到 %q", got.ThreadID)
+	}
+}
+
+// 派工必须把接单 Bot 落到**列**上（不只是审计 detail）：
+// 执行器读 tickets.bot_id 决定把活交给谁；列上为空会让派发退化成空 role，
+// 撞权限门报 "role \"\" not allowed (executor roles only)"（2026-12-04 真跑实证）。
+func TestAssignTicketTool_PersistsBotID(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	ctx := context.Background()
+	owner := "u_asg_" + randomSuffix(t)
+	groupID := "g_asg_" + randomSuffix(t)
+	seedGroup(t, core, owner, groupID)
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM ticket_events WHERE ticket_id IN (SELECT id FROM tickets WHERE owner=$1)`, owner)
+		_, _ = core.db.Exec(`DELETE FROM tickets WHERE owner=$1`, owner)
+	})
+
+	deps := NewTicketToolDeps(core, "s_assign", func(_ context.Context, botID string) (store.BotRow, bool, error) {
+		return store.BotRow{ID: botID, Name: botID}, true, nil
+	})
+	deps.Owner = owner
+	deps.GroupID = groupID
+	deps.IsGroupMember = func(context.Context, string) (bool, error) { return true, nil }
+
+	mk := &createTicketTool{deps: deps}
+	res := mk.Execute(ctx, map[string]any{"title": "数文件", "goal": "数一下有几个 .go"})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	assign := &assignTicketTool{deps: deps}
+	r := assign.Execute(ctx, map[string]any{"ticket_id": created.TicketID, "bot_id": "bot_x"})
+	if !r.Success {
+		t.Fatalf("派工失败: %s", r.Error)
+	}
+	got, err := core.Get(ctx, created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.BotID != "bot_x" {
+		t.Errorf("tickets.bot_id = %q，期望 bot_x（执行器读这一列）", got.BotID)
+	}
+}
+
+// stubWorkerDispatcher 只满足接口：Run 在派发之前就该拒绝，走不到这里。
+type stubWorkerDispatcher struct{}
+
+func (stubWorkerDispatcher) DispatchWorkerTask(context.Context, team.AutoTaskSpec) (string, error) {
+	return "", nil
+}
+
+// 没有 Bot 的工单不许空派：给出可读原因，而不是内核的 "role \"\" not allowed"。
+func TestExecutorRunRequiresBot(t *testing.T) {
+	core := newTestCore(t)
+	if core.db == nil {
+		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
+	}
+	ctx := context.Background()
+	owner := "u_nb_" + randomSuffix(t)
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM tickets WHERE owner=$1`, owner)
+	})
+	row, err := core.CreateTicket(ctx, ticket.Ticket{
+		Owner: owner, SessionID: "s_nb", Title: "没有 Bot", Goal: "目标", Status: ticket.StatusReady,
+	})
+	if err != nil {
+		t.Fatalf("建单: %v", err)
+	}
+	exec := NewExecutor(core, stubWorkerDispatcher{}, nil)
+	if _, err := exec.Run(ctx, RunRequest{TicketID: row.ID}); err == nil {
+		t.Fatal("没有 Bot 的工单必须拒绝派发")
+	} else if !errors.Is(err, ErrBotUnavailable) {
+		t.Errorf("应返回 ErrBotUnavailable（可读原因），got %v", err)
 	}
 }

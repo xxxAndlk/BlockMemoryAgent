@@ -127,7 +127,12 @@ func (a *toolRegistryAdapter) Schema() []tools.Tool {
 	mounted := a.inner.MountedTools(a.scope)
 	// 配置预挂载的顶层必备工具（插件 settings.top_level，会话启动授予）：不经角色
 	// 可见性天花板即放行——授权来自配置人工声明（见 tool.MountPreApprovedForScope）。
-	preMounted := a.inner.PreMountedTools(a.scope)
+	// **强制角色（总管）例外**：它的白名单是结构约束，"没有手"要在 Schema 就成立，
+	// 否则模型会看见 web_search 去调用（2026-12-04 真跑实证：总管抓了两轮非法 URL）。
+	preMounted := map[string]bool{}
+	if _, enforced := a.inner.EnforcedRoleTools(a.roleID); !enforced {
+		preMounted = a.inner.PreMountedTools(a.scope)
+	}
 	// 按白名单 + 插件可见性∩挂载过滤；保持原注册顺序，便于工具列表稳定。
 	out := make([]tools.Tool, 0, len(all))
 	for _, t := range all {

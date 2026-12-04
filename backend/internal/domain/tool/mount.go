@@ -12,6 +12,7 @@ package tool
 
 import (
 	"log"
+	"slices"
 	"strings"
 )
 
@@ -94,6 +95,11 @@ func (r *Registry) MountPreApprovedForScope(scope, roleID string, names []string
 		pre = make(map[string]bool)
 		r.preMounted[scope] = pre
 	}
+	// 强制角色（总管）**不能有预挂载**（2026-12-04 真跑实证）：`web_search` 这类
+	// settings.top_level 插件工具以前对顶层 scope 无条件放行，总管因此拿到了
+	// firecrawl_scrape——它本应"没有手"（D1/D14），却用两轮去抓一个非法 URL。
+	// 白名单是结构约束，配置预挂载也不能越过它。
+	enforced, hasEnforced := r.enforcedRoleTools[strings.TrimSpace(roleID)]
 	var accepted []string
 	for _, name := range names {
 		name = strings.TrimSpace(name)
@@ -104,6 +110,9 @@ func (r *Registry) MountPreApprovedForScope(scope, roleID string, names []string
 		_, registered := r.tools[name]
 		r.mu.RUnlock()
 		if !registered {
+			continue
+		}
+		if hasEnforced && !slices.Contains(enforced, name) {
 			continue
 		}
 		pre[name] = true

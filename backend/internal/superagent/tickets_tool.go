@@ -253,6 +253,11 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 			return failResult(t.Name(), err)
 		}
 	}
+	// **先把 bot_id 落到列上**再迁移：assigned 是"认领完成"的事实，执行器读的是
+	// tickets.bot_id（不是审计 detail）。少了这一笔，派发会拿空 role 撞权限门。
+	if err := t.deps.Core.UpdateTicketFields(ctx, ticketID, map[string]any{"bot_id": botID}); err != nil {
+		return failResult(t.Name(), fmt.Errorf("记接单 Bot 失败: %w", err))
+	}
 	row, err = t.deps.Core.Transition(ctx, TransitionRequest{
 		TicketID: ticketID,
 		To:       ticket.StatusAssigned,

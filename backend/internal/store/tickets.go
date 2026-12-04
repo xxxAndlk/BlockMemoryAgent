@@ -771,6 +771,11 @@ func SetTicketLastError(ctx context.Context, db *sql.DB, ticketID, msg string) e
 // 黑名单漏一个就等于开了 SQL 注入。这里只放"元数据"列——状态、attempt_no、
 // ask_count、spent_tokens 一律不走这条路（它们由状态机与执行器维护）。
 var updateTicketAllowedCols = map[string]bool{
+	// bot_id：接单的 Bot（"谁认领了这张单"）。它不是状态（状态仍走 Transition），
+	// 但派工必须读它——**assigned 的行上没有 bot_id，执行器就不知道把活交给谁**
+	//（2026-12-04 实测：assign_ticket 审计里写了 bot_id，列上却是空的，派发退化成
+	// 空 role → "role \"\" not allowed (executor roles only)"）。
+	"bot_id":        true,
 	"title":         true,
 	"goal":          true,
 	"acceptance":    true,

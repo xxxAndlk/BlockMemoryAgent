@@ -160,20 +160,23 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		return nil, fmt.Errorf("executor: ticket %s in status %s, cannot run", tk.ID, status)
 	}
 
-	// 解析 Bot → 角色岗位。BotID 为空时退化为"按角色派发"（兼容不挂 Bot 的工单）。
+	// 解析 Bot → 角色岗位。BotID 为空**是错的**：工单必须指名一个 Bot
+	//（D27），空身份派出去只会撞权限门（"role \"\" not allowed"），
+	// 报一句看不懂的内核错误。这里提前给出可读原因。
 	roleID := ""
 	var spec *bot.BotSpec
-	if bid := strings.TrimSpace(tk.BotID); bid != "" {
-		if e.roster == nil {
-			return nil, fmt.Errorf("%w: no roster wired (bot_id=%s)", ErrBotUnavailable, bid)
-		}
-		s, ok := e.roster.Get(bid)
-		if !ok {
-			return nil, fmt.Errorf("%w: %s", ErrBotUnavailable, bid)
-		}
-		spec = s
-		roleID = s.RuntimeRoleID()
+	bid := strings.TrimSpace(tk.BotID)
+	if bid == "" {
+		return nil, fmt.Errorf("%w: 工单 %s 没有执行 Bot（先用 assign_ticket 指定）", ErrBotUnavailable, tk.ID)
 	}
+	if e.roster == nil {
+		return nil, fmt.Errorf("%w: no roster wired (bot_id=%s)", ErrBotUnavailable, bid)
+	}
+	s, ok := e.roster.Get(bid)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrBotUnavailable, bid)
+	}
+	spec, roleID = s, s.RuntimeRoleID()
 
 	attemptNo := ticket.Ticket{AttemptNo: tk.AttemptNo}.EffectiveAttemptNo()
 	attemptID := fmt.Sprintf("%s-a%d", tk.ID, attemptNo)
@@ -183,8 +186,9 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		ID: attemptID, TicketID: tk.ID, AttemptNo: attemptNo,
 		BotID: tk.BotID, SeedGoal: req.SeedGoal, Status: "dispatched",
 	}); err != nil {
-		if strings.Contains(err.Error(), "duplicate key") ||
-			strings.Contains(err.Error(), "unique") {
+		// store 已按 SQLSTATE 23505 映射成 ErrTicketAttemptExists（repo 返回的是
+		// %w 包裹，errors.Is 可判）；这里不再看错误文案——Postgres 可能是中文 locale。
+		if errors.Is(err, store.ErrTicketAttemptExists) {
 			return nil, fmt.Errorf("%w: attempt %s", store.ErrTicketAttemptExists, attemptID)
 		}
 		return nil, fmt.Errorf("executor: create attempt: %w", err)

@@ -547,6 +547,19 @@ func (r *Registry) SetEnforcedRoleTools(byRole map[string][]string) {
 	r.enforcedRoleTools = byRole
 }
 
+// EnforcedRoleTools 返回强制角色的工具白名单（ok=false 表示该角色不是强制角色）。
+//
+// 让适配层在 Screen/Schema 侧同样能守住"总管没有手"：Schema 里放出来的工具，
+// 模型一定会尝试调用（2026-12-04 真跑实证），只在 Dispatch 拦是拦不住的体验——
+// 模型白烧两轮才发现被拒。
+func (r *Registry) EnforcedRoleTools(roleID string) ([]string, bool) {
+	if r == nil {
+		return nil, false
+	}
+	list, ok := r.enforcedRoleTools[roleID]
+	return list, ok
+}
+
 // needsApproval 判定本次工具调用是否需要用户确认（破坏性分级 + 第10⑥ 三级信任模式）。
 // 信任模式经 ctx 携带的读取器实时读取（会话层注入闭包，会话中途切换模式下一工具调用即生效）：
 //   - suggest：全部变更类动作（WriteFile/EditFile/RestoreFile/RunCommand/动态 Destructive 工具）
@@ -755,14 +768,16 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 	// 拒绝返回工具级错误（Agent 可见并自行改用白名单内工具），不中止循环。
 	// 预挂载豁免（顶层必备插件工具）：授权来自 plugins.yaml 人工声明而非角色白名单，
 	// 对顶层 scope 的预挂载名放行（见 MountPreApprovedForScope）。
-	if !r.isPreMounted(scopeKeyFromCtx(ctx), name) {
-		roleID := RoleIDFromContext(ctx)
+	roleID := RoleIDFromContext(ctx)
+	_, enforcedRole := r.enforcedRoleTools[roleID]
+	// 强制角色连"配置预挂载"也不豁免：它的白名单是结构约束（总管没有手）。
+	if enforcedRole || !r.isPreMounted(scopeKeyFromCtx(ctx), name) {
 		// 两条来源取并：强制集合（不看开关）优先，其余走全局 resolver。
 		if roleID != "" {
 			var allowed []string
-			enforced := false
+			enforced := enforcedRole
 			if list, ok := r.enforcedRoleTools[roleID]; ok {
-				allowed, enforced = list, true
+				allowed = list
 			} else if r.roleToolGate != nil {
 				allowed = r.roleToolGate(roleID, scopeKeyFromCtx(ctx))
 			}

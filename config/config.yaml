@@ -154,10 +154,12 @@ agent:
   verification_policy_mode: shadow   # off|shadow|enforce：enforce 仅对 C-03 task_id 绑定任务阻断未通过机器验收报告的 done
   # -- Bot 模式入口（2026-12-02，D25/D27）--
   # 开启后会话顶层 = 总管 bot_router（只开工单、不执行），执行全部落在 Bot 的工单上下文里。
-  # 默认关闭：群与 Bot 的界面属批次 C，且工单派发链还没用真实模型实跑验证（后续计划 B0）。
-  # 现在打开会让新会话第一句话就被要求"先建群"，而用户没有界面可建群/建 Bot。
+  # **只对挂了群的会话生效**（2026-12-04 修正）：普通会话仍按档位解析顶层角色，
+  # 不会被总管"污染"成只有工单工具。
   # 打开前确认：① config/roles.yaml 有 bot_router（type: meta）② 至少建一个群并拉 Bot 入群。
-  bot_mode_enabled: false
+  # 2026-12-05 起默认开：B4 回执 / B5 控制命令 / 启动对账已补齐，真库测试全绿；
+  # 仍未做的是「真实模型实跑」（B0），失败时把这里改回 false 即恢复旧路径。
+  bot_mode_enabled: true
   # -- C-03 依赖就绪自动调度（默认关闭；计划任务需显式 role_id+task 才进入调度）--
   auto_dispatch_enabled: false       # 总开关；关闭时只保留通知式依赖门与人工派发
   auto_dispatch_rescan_sec: 5        # 兜底扫描间隔（秒）；零 LLM 调用
