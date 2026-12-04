@@ -1,6 +1,6 @@
 # SuperAgent 与 Bot 模式 — 进展与下一阶段
 
-> **快照：2026-12-04，代码 `c28fdfc`（批次 C 前半 + 微信式界面改版；批次 B 前半主体 `45de388`）。** 本文只回答两件事：现在做到哪了，接下来做什么。
+> **快照：2026-12-05，代码 `4a95379`（闭环补齐：B4 回执 + B5 控制命令 + 真库测试自愈；批次 B 前半主体 `45de388`）。** 本文只回答两件事：现在做到哪了，接下来做什么。
 >
 > 设计与取舍不在这里重复，见[总计划](计划_SuperAgent与Bot模式重构.md)（v0.8）、[详设](设计文档_SuperAgent与Bot模式.md)（v0.8）、[后续执行计划](计划_SuperAgent后续执行计划.md)（批次详单）。逐项改动见[变更](变更.md)第十六至十九批。
 >
@@ -31,8 +31,8 @@
 | | 今天的状态 |
 |---|---|
 | 你能做的 | 像微信一样用：左列群列表、右侧群聊窗口、右上角「···」管成员与总管；在群里对总管说话（自动建 `kind=superagent_home` 群会话）、工单卡直接出现在对话里、点开看详情；花名册是通讯录式。开关仍关着（默认），所以群里的顶层 Agent 暂时按普通档位跑，不会开单 |
-| 你还不能做的 | **结果不会自动贴回群**（B4：Worker 做完的摘要不会作为一条消息出现在对话里，只有状态同步到工单卡）；**接受/驳回/取消还不能在群里说**（B5）；@ 某个 Bot 直接派活、私聊（E/H） |
-| 下一步 | 先用真实模型把一张工单跑通（B0，半天），再补 B4 回投与 B5 控制命令；之后 C2 的事件档与群页自动刷新一起收尾 |
+| 你还不能做的 | 打开开关后**仍未用真实模型跑过一张单**（B0）；@ 某个 Bot 直接派活、私聊（E/H）、线程问答面（D）、工作台（I） |
+| 下一步 | 用真实模型把一张工单跑通（B0，半天；配好 Key 后打开 `agent.bot_mode_enabled` 重启即可）；之后是 D（线程与问答面）、F（基线） |
 
 ## 1. 已交付
 
@@ -52,6 +52,7 @@
 | `4ca4147` | 群名按群里第一句话自动命名为「××工作群」，建群可留空；清空 19 条历史会话 |
 | `7c71c17` | 群名改由轻量模型读懂需求后取名（截字方案删除）；新增 `POST /api/groups/:id/auto-name` |
 | `69085e1` `c104a09` | 角色提示词瘦身：DomainAgent −77%、MetaAgent −73%、BotWorker −67%；机器契约标记不动 |
+| `4a95379` | **闭环补齐**：B4 群回执（outbox 表 + 迁移同事务入队 + 启动重放/轮询，回执以 system 消息 + `ticket_result` 事件进群）；B5 控制命令（`Gate.ExecuteCommand` 落 `/accept /return /cancel /status`，**唯一到 done 的路径**；群消息拦截 + `POST /api/tickets/:id/command` 同一条写路径 + 工单页操作条）；四处断头（wall_clock、spent_tokens、answer_ticket 唤醒、总管只对群会话生效、并发计数按 owner）；`close_ticket`；真库测试一跑就红四类问题全修（含 SQLSTATE 23505 判重、夹具隔离 + `TestMain` 自清理） |
 
 ## 2. 定稿口径
 
@@ -74,14 +75,16 @@
 | Worker | 写完，**没实跑**。提示词是 Worker 纪律 + 职责 + 人设，工具是 Bot 自己的工具面 | `superagent/executor.go` |
 | 界面 | **C 前半 + 微信式改版已交付**：群聊页（群列表 + 聊天窗口 + 群信息侧栏，工单卡进对话流）、通讯录式花名册、工单左列右详情。群页自己接 SSE，分类口径复用 `turns.ts` | `web/src/views/groups/`、`web/src/views/bots/`、`web/src/views/tickets/`、`web/src/components/{GroupAvatar,BotAvatar,TicketDetail,BotEditorDialog}.vue` |
 | 完成 | **已接通（B3）**。子 Agent 终态出口经 `Dispatcher.WithTicketFinisher` 回调 `Executor.FinishAttemptByStatus`：done/unverified → `pending_acceptance`，failed → `failed`+last_error，cancelled → `cancelled`；旧尝试与已退工/已取消的迟到完成只收尾 attempt 行 | `subagent/continuation.go`、`superagent/executor.go`、`bootstrap/superagent_wire.go` |
-| 回执 | **部分**。对话流里的工单卡会随 REST 轮询（6s，仅运行中）同步状态；但 Worker 做完的**结果摘要不会作为一条消息回到群里** | 批次 B4（回投） |
-| 控制命令 | Gate 写完，有测试，生产零调用 | 批次 B5 |
+| 回执 | **已接通（B4）**：状态迁移与入队同事务，`outbox` 启动重放 + 3s 轮询投递；回执进群聊（system 消息 + `ticket_result` 事件），失败重试至 dead | `superagent/outbox.go`、`agent/group_notice.go` |
+| 控制命令 | **已接通（B5）**：`/accept` `/return` `/cancel` `/status` 在群会话里直接落状态机（不经模型），`POST /api/tickets/:id/command` 走同一条路径（Gate → 状态机） | `superagent/gate_exec.go`、`server/tickets.go` |
 
 另有三处「写了但没生效」，本批消掉两处：
 
 - ~~总管看不到【工单索引】和【群成员名册】；`list_bots` 列的是全部 Bot~~——已注入并按群过滤。
 - ~~Bot 的并发上限 `max_parallel`，Core 没有校验~~——已在 `ready→assigned` 判。
-- **存量未消**：Bot 的 `wall_clock_min` 存了、校验了，但 `Executor` 没把它传给派发。
+- ~~Bot 的 `wall_clock_min` 存了、校验了，但 `Executor` 没传给派发~~——已传（`4a95379`）。
+- ~~`spent_tokens` 永远 0~~——已按会话用量基线求差累计（`4a95379`）。
+- ~~`answer_ticket` 只改状态、Worker 收不到答复~~——提问标 `waiting_human`，答复经 `MessageAgent` 真投（`4a95379`）。
 
 ## 4. 打开开关会发生什么
 
@@ -95,11 +98,19 @@
 
 所以现在打开，只适合看着日志和数据库做实跑，不适合日常使用。
 
+## 4.1 打开开关后能做什么（`4a95379` 之后的准确口径）
+
+- 群会话顶层才是总管（其余会话仍按档位解析顶层角色——开关不再"污染"普通会话）。
+- 群里说一句话 → 总管开单派工 → Worker 完成后**群里出现一条回执**（"【工单完成·待验收】标题 / 摘要 / 验收指引"）。
+- 群里（或工单页按钮）`/accept` `/return` `/cancel` `/status` 直接生效，不经模型；验收是唯一到 done 的路径。
+- Worker 提问会把工单标成「等待你答复」，答复经邮箱/复活真正送回 Worker。
+- 仍未实跑（缺 Key）；C 的工单事件档目前只落了回执与状态播报，卡片的实时状态仍走 REST 轮询。
+
 ## 5. 下一阶段工作
 
 按这个次序，前一项完成再做后一项：
 
-1. **实跑一张工单**（后续执行计划的 B0，时间盒半天）。前置条件是配好真实模型 Key。做法：建群、拉 Bot 入群、建 `kind=superagent_home` + `group_id` 的总管会话，打开开关并重启，对总管说一句话，看日志和 `tickets` 表。要回答七件事：
+0. **配 Key → 打开 `agent.bot_mode_enabled` → 重启 → 实跑一张工单**（后续执行计划的 B0，时间盒半天）。做法：建群、拉 Bot 入群、建 `kind=superagent_home` + `group_id` 的总管会话，打开开关并重启，对总管说一句话，看日志和 `tickets` 表。要回答七件事：
    1. 派发能不能过权限门（总管 meta 派 Bot domain）。
    2. `assign_ticket` 之后，会话树上有没有 Worker 节点，`task_id` 是否等于 `ticket_id`。
    3. Worker 的系统提示词是「纪律 + 职责」，不含 `call_sub_agent`。
@@ -143,7 +154,8 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 - 已知不稳定/环境性、与本重构无关的测试：`workflow.TestEngineCircuitBreaker`、`checkpoint.TestConcurrentCaptureSameWorkspace`、`agent.TestAskUserBatchFlow`、`TestDispatch_L0*`；本机另缺 `@vue/compiler-sfc`，`domain/edit` 与 `domain/tool` 的两条语义编辑用例在 HEAD 上也红。红了先单独重跑确认。
 - `migrations/028_session_scope.sql` 作为迁移脚本没有单独执行过。新列是启动时 `EnsureSessionHistorySchema` 补的（真库测试走的就是这条路）。
 - 界面的手工核对：headless Chrome 截图看花名册/群列表/群详情/工单页；`-webkit-line-clamp` 在当前 Chrome 上不裁切的问题已用"职责全文展示"绕开，工单页状态下拉补了 placeholder。
-- 提示词版本 `pkg/prompts.Version` 现为 `20261204-1`。
+- 提示词版本 `pkg/prompts.Version` 现为 `20261204-3`（总管补「验收是用户的事」「关单」，工具面 12→13）。
+- 真库测试现在会**自清理**（`superagent` 的 `TestMain`）：只删 `owner LIKE 'u\_%'` 与固定夹具 session 的行；跑完 dev 库 `tickets` 归零。
 
 **前端视觉体系（第二十六批，2026-12-04）**。全站从「后台表单 + el-card」与「微信式」两套混杂的语言，统一到一套现代工作台风格（细边框、极弱阴影、高信息密度、中性灰阶 + 单一靛蓝强调色），浅/深双主题都保留。
 
