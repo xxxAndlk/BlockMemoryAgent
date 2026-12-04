@@ -16,18 +16,24 @@ import (
 	"log"
 	"strings"
 
+	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/domain/subagent"
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/superagent"
 	"github.com/blockmemory/agent/backend/internal/team"
+	"github.com/blockmemory/agent/backend/internal/ticket"
+	"github.com/blockmemory/agent/backend/pkg/textutil"
 )
 
 // superagentWiring SuperAgent 装配产物，供 App 暴露与控制面使用。
 type superagentWiring struct {
 	Core     *superagent.Core
 	Executor *superagent.Executor
+	Gate     *superagent.Gate
+	// Deps 工单工具依赖（末尾补 AnswerWorker 时用）。
+	Deps *superagent.TicketToolDeps
 	// Tickets 已注册进 Registry 的工单工具（供自检/测试断言工具面）。
 	Tickets []tool.Tool
 }
@@ -51,6 +57,8 @@ func wireSuperAgent(
 		return nil
 	}
 	core := superagent.NewCore(pgStore.DB())
+	// 预算记账（B6 只累计，硬闸在批次 I）：基线在开跑时打点、完成时求差。
+	// 用量读取器由 bootstrap 在装配末尾注入（agent 服务此时还没构造好）。
 	exec := superagent.NewExecutor(core, disp, roster)
 
 	// B3 完成回调：子 Agent 终态出口把工单推到 pending_acceptance / failed。
@@ -105,13 +113,17 @@ func wireSuperAgent(
 		return err
 	}
 
+	// 答复投递（B5）：answer_ticket 不能只改状态——Worker 在 ask_user 里阻塞，
+	// 不投递就等于用户答了没人听见。bootstrap 末尾接 agent 的 MessageAgent。
+	// （此处先占位为 nil，末尾 Wire 阶段再补：handler 需要 agentSvc。）
+
 	tickets := superagent.TicketTools(deps)
 	for _, tl := range tickets {
 		toolRegistry.Register(tl)
 	}
 	log.Printf("[bootstrap] superagent: 注册 %d 个工单工具（core+executor 接线完成）", len(tickets))
 
-	return &superagentWiring{Core: core, Executor: exec, Tickets: tickets}
+	return &superagentWiring{Core: core, Executor: exec, Gate: superagent.NewGate(), Deps: deps, Tickets: tickets}
 }
 
 // shouldInjectSupervisor 决定是否把会话顶层交给总管（bot_router）。
@@ -147,4 +159,88 @@ func lookupBotRow(ctx context.Context, db *sql.DB, botID string) (store.BotRow, 
 		return store.BotRow{}, false
 	}
 	return *row, true
+}
+
+// wireSuperagentRuntime 补齐需要 agent 服务的那一段装配（B4 回执 + B5 控制命令）。
+//
+// 分工：静态装配（工具、Core、Executor、Dispatcher 回调）在 wireSuperAgent 里完成；
+// 这里接三条依赖会话的通道——不这么做就得把 agent 服务提前构造，打乱装配顺序。
+func wireSuperagentRuntime(
+	ctx context.Context,
+	db *sql.DB,
+	owner string,
+	w *superagentWiring,
+	svc *agent.ReactService,
+) {
+	if w == nil || svc == nil || db == nil {
+		return
+	}
+
+	// 1) 预算记账：按会话累计 token 求差（B6 只累计，硬闸在批次 I）。
+	w.Executor.SetTokenUsage(func(sessionID string) (int64, int64) {
+		return svc.TeamTokenUsage(sessionID)
+	})
+
+	// 2) 群回执发件箱（B4）：状态迁移与入队同事务（Executor 里做），这里只管投递。
+	//    Deliver 走 AppendGroupNotice：消息进会话 + 事件流（kind=ticket_result）。
+	outbox := superagent.NewOutbox(db, owner, svc.AppendGroupNotice)
+	outbox.Start(ctx)
+	log.Printf("[bootstrap] superagent: outbox 已启动（群回执重放 + 轮询）")
+
+	// 3) 控制命令（B5）：群会话里的 /accept /return /cancel /status 直接落状态机。
+	svc.SetTicketCommandHandler(func(ctx context.Context, _ string, groupID, text string) (bool, string, error) {
+		res := w.Gate.ExecuteCommand(ctx, w.Core, owner, groupID, text)
+		superagent.LogCommand(groupID, text, res)
+		return res.Handled, res.Reply, res.Err
+	})
+
+	// 4) Worker 提问 → 工单标 waiting_human（B5 过渡；问答面属批次 D）。
+	//    找不到工单（普通子 Agent 提问）时静默跳过。
+	svc.SetTicketAskNotifier(func(ctx context.Context, _ string, agentID, question string) {
+		if agentID == "" {
+			return
+		}
+		row, ok, err := store.FindOpenTicketByAgent(ctx, db, agentID)
+		if err != nil || !ok || row == nil {
+			return
+		}
+		if _, err := w.Core.Transition(ctx, superagent.TransitionRequest{
+			TicketID: row.ID, To: ticket.StatusWaitingHuman, Actor: ticket.ActorBot,
+			ActorID: "worker", Note: "Worker 提问，等待答复",
+			Detail: map[string]any{"question": truncateForWire(question, 400)},
+		}); err != nil {
+			// 提问预算耗尽等确定性拒绝：不改状态（Worker 仍在等答复，超时后自行决策）。
+			log.Printf("[bootstrap] ticket ask: ticket=%s → waiting_human 失败: %v", row.ID, err)
+		}
+	})
+
+	// 5) 答复投递（B5）：answer_ticket 转状态之后还必须把答复真的送到 Worker。
+	//    复用编排页那条 MessageAgent（运行中投邮箱、终态复活重跑），语义一致。
+	if w.Deps != nil {
+		w.Deps.AnswerWorker = func(ctx context.Context, row *store.TicketRow, answer string) error {
+			if row == nil {
+				return fmt.Errorf("工单为空")
+			}
+			agentID, err := store.LastAttemptAgent(ctx, db, row.ID)
+			if err != nil {
+				return err
+			}
+			if agentID == "" {
+				return fmt.Errorf("这张单还没有执行者（先 assign_ticket）")
+			}
+			delivered, err := svc.MessageAgent(ctx, row.SessionID, agentID, "[工单答复] "+answer)
+			if err != nil {
+				return err
+			}
+			if !delivered {
+				return fmt.Errorf("答复未送达 Worker（它可能已结束，请重摇）")
+			}
+			return nil
+		}
+	}
+}
+
+// truncateForWire 截断用于审计载荷的文本（runes，不切坏 UTF-8）。
+func truncateForWire(s string, max int) string {
+	return textutil.TruncateRunes(s, max, "…")
 }

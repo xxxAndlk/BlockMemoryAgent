@@ -573,6 +573,52 @@ func CountActiveTicketsForBot(ctx context.Context, db *sql.DB, owner, botID, exc
 	return n, nil
 }
 
+// FindOpenTicketByAgent 找出某个 Worker（agent 实例）正在执行的工单。
+//
+// 用途：Worker 在工单里调 ask_user 时，会话层只知道 agent id（tool.AgentIDFromContext），
+// 要把"这张单在等人答复"落到工单状态上，就得先按 agent_id 反查工单。
+// 只认未收尾的尝试（finished_at IS NULL），避免问到已完成的旧尝试。
+func FindOpenTicketByAgent(ctx context.Context, db *sql.DB, agentID string) (*TicketRow, bool, error) {
+	if db == nil || strings.TrimSpace(agentID) == "" {
+		return nil, false, nil
+	}
+	var ticketID string
+	err := db.QueryRowContext(ctx, `
+		SELECT ticket_id FROM ticket_attempts
+		 WHERE agent_id = $1 AND finished_at IS NULL
+		 ORDER BY started_at DESC LIMIT 1`, agentID).Scan(&ticketID)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("find ticket by agent %s: %w", agentID, err)
+	}
+	row, err := GetTicket(ctx, db, ticketID)
+	if err != nil {
+		return nil, false, err
+	}
+	return row, true, nil
+}
+
+// LastAttemptAgent 取某工单最近一次“有 agent”的尝试的 agent id（答复投递用）。
+func LastAttemptAgent(ctx context.Context, db *sql.DB, ticketID string) (string, error) {
+	if db == nil {
+		return "", fmt.Errorf("last attempt agent: db is nil")
+	}
+	var agentID string
+	err := db.QueryRowContext(ctx, `
+		SELECT agent_id FROM ticket_attempts
+		 WHERE ticket_id = $1 AND agent_id <> ''
+		 ORDER BY attempt_no DESC LIMIT 1`, ticketID).Scan(&agentID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("last attempt agent %s: %w", ticketID, err)
+	}
+	return agentID, nil
+}
+
 // InsertTicketAttempt 新建一次尝试。同工单同尝试号已存在返回 ErrTicketAttemptExists。
 func InsertTicketAttempt(ctx context.Context, db *sql.DB, row TicketAttemptRow) error {
 	if db == nil {

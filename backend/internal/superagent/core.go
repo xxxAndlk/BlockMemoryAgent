@@ -70,6 +70,9 @@ type TransitionRequest struct {
 	Note string
 	// Detail 额外结构化载荷（可为 nil）。
 	Detail any
+	// Outbox 非空时与迁移同事务入队一条群回执（B4）。
+	// 入队与状态变更原子：不会出现"状态改了、回执丢了"。
+	Outbox *store.OutboxRow
 }
 
 // Transition 执行一次状态迁移。判定 → CAS 落库 → 冲突重读重算。
@@ -119,7 +122,7 @@ func (c *Core) Transition(ctx context.Context, req TransitionRequest) (*store.Ti
 			TicketID: req.TicketID, ExpectedStatus: row.Status, To: string(next.Status),
 			ActorType: string(req.Actor), ActorID: req.ActorID,
 			AttemptNo: next.AttemptNo, AskCount: next.AskCount, LastError: next.LastError,
-			Note: req.Note, Detail: detail,
+			Note: req.Note, Detail: detail, Outbox: req.Outbox,
 		})
 		if err == nil {
 			return store.GetTicket(ctx, c.db, req.TicketID)
@@ -316,7 +319,7 @@ func (c *Core) checkBotConcurrency(ctx context.Context, row *store.TicketRow, re
 	if max <= 0 {
 		max = 1 // 与 bot.EffectiveMaxParallel 同语义：0 = 默认 1（同一 Bot 工单串行）
 	}
-	n, err := store.CountActiveTicketsForBot(ctx, c.db, botID, row.ID)
+	n, err := store.CountActiveTicketsForBot(ctx, c.db, row.Owner, botID, row.ID)
 	if err != nil {
 		return err
 	}

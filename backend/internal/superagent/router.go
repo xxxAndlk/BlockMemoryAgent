@@ -25,12 +25,12 @@ import (
 // 两者的工具面与成本profile 完全不同。共用 ID 会让白名单互相污染。
 const RouterRoleID = "bot_router"
 
-// RouterTools Router 的工具白名单（12 个）。
+// RouterTools Router 的工具白名单（13 个）。
 //
 // 分四组，全部是"工单与消息"类，**没有一个能执行**：
 //   - 开单：create_ticket / split_ticket / update_ticket
 //   - 派工：assign_ticket / reroll_ticket
-//   - 问答：ask_user / answer_ticket / forward_ticket
+//   - 问答：ask_user / answer_ticket / forward_ticket / close_ticket
 //   - 查询：list_tickets / get_ticket / list_bots / send_message
 //
 // 刻意不含：WriteFile/EditFile/ReadFile/RunCommand/HTTPGet/浏览器/生图生视频。
@@ -43,6 +43,7 @@ var RouterTools = []string{
 	"ask_user",
 	"answer_ticket",
 	"forward_ticket",
+	"close_ticket",
 	"list_tickets",
 	"get_ticket",
 	"list_bots",

@@ -6,11 +6,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -172,4 +175,53 @@ func mustRaw(t *testing.T, body []byte, key string) json.RawMessage {
 		t.Fatalf("响应解析失败: %v", err)
 	}
 	return m[key]
+}
+
+// 命令端点：HTTP 只翻译成控制命令，不改库。未接线 503；非白名单命令 400；
+// 业务拒绝（状态机不认这条边）也走 400，因为它对用户来说是"这不合法"，不是服务故障。
+func TestTicketCommandEndpoint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &TicketHandler{DB: &sql.DB{}, Owner: "u1"}
+	h.RegisterRoutes(r.Group("/api"))
+
+	do := func(body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/tickets/tk_1/command", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// 未接线：503（不退化成直连 SQL 的写口子）
+	if w := do(map[string]any{"command": "accept"}); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未接线 code=%d，期望 503", w.Code)
+	}
+
+	var gotTicket, gotCmd, gotNote string
+	h.Command = func(_ context.Context, ticketID, command, note string) (string, error) {
+		gotTicket, gotCmd, gotNote = ticketID, command, note
+		if command == "return" && note == "" {
+			return "退回必须说明原因", errors.New("退回必须说明原因")
+		}
+		return "已验收", nil
+	}
+
+	if w := do(map[string]any{"command": "delete"}); w.Code != http.StatusBadRequest {
+		t.Fatalf("非白名单命令 code=%d，期望 400", w.Code)
+	}
+	w := do(map[string]any{"command": "accept"})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "已验收") {
+		t.Fatalf("accept code=%d body=%s", w.Code, w.Body.String())
+	}
+	if gotTicket != "tk_1" || gotCmd != "accept" || gotNote != "" {
+		t.Fatalf("参数透传错误: %s/%s/%s", gotTicket, gotCmd, gotNote)
+	}
+	if w := do(map[string]any{"command": "return"}); w.Code != http.StatusBadRequest {
+		t.Fatalf("业务拒绝 code=%d，期望 400", w.Code)
+	}
+	if gotNote != "" {
+		t.Errorf("note 应为空，got %q", gotNote)
+	}
 }

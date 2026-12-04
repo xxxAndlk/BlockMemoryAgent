@@ -148,7 +148,7 @@ fixed_roles:
     keywords: ["总管", "路由", "派工", "superagent", "router", "拆任务"]
     skills: []
     tools: [create_ticket, split_ticket, update_ticket, assign_ticket, reroll_ticket,
-            ask_user, answer_ticket, forward_ticket, list_tickets, get_ticket,
+            ask_user, answer_ticket, forward_ticket, close_ticket, list_tickets, get_ticket,
             list_bots, send_message]
     model_config:
       model_ref: doubao-seed-2.0-mini # 轻量档：只做拆分与转述，不产出长文本。连接参数见 config/models.json

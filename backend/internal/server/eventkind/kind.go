@@ -38,4 +38,11 @@ const (
 	WorkflowUnit     = "workflow_unit"      // 工作流量产单元状态迁移事件（2026-10-16）
 	ContextInjection = "context_injection"  // 子 Agent 上下文注入审计（2026-11-03 U-02/B-08）
 	Continuation     = "continuation"       // 执行连续性审计（2026-11-03 B-11）
+
+	// SuperAgent 工单（2026-12-04，批次 B4/B5）。这三个 kind 经发件箱/命令执行器
+	// 写进群会话事件流：前端按 kind 分类（ticket_result 当"Agent 发言"，其余折进
+	// 调试档），**新增 kind 必须同步 turns.ts 与 eventStyles.ts**，否则会跌进思考链。
+	TicketStatus = "ticket_status" // 工单状态迁移播报（开了/派了/验收了）
+	TicketResult = "ticket_result" // Worker 完成回执（结果摘要回到群里）
+	TicketNotice = "ticket_notice" // 控制命令结果（/accept /return /status 的答复）
 )

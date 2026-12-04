@@ -294,6 +294,15 @@ type ReactService struct {
 	// supervisorBlockFn 总管入口的尾部上下文块（【工单索引】+【群成员名册】，batch B2）。
 	// 每轮随决策账本同槽位注入（不压缩、不裁剪）；nil 或返回空串时零注入。
 	supervisorBlockFn func(ctx context.Context, sessionID, groupID string) string
+
+	// ticketCommandFn 群会话的控制命令执行（B5）：返回 handled=true 时这条消息
+	// **不进模型**，reply 直接回给用户。bootstrap 接 superagent.Gate.ExecuteCommand。
+	ticketCommandFn func(ctx context.Context, sessionID, groupID, text string) (handled bool, reply string, err error)
+	// groupNoticeFn 群回执投递失败时的备用入口（正常走 outbox；这里给测试与
+	// 无 outbox 的装配留一条直投路径，签名与 outbox Deliver 一致）。
+	groupNoticeFn func(ctx context.Context, sessionID, text string) error
+	// ticketAskFn 工单 Worker 提问时通知工单侧（把工单标 waiting_human）。
+	ticketAskFn func(ctx context.Context, sessionID, agentID, question string)
 }
 
 // SetGroupInfoProvider 注入群信息解析（2026-12-04，batch B1）。
@@ -309,6 +318,24 @@ func (s *ReactService) SetGroupInfoProvider(fn func(ctx context.Context, groupID
 // nil 或返回空串时零注入。
 func (s *ReactService) SetSupervisorBlockProvider(fn func(ctx context.Context, sessionID, groupID string) string) {
 	s.supervisorBlockFn = fn
+}
+
+// SetTicketCommandHandler 注入控制命令执行器（B5）。群会话里 `/accept` `/return`
+// `/cancel` `/status` 由它直接落状态机，**不经模型**——模型不该有机会改工单状态。
+// nil 时命令照常当普通文本进模型（老行为）。
+func (s *ReactService) SetTicketCommandHandler(fn func(ctx context.Context, sessionID, groupID, text string) (bool, string, error)) {
+	s.ticketCommandFn = fn
+}
+
+// SetGroupNoticeDeliverer 注入群回执直投入口（与 superagent.Outbox.Deliver 同签名）。
+func (s *ReactService) SetGroupNoticeDeliverer(fn func(ctx context.Context, sessionID, text string) error) {
+	s.groupNoticeFn = fn
+}
+
+// SetTicketAskNotifier 注入「工单 Worker 提问」通知（B5/D4 过渡）：工单侧据此把
+// 工单标成 waiting_human，用户才能在工单页看到"在等你答复"。nil 时零通知。
+func (s *ReactService) SetTicketAskNotifier(fn func(ctx context.Context, sessionID, agentID, question string)) {
+	s.ticketAskFn = fn
 }
 
 // SetSkillCatalog 注入全局技能池：MetaAgent 会话系统提示追加【可用技能】目录块
@@ -3153,6 +3180,12 @@ func (s *ReactService) AskUserHook() tool.AskUserHookFunc {
 		}
 		s.store.addEventDetail(sess, eventkind.Clarify, "System", "Agent 提问: "+question, "", "", "", "", "", true, report)
 
+		// 工单 Worker 提问（B5 过渡）：把工单标成 waiting_human，用户才能在工单页/群页
+		// 看到"这张单在等你答复"。非工单 Agent 提问时 hook 内部直接返回（找不到工单）。
+		if s.ticketAskFn != nil {
+			s.ticketAskFn(ctx, sid, tool.AgentIDFromContext(ctx), question)
+		}
+
 		select {
 		case <-ctx.Done():
 			s.store.mu.Lock()
@@ -4367,10 +4400,14 @@ func (s *ReactService) SupervisorRole() string {
 // Bot 模式（superagent 已接线）下这一整套被 SetSupervisorRole 注入的总管短路：
 // 见本函数第一段。
 func (s *ReactService) resolveGearMetaRole(session *reactInternalSession) (*types.RoleDefinition, string) {
-	// Bot 模式入口（D25）：注入总管后，顶层恒为它，与档位无关。
+	// Bot 模式入口（D25）：注入总管后，**挂了群的会话**顶层恒为它，与档位无关。
 	// 档位仍是旧概念（fast=文档助手直达 / daily=domain 直跑），Bot 模式下顶层的职责
 	// 只剩"拆工单 + 派活"，谁跑什么由工单决定——档位无从区分，保留字段只为兼容。
-	if sup := s.SupervisorRole(); sup != "" {
+	//
+	// **只对群会话生效**（2026-12-04 修正）：注入是进程级的，以前所有会话（含用户
+	// 随手开的普通会话）顶层都会变成总管，工具面只剩 12 个工单/消息工具，连 WriteFile
+	// 都没有——普通会话直接变成废人。开关只该影响群，不该改普通会话的用法。
+	if sup := s.SupervisorRole(); sup != "" && strings.TrimSpace(session.groupID) != "" {
 		if r := s.roleRegistry.Get(sup); r != nil {
 			return r, sup
 		}
@@ -5584,6 +5621,37 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 		}
 		s.store.mu.Lock()
 		session = restored
+	}
+
+	// 工单控制命令拦截（B5，2026-12-04）：群会话里的 /accept /return /cancel /status
+	// 直接落工单状态机，**不进模型**。锁纪律：本拦截点位于持锁区间，必须先把锁交还
+	// 再调外部函数（Hook 会读库、可能回写会话），处理完重新取锁继续老路径。
+	// 只对挂了群的会话生效：普通会话的 /xxx 仍走下面的快捷指令逻辑。
+	if s.ticketCommandFn != nil && strings.TrimSpace(session.groupID) != "" {
+		txt := strings.TrimSpace(content)
+		// 只做"像不像命令"的最粗筛选；是不是**已登记**的命令由 superagent 的
+		// ParseCommand 判定（未登记返回 handled=false，落回正常对话）。
+		if strings.HasPrefix(txt, "/") {
+			gid := session.groupID
+			s.store.mu.Unlock()
+			handled, reply, err := s.ticketCommandFn(ctx, sessionID, gid, txt)
+			if !handled {
+				s.store.mu.Lock()
+				if cur := s.store.sessions[sessionID]; cur != session {
+					return ErrSessionNotFound
+				}
+			} else {
+				// 命令已消费：记用户气泡 + 结果提示，不触发续跑。
+				s.store.addEvent(session, eventkind.UserMessage, "User", content, "", "", "", "", "", true)
+				if strings.TrimSpace(reply) != "" {
+					s.store.addEvent(session, eventkind.System, "System", reply, "", "", "", "", "", true)
+				}
+				if err != nil {
+					return nil // 已把原因回给用户；不把命令错误抛成 HTTP 500
+				}
+				return nil
+			}
+		}
 	}
 
 	// 快捷指令拦截：仅当整条消息是单 token 斜杠指令（^/\S+$）时按指令处理，

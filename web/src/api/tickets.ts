@@ -105,6 +105,15 @@ export function listTickets(q: ListTicketsQuery = {}): Promise<{ tickets: Ticket
   return fetchJson(`/tickets${queryString(q)}`)
 }
 
+/** 验收/退回/取消：走 Gate 控制命令（与群里 /accept 同一条写路径），HTTP 层不改库。 */
+export function commandTicket(
+  id: string,
+  command: 'accept' | 'return' | 'cancel',
+  note?: string,
+): Promise<{ reply: string }> {
+  return fetchJson(`/tickets/${id}/command`, { method: 'POST', body: JSON.stringify({ command, note: note || '' }) })
+}
+
 export function getTicket(
   id: string,
   afterSeq = 0,

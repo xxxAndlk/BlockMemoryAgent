@@ -3,10 +3,12 @@
 // 端面：
 //   - GET /api/tickets          — 列工单（?group=&bot=&session=&status=&waiting_on=&limit=）
 //   - GET /api/tickets/:id      — 读单张（附事件流与 attempt 历史）
+//   - POST /api/tickets/:id/command — 验收/退回/取消（**经 Gate 命令执行器**，见下）
 //
-// **只读是刻意的**：工单状态的写入口全部在 superagent.Core（状态机 + 账本 + 并发闸），
-// HTTP 层再开一个「改状态」的写口子，等于绕过状态机与审计。用户在群里的操作（接受/驳回/
-// 取消）走的是 Gate 控制命令（批次 B5），不是这里。
+// **为什么 GET 是只读、写口只有 command 一个**：工单状态的唯一写入口是 superagent.Core
+// （状态机 + 审计 + 并发闸）。HTTP 层直接 UPDATE 等于绕过它。command 端点自己也不改库，
+// 它把请求翻译成与群聊里一模一样的控制命令（`/accept` `/return` `/cancel`），交给
+// Gate 执行器——**同一条写路径**，审计里看到的 actor 也一致（human）。
 //
 // 列表在群页与工单页共用：群页按 group 过滤，工单页可跨群看。
 // Store 未接线（无 DB）时 503，与 groups/bots 同口径。
@@ -36,12 +38,17 @@ type TicketHandler struct {
 	GetTicket    func(ctx context.Context, db *sql.DB, id string) (*store.TicketRow, error)
 	ListEvents   func(ctx context.Context, db *sql.DB, id string, afterSeq int64, limit int) ([]store.TicketEventRow, error)
 	ListAttempts func(ctx context.Context, db *sql.DB, id string) ([]store.TicketAttemptRow, error)
+
+	// Command 控制命令执行器（bootstrap 接 Gate.ExecuteCommand）。
+	// nil 时 command 端点 503：**不**退化成直连 SQL 的写口子。
+	Command func(ctx context.Context, ticketID, command, note string) (reply string, err error)
 }
 
 // RegisterRoutes 注册 /tickets/* 路由（挂在 /api 鉴权组下）。
 func (h *TicketHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/tickets", h.List)
 	rg.GET("/tickets/:id", h.Get)
+	rg.POST("/tickets/:id/command", h.CommandTicket)
 }
 
 func (h *TicketHandler) guard(c *gin.Context) bool {
@@ -102,6 +109,41 @@ func (h *TicketHandler) List(c *gin.Context) {
 		rows = []store.TicketRow{}
 	}
 	c.JSON(http.StatusOK, gin.H{"tickets": rows})
+}
+
+// CommandTicket POST /api/tickets/:id/command —— 验收/退回/取消。
+//
+// 请求体 `{"command":"accept|return|cancel","note":"退回原因（return 时可带）"}`。
+// 失败一律 400（状态机拒绝是用户可读的业务错误，不是服务端 500）。
+func (h *TicketHandler) CommandTicket(c *gin.Context) {
+	if !h.guard(c) {
+		return
+	}
+	if h.Command == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "工单命令未接线（只读模式）"})
+		return
+	}
+	var req struct {
+		Command string `json:"command"`
+		Note    string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体不是合法 JSON"})
+		return
+	}
+	cmd := strings.ToLower(strings.TrimSpace(req.Command))
+	switch cmd {
+	case "accept", "return", "cancel":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel"})
+		return
+	}
+	reply, err := h.Command(c.Request.Context(), c.Param("id"), cmd, strings.TrimSpace(req.Note))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": reply})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"reply": reply})
 }
 
 // Get GET /api/tickets/:id —— 读单张工单 + 事件流 + attempt 历史。

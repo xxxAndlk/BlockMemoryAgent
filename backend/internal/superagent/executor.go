@@ -14,10 +14,12 @@ package superagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blockmemory/agent/backend/internal/bot"
@@ -46,10 +48,26 @@ type Executor struct {
 	roster bot.Roster
 	// now 可注入，便于测试确定时间。
 	now func() time.Time
+	// usage 取会话累计 token 用量（bootstrap 接 ReactService.TeamTokenUsage）。
+	// nil 时预算记账跳过（老测试路径），不假装有数据。
+	usage func(sessionID string) (in, out int64)
+	// baseline 每次尝试开跑时的会话累计用量，完成时求差即本次尝试消耗。
+	// 进程重启后丢失基线：此时宁可记 0，也不把整段会话历史算进这一单。
+	baselineMu sync.Mutex
+	baseline   map[string]int64
 }
 
 // ExecutorOption 可选配置。
 type ExecutorOption func(*Executor)
+
+// WithTokenUsage 注入会话累计用量读取器（预算记账用；nil = 不记账）。
+func WithTokenUsage(fn func(sessionID string) (in, out int64)) ExecutorOption {
+	return func(e *Executor) {
+		if fn != nil {
+			e.usage = fn
+		}
+	}
+}
 
 // WithClock 注入时钟（测试用）。
 func WithClock(fn func() time.Time) ExecutorOption {
@@ -62,11 +80,21 @@ func WithClock(fn func() time.Time) ExecutorOption {
 
 // NewExecutor 构造执行器。roster 可为 nil（此时只按 RoleID 派发，不做 Bot 解析）。
 func NewExecutor(core *Core, disp Dispatcher, roster bot.Roster, opts ...ExecutorOption) *Executor {
-	e := &Executor{core: core, disp: disp, roster: roster, now: time.Now}
+	e := &Executor{core: core, disp: disp, roster: roster, now: time.Now,
+		baseline: make(map[string]int64)}
 	for _, o := range opts {
 		o(e)
 	}
 	return e
+}
+
+// SetTokenUsage 装配期注入会话累计用量读取器（在 agent 服务构造之后调用，
+// 因此与 WithTokenUsage 并存：选项用于测试，setter 用于生产接线）。
+func (e *Executor) SetTokenUsage(fn func(sessionID string) (in, out int64)) {
+	if e == nil || fn == nil {
+		return
+	}
+	e.usage = fn
 }
 
 // ErrExecutorNotReady 执行器未接线。
@@ -202,6 +230,10 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		// Bot 模式四字段（本批扩展的正是它们）
 		WorkDir: tk.WorkDir, ProjectKey: tk.ProjectKey,
 		BotID: tk.BotID, ParentTicketID: tk.ParentID,
+		// 单次尝试时限取 Bot 声明（侦察类 5 分钟 / 速修类 10 分钟）：以前挂在
+		// 固定角色的 spec_exempt 上，Bot 不再映射角色后必须显式传，否则配置存了
+		// 却不生效（2026-12-04 补齐）。
+		WallClockMin: specWallClock(spec),
 	})
 
 	if derr != nil {
@@ -218,6 +250,9 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		return &RunResult{TicketID: tk.ID, AttemptID: attemptID, AttemptNo: attemptNo,
 			Status: ticket.StatusFailed}, derr
 	}
+
+	// 预算基线：此刻会话累计用量作为本次尝试的起点，完成时求差。
+	e.markUsageBaseline(tk.SessionID, attemptID)
 
 	// 回填 agent 绑定（失败不致命：attempt 已存在，只是缺 agent_id）。
 	if err := store.AttachAttemptAgent(ctx, e.core.db, attemptID, agentID); err != nil {
@@ -298,20 +333,31 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 	cur := ticket.Status(tk.Status)
 	executing := cur == ticket.StatusRunning || cur == ticket.StatusDiscussing || cur == ticket.StatusAwaitingRouter
 	attemptStatus := attemptStatusFor(status)
+	spent := e.takeSpent(tk.SessionID, attemptID)
 	if !executing || attemptID != fmt.Sprintf("%s-a%d", ticketID, ticket.Ticket{AttemptNo: tk.AttemptNo}.EffectiveAttemptNo()) {
 		// 迟到的完成：只收尾 attempt 行，不碰工单。
-		if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, 0); err != nil {
+		if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, spent); err != nil {
 			log.Printf("[superagent] executor: ticket=%s attempt=%s stale finish: %v", ticketID, attemptID, err)
 		}
 		return nil
 	}
 
-	if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, 0); err != nil {
+	if err := store.FinishTicketAttempt(ctx, e.core.db, attemptID, attemptStatus, summary, spent); err != nil {
 		// attempt 行缺失（进程重启后丢行等）不阻断状态推进：工单状态才是业务权威。
 		log.Printf("[superagent] executor: ticket=%s attempt=%s finish: %v", ticketID, attemptID, err)
 	}
+	if spent > 0 {
+		// 预算记账（批次 B6 只累计；硬闸在批次 I）。失败不阻断状态推进。
+		if err := store.AddTicketSpent(ctx, e.core.db, ticketID, spent); err != nil {
+			log.Printf("[superagent] executor: ticket=%s add spent %d: %v", ticketID, spent, err)
+		}
+	}
 
 	detail := map[string]any{"attempt_id": attemptID, "summary": truncate(summary, 500)}
+	if spent > 0 {
+		detail["spent_tokens"] = spent
+	}
+	notice := e.noticeFor(tk, status, summary, errText, attemptID)
 	switch status {
 	case "done", "unverified":
 		note := "执行完成，等待验收"
@@ -321,13 +367,13 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 		}
 		_, terr := e.core.Transition(ctx, TransitionRequest{
 			TicketID: ticketID, To: ticket.StatusPendingAcceptance, Actor: ticket.ActorBot,
-			ActorID: "worker", Note: note, Detail: detail,
+			ActorID: "worker", Note: note, Detail: detail, Outbox: notice,
 		})
 		return terr
 	case "cancelled":
 		_, terr := e.core.Transition(ctx, TransitionRequest{
 			TicketID: ticketID, To: ticket.StatusCancelled, Actor: ticket.ActorBot,
-			ActorID: "worker", Note: "执行已取消", Detail: detail,
+			ActorID: "worker", Note: "执行已取消", Detail: detail, Outbox: notice,
 		})
 		return terr
 	default: // failed
@@ -338,7 +384,7 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 		_ = store.SetTicketLastError(ctx, e.core.db, ticketID, msg)
 		_, terr := e.core.Transition(ctx, TransitionRequest{
 			TicketID: ticketID, To: ticket.StatusFailed, Actor: ticket.ActorBot,
-			ActorID: "worker", Note: "执行失败: " + msg, Detail: detail,
+			ActorID: "worker", Note: "执行失败: " + msg, Detail: detail, Outbox: notice,
 		})
 		return terr
 	}
@@ -388,4 +434,91 @@ func truncate(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes]) + "…"
+}
+
+// specWallClock Bot 声明的单次尝试时限（分钟）；roster 缺该 Bot 时为 0（用全局默认）。
+func specWallClock(spec *bot.BotSpec) int {
+	if spec == nil || spec.WallClockMin <= 0 {
+		return 0
+	}
+	return spec.WallClockMin
+}
+
+// markUsageBaseline 记录本次尝试开跑时的会话累计用量（完成时求差）。
+func (e *Executor) markUsageBaseline(sessionID, attemptID string) {
+	if e == nil || e.usage == nil || sessionID == "" || attemptID == "" {
+		return
+	}
+	in, out := e.usage(sessionID)
+	e.baselineMu.Lock()
+	e.baseline[attemptID] = in + out
+	e.baselineMu.Unlock()
+}
+
+// takeSpent 取出本次尝试消耗的 token（session 累计 - 基线），并清掉基线。
+// 没有基线（进程重启后完成回调、或未注入 usage）时返回 0——宁可少记，
+// 也不把整段会话历史算进这一单（那会让预算闸早早误触发）。
+func (e *Executor) takeSpent(sessionID, attemptID string) int64 {
+	if e == nil || e.usage == nil || sessionID == "" || attemptID == "" {
+		return 0
+	}
+	e.baselineMu.Lock()
+	base, ok := e.baseline[attemptID]
+	delete(e.baseline, attemptID)
+	e.baselineMu.Unlock()
+	if !ok {
+		return 0
+	}
+	in, out := e.usage(sessionID)
+	delta := (in + out) - base
+	if delta <= 0 {
+		return 0
+	}
+	return delta
+}
+
+// noticeFor 组装群回执（挂群的工单才发；普通会话不产生回执）。
+//
+// 文案刻意短：群聊里一条长消息会挤掉上下文。详细过程在工单详情与 attempt 行里。
+func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, attemptID string) *store.OutboxRow {
+	if e == nil || tk == nil || strings.TrimSpace(tk.GroupID) == "" || strings.TrimSpace(tk.SessionID) == "" {
+		return nil
+	}
+	if e.core == nil || e.core.db == nil {
+		return nil
+	}
+	title := strings.TrimSpace(tk.Title)
+	if title == "" {
+		title = tk.Goal
+	}
+	var text string
+	switch status {
+	case "done", "unverified":
+		head := "【工单完成·待验收】" + truncate(title, 80)
+		if status == "unverified" {
+			head = "【工单完成·待验收（未过机器验收）】" + truncate(title, 80)
+		}
+		text = head
+		if s := strings.TrimSpace(summary); s != "" {
+			text += "\n" + truncate(s, 600)
+		}
+		text += "\n验收：/accept " + tk.ID + " 通过；/return " + tk.ID + " 原因 退回返工"
+	case "cancelled":
+		text = "【工单已取消】" + truncate(title, 80)
+	default:
+		text = "【工单失败】" + truncate(title, 80)
+		if s := strings.TrimSpace(errText); s != "" {
+			text += "\n原因：" + truncate(s, 400)
+		}
+		text += "\n重摇：/status " + tk.ID + " 查看，或让总管 reroll_ticket"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"text": text, "ticket_id": tk.ID, "title": title,
+		"status": status, "attempt_id": attemptID,
+	})
+	return &store.OutboxRow{
+		ID: outboxID(tk.ID, attemptID, status), Owner: tk.Owner,
+		SessionID: tk.SessionID, GroupID: tk.GroupID, TicketID: tk.ID,
+		Kind: "group_notice", Payload: payload,
+	}
 }

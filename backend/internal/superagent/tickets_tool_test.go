@@ -19,6 +19,26 @@ import (
 // 没有时退回 nil-db Core——**参数校验类测试不需要库**，它们必须在任何 IO
 // 之前就拒绝，nil-db 恰好能证明这一点（若校验在 IO 之后，会拿到
 // ErrCoreNotReady 而不是想要的校验错误）。需要真库的测试自己 openCoreTestDB。
+// seedGroup 播种一行群（工单必须挂已存在的群），并登记清理。
+func seedGroup(t *testing.T, core *Core, owner, groupID string) {
+	t.Helper()
+	if core.db == nil {
+		return
+	}
+	ctx := context.Background()
+	if err := store.EnsureBotGroupSchema(ctx, core.db); err != nil {
+		t.Fatalf("群 schema: %v", err)
+	}
+	if err := store.InsertBotGroup(ctx, core.db, store.BotGroupRow{
+		ID: groupID, Owner: owner, Name: "测试群", WorkDir: "/tmp/wd",
+	}); err != nil {
+		t.Fatalf("播种群 %s: %v", groupID, err)
+	}
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM bot_groups WHERE id=$1`, groupID)
+	})
+}
+
 func newTestCore(t *testing.T) *Core {
 	t.Helper()
 	if os.Getenv("TICKET_TEST_PG_DSN") == "" {
@@ -466,6 +486,9 @@ func TestCreateTicketTool_PersistsGroupID(t *testing.T) {
 		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
 	}
 	deps := NewTicketToolDeps(core, "s-gid", nil)
+	deps.Owner = "u_test"
+	// 工单必须挂到**已存在的群**（B6 群边界），测试先播种一行。
+	seedGroup(t, core, deps.Owner, "g-abc")
 	deps.GroupID = "g-abc"
 	res := (&createTicketTool{deps: deps}).Execute(context.Background(), map[string]any{
 		"title": "T", "goal": "G",
@@ -495,6 +518,8 @@ func TestCreateTicketTool_PersistsOriginThreadRisk(t *testing.T) {
 		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
 	}
 	deps := NewTicketToolDeps(core, "s-origin", nil)
+	deps.Owner = "u_test"
+	seedGroup(t, core, deps.Owner, "g-origin")
 	deps.GroupID = "g-origin"
 	res := (&createTicketTool{deps: deps}).Execute(context.Background(), map[string]any{
 		"title": "删旧索引", "goal": "把不再使用的 idx_old 删掉",

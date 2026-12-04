@@ -10,7 +10,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math/rand"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,11 +47,19 @@ func openCoreTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// coreTestBotID 测试用 Bot id：**故意不是库里任何真实 Bot**。
+//
+// 原因：`checkBotConcurrency` 走 `BotMaxParallel`，查不到就跳过校验。如果测试用
+// 内置 Bot 的 id，同一台开发机上跑第二遍就会被上一轮没清理的在办工单卡住
+//（2026-12-04 实测：「bot bot_code_assistant 并发上限 1 已满（在办 10 张）」）。
+// 并发闸本身另有专门用例（会真播种一条 bot 行）。
+const coreTestBotID = "bot_test_core_placeholder"
+
 func newCoreTestTicket(t *testing.T, c *Core, status ticket.Status) *store.TicketRow {
 	t.Helper()
 	tk := ticket.Ticket{
 		Owner: "u_core", SessionID: "s_core", Title: "内核测试", Goal: "验证状态机写入",
-		Status: status, BotID: "bot_code_assistant", WorkDir: "/tmp/wd", ProjectKey: "/tmp/repo",
+		Status: status, BotID: coreTestBotID, WorkDir: "/tmp/wd", ProjectKey: "/tmp/repo",
 	}
 	row, err := c.CreateTicket(context.Background(), tk)
 	if err != nil {
@@ -466,8 +476,10 @@ func TestCoreCreateTicketGroupBoundary(t *testing.T) {
 	}
 	groupDir := t.TempDir()
 	groupID := ticket.NewID()
+	// Owner 必须与工单 owner 一致：CreateTicket 按 (owner, group_id) 查群，
+	// 少了 owner 会得到「group not found」——这不是群不存在，是归属不匹配。
 	if err := store.InsertBotGroup(ctx, c.db, store.BotGroupRow{
-		ID: groupID, Name: "群边界测试", WorkDir: groupDir,
+		ID: groupID, Owner: "u_core", Name: "群边界测试", WorkDir: groupDir,
 	}); err != nil {
 		t.Fatalf("insert group: %v", err)
 	}
@@ -508,4 +520,10 @@ func TestCoreCreateTicketGroupBoundary(t *testing.T) {
 	if err := c.UpdateTicketFields(ctx, row.ID, map[string]any{"work_dir": groupDir + string(os.PathSeparator) + "sub"}); err != nil {
 		t.Fatalf("群内收窄目录应允许: %v", err)
 	}
+}
+
+// randomSuffix 生成测试用唯一后缀（owner/群 id 隔离，避免上一轮残留干扰）。
+func randomSuffix(t *testing.T) string {
+	t.Helper()
+	return strings.ToLower(strconv.FormatUint(uint64(time.Now().UnixNano())+uint64(rand.Int63n(1000)), 36))
 }

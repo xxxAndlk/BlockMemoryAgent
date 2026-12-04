@@ -7,7 +7,7 @@ defineProps<{
   ticketId: string
   bots?: { id: string; name: string; avatar?: string }[]
 }>()
-const emit = defineEmits<{ 'update:visible': [boolean] }>()
+const emit = defineEmits<{ 'update:visible': [boolean]; changed: [] }>()
 </script>
 
 <template>
@@ -18,7 +18,7 @@ const emit = defineEmits<{ 'update:visible': [boolean] }>()
         <el-button text size="small" @click="emit('update:visible', false)">关闭</el-button>
       </div>
       <div class="flex-1 overflow-y-auto px-5 py-4">
-        <TicketDetail v-if="visible && ticketId" :ticket-id="ticketId" :bots="bots" />
+        <TicketDetail v-if="visible && ticketId" :ticket-id="ticketId" :bots="bots" @changed="emit('changed')" />
       </div>
     </div>
   </el-drawer>

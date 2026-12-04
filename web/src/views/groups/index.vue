@@ -264,7 +264,7 @@ function openTicket(id: string) {
     </main>
 
     <CreateGroupDialog v-model:visible="createVisible" @created="loadGroups().then(() => router.push(`/groups/${$event.id}`))" />
-    <TicketDrawer v-model:visible="drawerVisible" :ticket-id="activeTicketId" :bots="bots" />
+    <TicketDrawer v-model:visible="drawerVisible" :ticket-id="activeTicketId" :bots="bots" @changed="loadTickets" />
   </div>
 </template>
 

@@ -51,6 +51,9 @@ type TicketToolDeps struct {
 	// GroupID 建单时的默认群归属（从 ctx 取不到群时用它）。
 	// 与 SessionID 同口径：生产为进程级单例，优先 ctx。
 	GroupID string
+	// AnswerWorker 把用户答复真投给正在等答复的 Worker（answer_ticket 用）。
+	// 只改状态不投递 = Worker 永远收不到答案；nil 时工具明确报错而不是假装成功。
+	AnswerWorker func(ctx context.Context, tk *store.TicketRow, answer string) error
 }
 
 // NewTicketToolDeps 组装依赖。
@@ -624,18 +627,39 @@ func (t *answerTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	if answer == "" {
 		return rejectResult(t.Name(), "answer 不能为空")
 	}
-	row, err := t.deps.Core.Transition(ctx, TransitionRequest{
-		TicketID: id,
-		To:       ticket.StatusRunning,
-		Actor:    ticket.ActorHuman, // 答复属于人：Router 只转发用户的答复
-		ActorID:  "human",
-		Note:     "答复提问",
-		Detail:   map[string]any{"answer": answer},
-	})
+	row, err := t.deps.Core.Get(ctx, id)
 	if err != nil {
-		return failResult(t.Name(), err)
+		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", id, err))
 	}
-	return okJSON(t.Name(), map[string]any{"ticket_id": row.ID, "status": string(row.Status)})
+	if t.deps.AnswerWorker == nil {
+		return failResult(t.Name(), fmt.Errorf("答复投递未接线（Worker 收不到答案）"))
+	}
+	status := ticket.Status(row.Status)
+	// 状态语义：waiting_human 才需要先回到 running；running/discussing 说明 Worker
+	// 正在等这次答复（ask_user 阻塞中），只投递不改状态（running→running 是非法边）。
+	switch status {
+	case ticket.StatusWaitingHuman:
+		if _, err := t.deps.Core.Transition(ctx, TransitionRequest{
+			TicketID: id, To: ticket.StatusRunning, Actor: ticket.ActorHuman,
+			ActorID: "human", Note: "答复提问", Detail: map[string]any{"answer": answer},
+		}); err != nil {
+			return failResult(t.Name(), err)
+		}
+	case ticket.StatusRunning, ticket.StatusDiscussing:
+		// 不需要迁移
+	default:
+		return rejectResult(t.Name(), fmt.Sprintf("工单当前状态 %s，不在等答复", status.Label()))
+	}
+	// 投递失败不回滚状态（状态是对的，只是这一轮没送到）：让调用方看到错误，
+	// 用户可以再答一次（MessageAgent 对运行中/终态都能处理）。
+	if err := t.deps.AnswerWorker(ctx, row, answer); err != nil {
+		return failResult(t.Name(), fmt.Errorf("答复已记录但投递失败: %w", err))
+	}
+	updated, _ := t.deps.Core.Get(ctx, id)
+	if updated == nil {
+		updated = row
+	}
+	return okJSON(t.Name(), map[string]any{"ticket_id": updated.ID, "status": string(updated.Status), "delivered": true})
 }
 
 // --- forward_ticket ------------------------------------------------------
@@ -688,6 +712,57 @@ func (t *forwardTicketTool) Execute(ctx context.Context, args map[string]any) *t
 	return okJSON(t.Name(), map[string]any{
 		"ticket_id": row.ID, "status": string(row.Status), "forwarded_to": "human",
 	})
+}
+
+// --- close_ticket --------------------------------------------------------
+
+type closeTicketTool struct{ deps *TicketToolDeps }
+
+func (t *closeTicketTool) Name() string      { return "close_ticket" }
+func (t *closeTicketTool) Aliases() []string { return []string{"drop_ticket"} }
+
+func (t *closeTicketTool) Description() string {
+	return "关掉一张不再需要的工单（非终态 → cancelled，审计留痕，不物理删）。" +
+		"参数：ticket_id=工单 id；note=为什么关（写进审计）。" +
+		"用于重复开的单、用户明确不要了的单。**不要用它关掉待验收的单**——" +
+		"那是验收（/accept 或 /return）的事，关掉会让成果丢失。"
+}
+
+func (t *closeTicketTool) InputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"ticket_id": {Type: "string", Description: "工单 id"},
+			"note":      {Type: "string", Description: "关闭原因（进审计）"},
+		},
+		Required: []string{"ticket_id"},
+	}
+}
+
+func (t *closeTicketTool) Execute(ctx context.Context, args map[string]any) *tool.Result {
+	if err := requireCore(t.deps); err != nil {
+		return failResult(t.Name(), err)
+	}
+	id := argString(args, "ticket_id")
+	if id == "" {
+		return rejectResult(t.Name(), "ticket_id 不能为空")
+	}
+	row, err := t.deps.Core.Get(ctx, id)
+	if err != nil {
+		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", id, err))
+	}
+	if ticket.Status(row.Status) == ticket.StatusPendingAcceptance {
+		return rejectResult(t.Name(), "待验收的工单不能关闭：请让用户 /accept 验收或 /return 退回")
+	}
+	updated, err := t.deps.Core.Transition(ctx, TransitionRequest{
+		TicketID: id, To: ticket.StatusCancelled, Actor: ticket.ActorRouter,
+		ActorID: RouterRoleID,
+		Note:    orDefault(argString(args, "note"), "关闭工单"),
+	})
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	return okJSON(t.Name(), map[string]any{"ticket_id": updated.ID, "status": string(updated.Status)})
 }
 
 // --- list_bots -----------------------------------------------------------
@@ -764,6 +839,7 @@ func TicketTools(d *TicketToolDeps) []tool.Tool {
 		&rerollTicketTool{deps: d},
 		&answerTicketTool{deps: d},
 		&forwardTicketTool{deps: d},
+		&closeTicketTool{deps: d},
 		&listBotsTool{deps: d},
 	}
 }

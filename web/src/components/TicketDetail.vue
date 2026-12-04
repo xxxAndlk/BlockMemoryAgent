@@ -2,7 +2,8 @@
 // TicketDetail.vue 工单详情：状态 + 契约 + 结果 + 事件流 + attempt 时间线。
 // 群页（右侧信息栏 / 抽屉）与工单页（右栏）共用——一份详情逻辑只维护一处。
 import { computed, ref, watch } from 'vue'
-import { getTicket, type TicketRow, type TicketEventRow, type TicketAttemptRow } from '@/api/tickets'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { commandTicket, getTicket, type TicketRow, type TicketEventRow, type TicketAttemptRow } from '@/api/tickets'
 import { ticketStatusMeta, formatTokens } from '@/utils/ticket'
 import BotAvatar from '@/components/BotAvatar.vue'
 
@@ -11,6 +12,8 @@ const props = defineProps<{
   /** 群成员名册（可选）：用来把执行 Bot 的 id 显示成名字与头像 */
   bots?: { id: string; name: string; avatar?: string }[]
 }>()
+
+const emit = defineEmits<{ (e: 'changed'): void }>()
 
 const ticket = ref<TicketRow | null>(null)
 const events = ref<TicketEventRow[]>([])
@@ -43,6 +46,48 @@ async function load() {
 
 watch(() => props.ticketId, load, { immediate: true })
 defineExpose({ reload: load })
+
+// 验收操作（B5）：accept/return/cancel 都走 /tickets/:id/command —— 与群里
+// /accept 同一条写路径（Gate → 状态机），所以页面上点"验收"和群里说话效果一致。
+const acting = ref(false)
+const canAccept = computed(() => ticket.value?.status === 'pending_acceptance')
+const canCancel = computed(() =>
+  ['backlog', 'ready', 'assigned', 'running', 'waiting_human', 'awaiting_router', 'pending_acceptance', 'failed', 'blocked', 'discussing'].includes(
+    ticket.value?.status || '',
+  ),
+)
+
+async function act(command: 'accept' | 'return' | 'cancel') {
+  if (!ticket.value || acting.value) return
+  let note = ''
+  if (command === 'return') {
+    try {
+      const res = await ElMessageBox.prompt('退回原因（会进审计，也是下一轮返工的种子）', '退回返工', {
+        confirmButtonText: '退回',
+        cancelButtonText: '取消',
+        inputPlaceholder: '例如：标题太宽、缺验收截图',
+      })
+      note = (res.value || '').trim()
+      if (!note) {
+        ElMessage.warning('退回必须写原因')
+        return
+      }
+    } catch {
+      return
+    }
+  }
+  acting.value = true
+  try {
+    const res = await commandTicket(ticket.value.id, command, note)
+    ElMessage.success(res.reply || '操作已完成')
+    await load()
+    emit('changed')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    acting.value = false
+  }
+}
 
 function fmtTime(s?: string): string {
   if (!s) return '-'
@@ -95,6 +140,13 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
       </div>
       <h3 class="text-lg font-semibold tracking-tight mt-2 break-words leading-snug">{{ ticket.title || '工单详情' }}</h3>
       <p v-if="statusMeta.hint" class="text-xs text-ink-2 mt-1">{{ statusMeta.hint }}</p>
+      <!-- 验收操作条：待验收时给"通过/退回"，其余非终态给"取消" -->
+      <div v-if="canAccept || canCancel" class="mt-3 flex items-center gap-2 flex-wrap">
+        <el-button v-if="canAccept" size="small" type="primary" :loading="acting" @click="act('accept')">验收通过</el-button>
+        <el-button v-if="canAccept" size="small" :disabled="acting" @click="act('return')">退回返工</el-button>
+        <el-button v-if="canCancel" size="small" :disabled="acting" @click="act('cancel')">取消工单</el-button>
+        <span class="text-[11px] text-ink-3">等同于在群里发 /accept、/return、/cancel</span>
+      </div>
       <div v-if="warn" class="wb-note wb-note-warning mt-3">历史读取不完整：{{ warn }}</div>
 
       <!-- 执行者 -->

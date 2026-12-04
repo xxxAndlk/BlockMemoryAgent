@@ -119,7 +119,18 @@ const REASONING_KINDS = new Set(['think', 'intend'])
  * - `message`：Meta 中继文本等普通消息（`suspendOnChildWait` 注释即"前端按正常发言展示"）
  * - `llm` / `llm_response` / `notify`：LLM 通用输出事件
  */
-const SPEECH_KINDS = new Set(['llm', 'llm_result', 'llm_response', 'message', 'notify'])
+const SPEECH_KINDS = new Set([
+  'llm',
+  'llm_result',
+  'llm_response',
+  'message',
+  'notify',
+  // 工单回执（2026-12-04，B4）：Worker 干完/失败后发件箱投回群里的一条消息。
+  // 它是"说给用户的结果"，不是管线细节——放进正文档，否则用户看不到"活干完了"。
+  'ticket_result',
+  // 控制命令结果（/accept /return /cancel /status 的答复）：同样是给用户看的话。
+  'ticket_notice',
+])
 
 /**
  * 调试/活动类 kind：既不是推理也不是发言，折叠在思考盒里（简洁模式只计「已折叠 +N」）。
@@ -146,6 +157,8 @@ const DEBUG_KINDS = new Set([
   'context_injection',
   // 执行连续性审计（2026-11-03 B-11）：检查点/续跑/熔断事件折叠进调试档。
   'continuation',
+  // 工单状态迁移播报（2026-12-04，B5）：一次执行几条，属管线细节，折叠计数。
+  'ticket_status',
 ])
 
 /** 将事件归类到单一语义类别，作为后续路由的依据 */

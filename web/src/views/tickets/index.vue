@@ -145,7 +145,7 @@ function fmtTime(iso?: string): string {
       </div>
       <div v-else class="wb-detail">
         <div class="wb-panel p-6">
-          <TicketDetail ref="detailRef" :ticket-id="current.id" :bots="bots" />
+          <TicketDetail ref="detailRef" :ticket-id="current.id" :bots="bots" @changed="load" />
         </div>
       </div>
     </main>

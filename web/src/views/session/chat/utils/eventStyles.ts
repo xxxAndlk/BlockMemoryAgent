@@ -22,6 +22,8 @@ export function kindTagType(kind?: string, type?: string): TagType {
   if (k === 'workflow_unit') return 'primary'
   if (k === 'context_injection') return 'info'
   if (k === 'continuation') return 'warning'
+  if (k === 'ticket_status' || k === 'ticket_notice') return 'primary'
+  if (k === 'ticket_result') return 'success'
   return 'info'
 }
 
@@ -45,6 +47,9 @@ export function kindIcon(kind?: string, type?: string): string {
   if (k === 'workflow_unit') return 'SetUp'
   if (k === 'context_injection') return 'Tickets'
   if (k === 'continuation') return 'RefreshRight'
+  if (k === 'ticket_status') return 'Tickets'
+  if (k === 'ticket_result') return 'CircleCheck'
+  if (k === 'ticket_notice') return 'Tickets'
   return 'InfoFilled'
 }
 
@@ -86,6 +91,10 @@ export function kindLabel(kind?: string, type?: string): string {
     workflow_unit: '工作流单元',
     context_injection: '上下文注入',
     continuation: '执行连续性',
+    // SuperAgent 工单（2026-12-04）：新增 kind 必补映射，否则监控页会直接显示英文 id。
+    ticket_status: '工单状态',
+    ticket_result: '工单回执',
+    ticket_notice: '工单操作',
   }
   return map[k] || k
 }

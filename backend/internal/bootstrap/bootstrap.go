@@ -1686,6 +1686,30 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		})
 	}
 
+	// 工单回执与控制命令（批次 B4/B5，2026-12-04）。
+	//
+	// 三条接线都放在这里而不是 wireSuperAgent：它们要 agent 服务（会话侧投递与
+	// 命令拦截），而 agent 服务必须在工具注册之后才构造。wireSuperAgent 里留了
+	// Deps/Wiring 引用，这里补完最后一段。
+	if superWiring != nil && pgStore != nil && pgStore.DB() != nil {
+		wireSuperagentRuntime(ctx, pgStore.DB(), botOwner, superWiring, agentSvc)
+		// 验收/退回/取消的 HTTP 入口：翻译成与群里一模一样的控制命令，交同一个
+		// Gate 执行器——HTTP 层不直接改状态（否则绕过状态机、审计与并发闸）。
+		if ticketHandler != nil {
+			ticketHandler.Command = func(ctx context.Context, ticketID, command, note string) (string, error) {
+				text := "/" + command
+				if ticketID != "" {
+					text += " " + ticketID
+				}
+				if note != "" {
+					text += " " + note
+				}
+				res := superWiring.Gate.ExecuteCommand(ctx, superWiring.Core, botOwner, "", text)
+				return res.Reply, res.Err
+			}
+		}
+	}
+
 	// 第十九步附二：可视化编排引擎（2026-10-18，扣子/Dify 式节点图）+ HTTP 处理器。
 	var flowEngine *flow.Engine
 	var flowHandler *server.FlowHandler
@@ -2238,6 +2262,7 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"bots":                   store.EnsureBotsSchema,              // Bot 模式（migration 023）名册
 		"tickets":                store.EnsureTicketSchema,            // Bot 模式（migration 024）工单三表
 		"bot_groups":             store.EnsureBotGroupSchema,          // Bot 模式（migration 025）群两表
+		"outbox":                 store.EnsureOutboxSchema,            // Bot 模式（migration 029）群回执发件箱
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
 			return fmt.Errorf("ensure %s schema: %w", name, err)
