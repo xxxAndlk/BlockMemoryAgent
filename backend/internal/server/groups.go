@@ -120,10 +120,11 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体解析失败: " + err.Error()})
 		return
 	}
+	// 群名可以留空：前端按"群里的第一条消息"自动命名为「<那句>工作群」，这里先落一个占位名，
+	// 免得列表出现无名群（用户也可以一直不改，占位名同样可读）。
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "群名不能为空"})
-		return
+		name = "未命名工作群"
 	}
 
 	// 工作目录：显式给了就必须是已存在目录（**不自动 mkdir**）。

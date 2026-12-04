@@ -4,7 +4,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  addGroupMember, removeGroupMember, setGroupRouter, archiveGroup,
+  addGroupMember, removeGroupMember, setGroupRouter, archiveGroup, updateGroup,
   type BotGroup,
 } from '@/api/groups'
 import type { BotSpec } from '@/api/bots'
@@ -55,6 +55,24 @@ async function addMember() {
   }
 }
 
+// 手动改名：自动命名只发生在群里第一条消息，之后用户说了算。
+async function rename() {
+  try {
+    const { value } = await ElMessageBox.prompt('群名（用户靠它认这个群在做什么）', '改群名', {
+      inputValue: props.group.name,
+      inputPattern: /^.{1,40}$/,
+      inputErrorMessage: '1-40 个字',
+      confirmButtonText: '保存',
+    })
+    const name = (value || '').trim()
+    if (!name || name === props.group.name) return
+    await updateGroup(props.group.id, { name })
+    emit('changed')
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error('改名失败：' + (e instanceof Error ? e.message : String(e)))
+  }
+}
+
 async function kick(b: BotSpec) {
   try {
     await ElMessageBox.confirm(`把「${b.name}」移出群？它已认领的工单会继续跑完。`, '移出群', {
@@ -100,7 +118,10 @@ async function archive() {
 <template>
   <div class="h-full flex flex-col text-ink">
     <div class="px-4 pt-4 pb-3 border-b border-line">
-      <h3 class="text-sm font-bold">{{ group.name }}</h3>
+      <div class="flex items-center gap-1.5">
+        <h3 class="text-sm font-bold truncate">{{ group.name }}</h3>
+        <button type="button" class="text-[11px] text-ink-3 hover:text-primary shrink-0" title="改群名" @click="rename">改名</button>
+      </div>
       <p class="text-xs text-ink-2 mt-1 leading-relaxed">{{ group.description || '暂无群说明' }}</p>
       <div class="mt-2 text-[11px] text-ink-3 font-mono break-all" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
     </div>

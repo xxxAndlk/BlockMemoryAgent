@@ -11,7 +11,7 @@ import { ElMessage } from 'element-plus'
 import type { Session, SessionEvent, ClarifyPending } from '@/types'
 import { createSession, getSession, sendMessage, stopSession } from '@/api/session'
 import type { SessionSummary } from '@/types'
-import type { BotGroup } from '@/api/groups'
+import { updateGroup, type BotGroup } from '@/api/groups'
 import type { BotSpec } from '@/api/bots'
 import type { TicketRow } from '@/api/tickets'
 import { useSessionStream } from '@/composables/useSessionStream'
@@ -20,6 +20,7 @@ import { groupEventsToTurns, settleTurnsBySessionStatus, toolHeadline, type Turn
 import { submitClarify } from '@/views/session/chat/utils/clarifySubmit'
 import { renderMd } from '@/utils/markdown'
 import { ticketStatusMeta } from '@/utils/ticket'
+import { workGroupName } from '@/utils/naming'
 import BotAvatar from '@/components/BotAvatar.vue'
 
 const props = defineProps<{
@@ -35,6 +36,8 @@ const emit = defineEmits<{
   settled: []
   'open-session': []
   'open-ticket': [id: string]
+  /** 群名按第一条消息自动生成并已落库：父级刷新列表与标题 */
+  'group-renamed': [name: string]
 }>()
 
 const session = ref<Session | null>(null)
@@ -253,6 +256,8 @@ async function submitClarifyAnswer() {
 async function send() {
   const text = draft.value.trim()
   if (!text || sending.value) return
+  // 本群还没有任何用户消息 = 这是第一条：发完按它命名群（「<那句>工作群」）。
+  const firstMessage = !events.value.some((e) => ((e as any).kind || (e as any).type) === 'user_message')
   sending.value = true
   try {
     if (session.value) {
@@ -271,10 +276,24 @@ async function send() {
     await nextTick()
     resizeInput()
     if (session.value) session.value = { ...session.value, status: 'running' }
+    if (firstMessage) void nameGroupFromMessage(text)
   } catch (e) {
     ElMessage.error('发送失败：' + (e instanceof Error ? e.message : String(e)))
   } finally {
     sending.value = false
+  }
+}
+
+/** 按群里第一句话改群名。群名是用户可见的"这个群在做什么"，比「未命名工作群」好认得多；
+ *  命名失败只提示不阻断——聊天照常。 */
+async function nameGroupFromMessage(text: string) {
+  const name = workGroupName(text)
+  if (!name || name === props.group.name) return
+  try {
+    const res = await updateGroup(props.group.id, { name })
+    if (res?.group?.name) emit('group-renamed', res.group.name)
+  } catch {
+    /* 改名失败不影响这次对话 */
   }
 }
 

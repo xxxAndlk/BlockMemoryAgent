@@ -34,6 +34,12 @@ const drawerVisible = ref(false)
 const activeTicketId = ref('')
 
 const groupId = computed(() => String(route.params.id || ''))
+
+/** 群名跟着第一条消息走：就地改本地对象（标题立即变），再拉一次列表校准。 */
+function onGroupRenamed(name: string) {
+  const g = groups.value.find((x) => x.id === groupId.value)
+  if (g) g.name = name
+}
 const group = computed(() => groups.value.find((g) => g.id === groupId.value) || null)
 
 const botMap = computed(() => new Map(bots.value.map((b) => [b.id, b])))
@@ -220,6 +226,7 @@ function openTicket(id: string) {
           :session-summary="groupSessionSummary"
           @session-created="onSessionCreated"
           @settled="loadTickets(); loadSessions()"
+          @group-renamed="onGroupRenamed"
           @open-ticket="openTicket"
         />
       </div>

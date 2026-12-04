@@ -53,7 +53,6 @@ function toggleBot(id: string) {
 }
 
 async function save() {
-  if (!form.name.trim()) { ElMessage.warning('群名不能为空'); return }
   if (!form.work_dir.trim()) { ElMessage.warning('选一个工作目录：群是项目边界，工单只能落在这个目录里'); return }
   saving.value = true
   try {
@@ -81,8 +80,8 @@ async function save() {
   <el-dialog v-model="visible" title="发起群聊" width="560px" :close-on-click-modal="false" append-to-body>
     <div class="space-y-4">
       <div>
-        <label class="text-xs text-ink-2">群名 *</label>
-        <el-input v-model="form.name" placeholder="例：首页改版项目群" maxlength="40" show-word-limit />
+        <label class="text-xs text-ink-2">群名 <span class="text-ink-3">（可留空：按你发的第一句话自动命名成「××工作群」）</span></label>
+        <el-input v-model="form.name" placeholder="留空即自动命名" maxlength="40" show-word-limit />
       </div>
       <div>
         <label class="text-xs text-ink-2">项目目录 *（必须是已存在的目录；群里的工单只能落在这里）</label>
