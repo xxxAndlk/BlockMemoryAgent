@@ -49,7 +49,7 @@
 | `45de388` | 批次 B 前半：B3 完成回调（`TaskBinding.TicketDispatch` + `WithTicketFinisher` + `FinishAttemptByStatus`）；B1 会话群作用域（`session_history` 增 owner/kind/group_id/bot_id，migration 028）；B2 总管尾部上下文（【群成员名册】+【工单索引】、`list_bots` 只列群成员、提示词对齐 D25）；B6 两项硬门（Bot 并发上限、工单目录必须在群目录内） |
 | `1f67cd1` | 批次 C 前半：群列表/建群、群页（成员、群内发言入口、工单卡）、Bot 花名册与编辑器、工单列表与详情抽屉；新增只读 `/api/tickets` 与 `/api/tickets/:id`；会话摘要透出 `kind/group_id/bot_id` |
 | `c28fdfc` | 微信式界面改版：群聊页（群列表 + 聊天窗口 + 群信息侧栏，工单卡进对话流）、花名册通讯录式、工单左列右详情；群会话在群页里聊，不再跳会话页 |
-| `69085e1` | 角色提示词瘦身：DomainAgent −77%、MetaAgent −73%、BotWorker −67%；机器契约标记不动 |
+| `69085e1` `c104a09` | 角色提示词瘦身：DomainAgent −77%、MetaAgent −73%、BotWorker −67%；机器契约标记不动 |
 
 ## 2. 定稿口径
 
