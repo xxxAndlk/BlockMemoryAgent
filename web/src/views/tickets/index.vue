@@ -135,7 +135,7 @@ function fmtTime(iso?: string): string {
         </div>
       </div>
 
-      <div class="wb-list-col-foot">只读视图：接受 / 驳回 / 取消在群聊里对总管说</div>
+      <div class="wb-list-col-foot">验收 / 退回 / 取消在右侧直接操作，等同在群里发 /accept、/return、/cancel</div>
     </aside>
 
     <!-- ============ 右侧：详情 ============ -->

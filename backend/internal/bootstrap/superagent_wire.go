@@ -187,6 +187,10 @@ func wireSuperagentRuntime(
 	outbox.Start(ctx)
 	log.Printf("[bootstrap] superagent: outbox 已启动（群回执重放 + 轮询）")
 
+	// 启动对账（B5）：把"重启后仍在执行态"的工单记一笔审计。**不改状态**——
+	// 重置 ready 会重跑同一张单（覆盖产物、白烧 token），判 failed 又可能冤杀。
+	superagent.ReconcileOpenTickets(ctx, db, owner)
+
 	// 3) 控制命令（B5）：群会话里的 /accept /return /cancel /status 直接落状态机。
 	svc.SetTicketCommandHandler(func(ctx context.Context, _ string, groupID, text string) (bool, string, error) {
 		res := w.Gate.ExecuteCommand(ctx, w.Core, owner, groupID, text)
