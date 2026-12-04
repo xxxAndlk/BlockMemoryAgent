@@ -240,6 +240,7 @@ async function submitClarifyAnswer() {
     await submitClarify(session.value.id, payload, { aborted: () => false })
     clarifyAck.value = true
     if (session.value) session.value = { ...session.value, status: 'running' }
+    reconnectStream()
     sending.value = true
   } catch (e) {
     ElMessage.error('答复提交失败：' + (e instanceof Error ? e.message : String(e)))
@@ -256,6 +257,9 @@ async function send() {
   try {
     if (session.value) {
       await sendMessage(session.value.id, text)
+      // 会话已结束后 SSE 连接早已收口（done 即断），续跑必须重连，否则新回合的事件没人听，
+      // 界面永远停在「正在输入…」（2026-12-04 实证）。
+      reconnectStream()
     } else {
       const s = await createSession(text, undefined, props.group.work_dir || undefined, 'daily', undefined, undefined, undefined, null, undefined, undefined, 'superagent_home', props.group.id)
       session.value = s
@@ -272,6 +276,13 @@ async function send() {
   } finally {
     sending.value = false
   }
+}
+
+// 重连 SSE：done 帧到达后服务端与前端都会收连接，续跑/答复前必须重新订阅。
+function reconnectStream() {
+  if (!session.value) return
+  stream.close()
+  startStream({ ...session.value })
 }
 
 async function stop() {

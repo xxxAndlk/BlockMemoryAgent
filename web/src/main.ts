@@ -45,6 +45,7 @@ import {
   Link,
   Lock,
   More,
+  MoreFilled,
   List,
   Loading,
   MagicStick,
@@ -153,6 +154,7 @@ const icons = [
   Warning,
   WarningFilled,
   More,
+  MoreFilled,
 ]
 
 icons.forEach((component) => {
