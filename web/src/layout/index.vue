@@ -1,121 +1,36 @@
-<template>
-  <div class="flex flex-col h-screen w-full overflow-hidden bg-page text-ink">
-    <!-- Header -->
-    <header class="h-14 bg-card border-b border-line flex items-center justify-between px-4 shrink-0">
-      <div class="flex items-center">
-        <el-icon class="text-primary text-2xl mr-2"><Grid /></el-icon>
-        <span class="font-bold text-lg">BlockMemoryAgent</span>
-      </div>
-
-      <!-- 顶栏右侧操作区：统一 pill 容器（底色 + 描边 + 圆角），
-           与左侧标题同一行、垂直居中，hover 与项目现有按钮一致 -->
-      <div class="flex items-center gap-0.5 p-1 rounded-full border border-line bg-page">
-        <button type="button" title="切换主题"
-                class="w-8 h-8 rounded-full flex items-center justify-center text-ink-2 hover:text-primary hover:bg-primary-soft transition-colors cursor-pointer"
-                @click="toggleTheme">
-          <el-icon class="text-lg"><Moon v-if="theme === 'light'" /><Sunny v-else /></el-icon>
-        </button>
-        <router-link to="/settings" title="系统设置"
-                     class="w-8 h-8 rounded-full flex items-center justify-center text-ink-2 hover:text-primary hover:bg-primary-soft transition-colors">
-          <el-icon class="text-lg"><Setting /></el-icon>
-        </router-link>
-      </div>
-    </header>
-
-    <!-- Main Body -->
-    <div class="flex flex-1 min-h-0">
-      <!-- Sidebar -->
-      <div class="w-[280px] bg-card border-r border-line flex flex-col shrink-0">
-        <!-- 首页：置顶在会话树上方（用户要求），与右侧菜单项同款高亮 -->
-        <router-link to="/dashboard"
-                     class="flex items-center gap-2 px-5 py-2.5 mt-1 text-sm shrink-0 transition-colors"
-                     :class="route.path === '/dashboard' ? 'text-primary font-semibold' : 'text-ink-2 hover:text-primary'">
-          <el-icon><House /></el-icon>
-          <span>首页</span>
-        </router-link>
-        <!-- 会话目录树（Codex 式）：按工作目录分组会话，取代原来的「会话 / 工作目录」两个导航项。
-             自身按展开/收起决定是否 flex-1（收起时不吃剩余高度），故外面不再套弹性容器。 -->
-        <WorkDirTree class="min-h-0" />
-
-        <el-menu
-          :default-active="route.path"
-          class="!border-r-0 py-2 shrink-0 overflow-y-auto max-h-[45vh]"
-          background-color="transparent"
-          router
-        >
-          <el-menu-item-group v-for="g in menuGroups" :key="g.title">
-            <template #title>
-              <span class="text-xs text-ink-3">{{ g.title }}</span>
-            </template>
-            <el-menu-item v-for="item in g.items" :key="item.path" :index="item.path"
-                          :class="{ 'is-active-custom': activePath(item.path) }">
-              <el-icon><component :is="item.icon" /></el-icon>
-              <span>{{ item.title }}</span>
-            </el-menu-item>
-          </el-menu-item-group>
-        </el-menu>
-
-        <!-- Soul 人格：底部紧凑小卡片（2026-11-26 改版）。
-             mt-auto 沉底吸住侧栏末尾，卡片本身只占两行小字高度，
-             不再用 p-4 大区块把下方顶出一大片空白。 -->
-        <div class="mt-auto p-3 shrink-0">
-          <div class="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-line bg-page">
-            <span class="w-7 h-7 rounded-md bg-primary-soft text-primary flex items-center justify-center shrink-0">
-              <el-icon class="text-sm"><User /></el-icon>
-            </span>
-            <div class="min-w-0 flex-1 leading-tight">
-              <div class="text-[10px] text-ink-3">当前人格</div>
-              <div class="text-xs text-ink-2 truncate" :title="soulName">{{ soulName }}</div>
-            </div>
-            <el-icon class="cursor-pointer text-ink-3 hover:text-primary shrink-0 text-sm"
-                     title="刷新人格状态" @click="loadStatus"><Refresh /></el-icon>
-          </div>
-        </div>
-      </div>
-
-      <!-- Content -->
-      <main class="flex-1 overflow-y-auto p-6 bg-page">
-        <router-view v-slot="{ Component }">
-          <transition name="fade" mode="out-in">
-            <component :is="Component" />
-          </transition>
-        </router-view>
-      </main>
-    </div>
-  </div>
-</template>
-
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+// 应用外壳（现代工作台）：左侧导航栏 + 右侧「顶栏 + 内容区」。
+// 顶栏只放当前页面的标题与全局动作（主题 / 设置），页面自身的工具栏留在页面里，
+// 避免「顶栏一堆按钮 + 页面又一行按钮」的双层重复。
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { getStatus } from '@/api/health'
 import { useTheme } from '@/composables/useTheme'
 import WorkDirTree from '@/components/WorkDirTree.vue'
 
 const route = useRoute()
-
-/** 菜单高亮：精确匹配，或前缀匹配（详情页 /workflow/runs/:id 保持 /workflow 高亮）。 */
-function activePath(p: string): boolean {
-  return route.path === p || route.path.startsWith(p + '/')
-}
 const { theme, toggleTheme } = useTheme()
 
 const soulName = ref('default')
+const navOpen = ref(true)
 
 async function loadStatus() {
   try {
     const s = await getStatus()
     if (s?.soul) soulName.value = s.soul
   } catch {
-    // ignore
+    // ignore：后端未起时侧栏不报错
   }
 }
-
 onMounted(loadStatus)
 
-// 静态分组菜单（IA 定稿：4 组 + 底部 Beta 预留项，见 spec §信息架构）。
-// 「会话 / 工作目录」两项已并入上方目录树（树里可直接开旧会话、起新会话、改目录配置），
-// 「首页」已上移到侧栏顶部（会话树上方），故均不再在此占位；
+/** 菜单高亮：精确匹配，或前缀匹配（详情页 /workflow/runs/:id 保持 /workflow 高亮）。 */
+function activePath(p: string): boolean {
+  return route.path === p || route.path.startsWith(p + '/')
+}
+
+// 静态分组菜单（IA 定稿：4 组）。「会话 / 工作目录」并入上方目录树，
+// 「首页」上移到侧栏顶部，故均不再在此占位。
 // /projects、/session 路由仍可用（后者由目录树与首页的跳转进入）。
 const menuGroups = [
   {
@@ -164,33 +79,210 @@ const menuGroups = [
     ],
   },
 ]
+
+/** 顶栏标题：取当前导航项的标题；未命中（详情页）时回落到静态映射。 */
+const pageTitle = computed(() => {
+  for (const g of menuGroups) {
+    for (const it of g.items) {
+      if (activePath(it.path)) return it.title
+    }
+  }
+  if (activePath('/dashboard')) return '首页'
+  if (activePath('/session')) return '会话'
+  return 'BlockMemoryAgent'
+})
+
+/** 顶栏副标题：路径对应的分组名，给用户一个「我在哪一组」的定位。 */
+const pageGroup = computed(() => {
+  for (const g of menuGroups) {
+    if (g.items.some((it) => activePath(it.path))) return g.title
+  }
+  if (activePath('/dashboard') || activePath('/session')) return '工作台'
+  return ''
+})
 </script>
 
+<template>
+  <div class="flex h-screen w-full overflow-hidden bg-page text-ink">
+    <!-- ============ 侧栏 ============ -->
+    <aside
+      class="shrink-0 flex flex-col bg-card border-r border-line transition-[width] duration-150"
+      :class="navOpen ? 'w-sidebar' : 'w-[52px]'"
+    >
+      <!-- 品牌行：与顶栏同高，底边对齐成一条通栏线 -->
+      <div class="h-header shrink-0 flex items-center gap-2 px-3 border-b border-line">
+        <router-link
+          to="/dashboard"
+          class="flex items-center gap-2 min-w-0 flex-1 rounded-sm py-1 px-1 hover:bg-hover transition-colors"
+          title="BlockMemoryAgent"
+        >
+          <span class="w-6 h-6 rounded-sm bg-primary text-white flex items-center justify-center shrink-0">
+            <el-icon class="text-sm"><Grid /></el-icon>
+          </span>
+          <span v-if="navOpen" class="text-sm font-semibold tracking-tight truncate">BlockMemory</span>
+        </router-link>
+        <button
+          type="button"
+          class="wb-icon-btn shrink-0"
+          :title="navOpen ? '收起侧栏' : '展开侧栏'"
+          @click="navOpen = !navOpen"
+        >
+          <el-icon class="text-sm"><ArrowLeft v-if="navOpen" /><ArrowRight v-else /></el-icon>
+        </button>
+      </div>
+
+      <!-- 首页：置顶在会话树上方，与下方导航项同款 -->
+      <nav class="shrink-0 px-2 pt-2">
+        <router-link
+          to="/dashboard"
+          class="nav-item"
+          :class="route.path === '/dashboard' ? 'nav-item-on' : ''"
+          title="首页"
+        >
+          <el-icon class="nav-icon"><House /></el-icon>
+          <span v-if="navOpen" class="truncate">首页</span>
+        </router-link>
+      </nav>
+
+      <!-- 会话目录树（Codex 式）：按工作目录分组会话。
+           自身按展开/收起决定是否 flex-1（收起时不吃剩余高度）。 -->
+      <div v-if="navOpen" class="min-h-0 flex flex-col">
+        <WorkDirTree class="min-h-0" />
+      </div>
+
+      <!-- 分组导航 -->
+      <nav class="flex-1 min-h-0 overflow-y-auto px-2 pb-2">
+        <template v-if="navOpen">
+          <div v-for="g in menuGroups" :key="g.title" class="mt-3">
+            <div class="px-2 pb-1 text-[11px] font-medium text-ink-3 select-none">{{ g.title }}</div>
+            <router-link
+              v-for="item in g.items"
+              :key="item.path"
+              :to="item.path"
+              class="nav-item"
+              :class="activePath(item.path) ? 'nav-item-on' : ''"
+              :title="item.title"
+            >
+              <el-icon class="nav-icon"><component :is="item.icon" /></el-icon>
+              <span class="truncate">{{ item.title }}</span>
+            </router-link>
+          </div>
+        </template>
+        <!-- 收起态：只留图标，纵向排开 -->
+        <template v-else>
+          <div class="mt-2 space-y-0.5">
+            <router-link
+              v-for="item in menuGroups.flatMap((g) => g.items)"
+              :key="item.path"
+              :to="item.path"
+              class="nav-item justify-center px-0"
+              :class="activePath(item.path) ? 'nav-item-on' : ''"
+              :title="item.title"
+            >
+              <el-icon class="nav-icon"><component :is="item.icon" /></el-icon>
+            </router-link>
+          </div>
+        </template>
+      </nav>
+
+      <!-- Soul 人格：底部紧凑小卡片，mt-auto 沉底 -->
+      <div v-if="navOpen" class="mt-auto shrink-0 p-2 border-t border-line">
+        <div class="flex items-center gap-2 px-2 py-1.5 rounded-sm hover:bg-hover transition-colors">
+          <span class="w-6 h-6 rounded-sm bg-sunken text-ink-2 flex items-center justify-center shrink-0">
+            <el-icon class="text-xs"><User /></el-icon>
+          </span>
+          <div class="min-w-0 flex-1 leading-tight">
+            <div class="text-[10px] text-ink-3">当前人格</div>
+            <div class="text-xs text-ink-2 truncate" :title="soulName">{{ soulName }}</div>
+          </div>
+          <button
+            type="button"
+            class="wb-icon-btn shrink-0 !w-6 !h-6"
+            title="刷新人格状态"
+            @click="loadStatus"
+          >
+            <el-icon class="text-xs"><Refresh /></el-icon>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ 右侧：顶栏 + 内容 ============ -->
+    <div class="flex-1 flex flex-col min-w-0 min-h-0">
+      <header class="h-header shrink-0 flex items-center gap-3 px-5 bg-card border-b border-line">
+        <div class="flex items-center gap-2 min-w-0 flex-1">
+          <span v-if="pageGroup" class="text-xs text-ink-3 shrink-0">{{ pageGroup }}</span>
+          <span v-if="pageGroup" class="text-ink-3 text-xs shrink-0">/</span>
+          <h1 class="text-sm font-semibold tracking-tight text-ink truncate">{{ pageTitle }}</h1>
+        </div>
+
+        <!-- 全局动作：只放主题与设置，页面级动作留在页面里 -->
+        <div class="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            class="wb-icon-btn"
+            :title="theme === 'light' ? '切换到深色' : '切换到浅色'"
+            @click="toggleTheme"
+          >
+            <el-icon class="text-sm"><Moon v-if="theme === 'light'" /><Sunny v-else /></el-icon>
+          </button>
+          <router-link to="/settings" class="wb-icon-btn" title="系统设置">
+            <el-icon class="text-sm"><Setting /></el-icon>
+          </router-link>
+        </div>
+      </header>
+
+      <!-- 内容区：默认给 20px 内边距并整体滚动（未改造的页面沿用这个口径）；
+           要做「通栏双栏」的页面在根节点加 .wb-bleed 抵消内边距、自己管内滚。 -->
+      <main class="flex-1 min-h-0 min-w-0 overflow-y-auto bg-page p-5">
+        <router-view v-slot="{ Component }">
+          <transition name="fade" mode="out-in">
+            <component :is="Component" />
+          </transition>
+        </router-view>
+      </main>
+    </div>
+  </div>
+</template>
+
 <style scoped>
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.2s ease;
+/* 导航项：32px 行高、6px 圆角、6px 图标列；选中用强调底 + 强调字 + 左侧 2px 指示条 */
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--bma-radius-sm);
+  font-size: 13px;
+  color: var(--bma-text-2);
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
+.nav-item:hover {
+  background: var(--bma-hover);
+  color: var(--bma-text);
 }
-
-:deep(.el-menu-item) {
-  border-radius: 8px;
-  margin: 0 8px;
-  height: 40px;
-  line-height: 40px;
+.nav-item-on,
+.nav-item-on:hover {
+  background: var(--bma-active);
+  color: var(--bma-primary);
+  font-weight: 500;
 }
-
-:deep(.el-menu-item-group__title) {
-  padding: 8px 16px 4px;
+.nav-item-on::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 0 2px 2px 0;
+  background: var(--bma-primary);
 }
-
-.is-active-custom {
-  background-color: var(--bma-primary-soft) !important;
-  color: var(--bma-primary) !important;
-  font-weight: 600;
+.nav-icon {
+  flex-shrink: 0;
+  font-size: 15px;
+  width: 18px;
+  text-align: center;
 }
 </style>

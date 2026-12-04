@@ -39,11 +39,11 @@ const contextPercent = computed(() => {
       </div>
       <div class="p-2 text-center">
         <div class="text-xs text-ink-2 mb-1">超时</div>
-        <div class="text-xl font-bold text-red-400">{{ metrics?.timeouts ?? 0 }}<span class="text-xs font-normal ml-1">次</span></div>
+        <div class="text-xl font-bold text-danger">{{ metrics?.timeouts ?? 0 }}<span class="text-xs font-normal ml-1">次</span></div>
       </div>
       <div class="p-2 text-center">
         <div class="text-xs text-ink-2 mb-1">平均耗时</div>
-        <div class="text-xl font-bold text-green-400">{{ metrics?.avg_duration ?? '-' }}</div>
+        <div class="text-xl font-bold text-success">{{ metrics?.avg_duration ?? '-' }}</div>
       </div>
       <div class="p-2 text-center">
         <div class="text-xs text-ink-2 mb-1">最长耗时</div>
@@ -55,18 +55,18 @@ const contextPercent = computed(() => {
     <div class="mb-3 text-xs">
       <div class="flex justify-between mb-2">
         <span>当前上下文占用</span>
-        <span class="text-blue-400 font-bold">{{ contextPercent }}%</span>
+        <span class="text-primary font-bold">{{ contextPercent }}%</span>
       </div>
       <div class="text-ink-2 mb-2">{{ formatTokens(currentContext) }} / {{ hasLimit ? formatTokens(contextLimit) : '不限' }} <span class="text-[10px]">tokens</span></div>
       <div v-if="hasLimit" class="relative pt-1">
         <el-progress :percentage="contextPercent" :show-text="false" class="custom-progress" />
-        <div class="absolute top-0 bottom-0 border-l-2 border-yellow-500 z-10 h-full -mt-0.5" style="height: 12px;"
+        <div class="absolute top-0 bottom-0 border-l-2 border-warning z-10 h-full -mt-0.5" style="height: 12px;"
              :style="{ left: `${APP_CONFIG.warningThreshold * 100}%` }"></div>
-        <div class="absolute top-0 bottom-0 border-l-2 border-red-500 z-10 h-full -mt-0.5" style="height: 12px;"
+        <div class="absolute top-0 bottom-0 border-l-2 border-danger z-10 h-full -mt-0.5" style="height: 12px;"
              :style="{ left: `${APP_CONFIG.errorThreshold * 100}%` }"></div>
         <div class="flex justify-between mt-1 text-[10px]">
-          <span class="text-yellow-500 flex items-center gap-1"><div class="w-1.5 h-1.5 rounded-full bg-yellow-500"></div> {{ Math.round(APP_CONFIG.warningThreshold * 100) }}% 警告线</span>
-          <span class="text-red-500 flex items-center gap-1"><div class="w-1.5 h-1.5 rounded-full bg-red-500"></div> {{ Math.round(APP_CONFIG.errorThreshold * 100) }}% 硬限制</span>
+          <span class="text-warning flex items-center gap-1"><div class="w-1.5 h-1.5 rounded-full bg-warning"></div> {{ Math.round(APP_CONFIG.warningThreshold * 100) }}% 警告线</span>
+          <span class="text-danger flex items-center gap-1"><div class="w-1.5 h-1.5 rounded-full bg-danger-soft0"></div> {{ Math.round(APP_CONFIG.errorThreshold * 100) }}% 硬限制</span>
         </div>
       </div>
       <div v-else class="text-ink-3 text-[10px]">当前角色未设上下文阈值（不限制）</div>

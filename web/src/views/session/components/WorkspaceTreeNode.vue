@@ -7,7 +7,7 @@
       <el-icon class="tree-arrow shrink-0" :class="{ 'is-open': isOpen }">
         <ArrowRight />
       </el-icon>
-      <el-icon class="shrink-0 text-amber-400"><Folder /></el-icon>
+      <el-icon class="shrink-0 text-warning"><Folder /></el-icon>
       <span class="tree-name">{{ node.name }}</span>
     </div>
     <!-- 展开后的子级（缩进层级线由子行左边线表达） -->

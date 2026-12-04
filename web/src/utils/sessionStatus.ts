@@ -1,20 +1,21 @@
 export type StatusTagType = 'primary' | 'success' | 'danger' | 'info' | 'warning'
 
 export function statusDotClass(status: string): string {
+  // 走语义 token（.wb-dot-*），不写死 Tailwind 色值：深色主题下自动跟随。
   switch (status) {
     case 'running':
-      return 'bg-blue-400 animate-pulse'
+      return 'wb-dot wb-dot-running animate-pulse'
     case 'completed':
-      return 'bg-green-500'
+      return 'wb-dot wb-dot-success'
     case 'error':
-      return 'bg-red-500'
+      return 'wb-dot wb-dot-danger'
     case 'awaiting_clarify':
-      return 'bg-yellow-400 animate-pulse'
+      return 'wb-dot wb-dot-warning animate-pulse'
     case 'awaiting_child':
-      // 挂起等子：蓝色系（sky 与 running 的 blue 区分），静态不闪——会话挂起而非活跃执行
-      return 'bg-sky-400'
+      // 挂起等子：与 running 同色但静态不闪——会话挂起而非活跃执行
+      return 'wb-dot wb-dot-primary'
     default:
-      return 'bg-gray-500'
+      return 'wb-dot'
   }
 }
 
@@ -45,7 +46,7 @@ export function statusTagType(status: string): StatusTagType {
 }
 
 export function healthDotClass(service?: { online?: boolean }): string {
-  return service?.online ? 'text-green-500' : 'text-red-500'
+  return service?.online ? 'wb-dot wb-dot-success' : 'wb-dot wb-dot-danger'
 }
 
 export function healthStatusText(service?: { online?: boolean; detail?: string }): string {

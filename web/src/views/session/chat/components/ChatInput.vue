@@ -1019,7 +1019,7 @@ function onKeydown(e: KeyboardEvent) {
          内部分三层（目录条 / 输入框 / 工具条），层间统一间距；
          focus-within 时边框转主色；待澄清时琥珀高亮（此刻发送=回答上方问题） -->
     <div class="composer flex flex-col gap-2 p-3 rounded-card border bg-page transition-colors"
-         :class="awaitingClarify ? 'border-amber-400 dark:border-yellow-600' : 'border-line focus-within:border-primary'"
+         :class="awaitingClarify ? 'border-warning dark:border-warning' : 'border-line focus-within:border-primary'"
          @dragover="onDragOver"
          @drop="onDrop">
       <!-- 目录区：未绑定（新会话）= 卡片式目录选择（覆盖全部已知工作目录）；
@@ -1078,8 +1078,8 @@ function onKeydown(e: KeyboardEvent) {
                 title="目录在每回合开始时读取，正在执行的工具调用仍按旧目录">下回合生效</span>
         </div>
         <div class="flex items-center gap-3 text-xs shrink-0 ml-2">
-          <span v-if="sessionActive" class="text-green-400 flex items-center gap-1 whitespace-nowrap">
-            <span class="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
+          <span v-if="sessionActive" class="text-success flex items-center gap-1 whitespace-nowrap">
+            <span class="w-1.5 h-1.5 rounded-full bg-success animate-pulse"></span>
             会话已连接
           </span>
           <!-- 运行中的输入语义：不再是"排到队尾"，而是即时注入当前执行（仅真 running；
@@ -1102,7 +1102,7 @@ function onKeydown(e: KeyboardEvent) {
              class="relative w-14 h-14 rounded border border-line overflow-hidden group">
           <img :src="previewUrl(img)" class="w-full h-full object-cover" alt="待发送图片" />
           <button @click="removeImage(i)"
-                  class="absolute inset-0 hidden group-hover:flex items-center justify-center bg-black/60 text-red-400 text-xs">
+                  class="absolute inset-0 hidden group-hover:flex items-center justify-center bg-black/60 text-danger text-xs">
             移除
           </button>
         </div>
@@ -1118,7 +1118,7 @@ function onKeydown(e: KeyboardEvent) {
           <span v-if="f.derived" class="text-[10px] px-1 rounded bg-page border border-line shrink-0"
                 title="由 Excel 自动转写（后端无 Excel 解析能力，Agent 读取此 CSV），随原文件一并上传">转换</span>
           <span class="text-ink-3 shrink-0">{{ fmtBytes(f.size) }}</span>
-          <button class="text-ink-3 hover:text-red-400 shrink-0" title="移除" @click="removeFile(i)">✕</button>
+          <button class="text-ink-3 hover:text-danger shrink-0" title="移除" @click="removeFile(i)">✕</button>
         </div>
       </div>
       <div class="relative">
@@ -1222,7 +1222,7 @@ function onKeydown(e: KeyboardEvent) {
             <div>
               <div class="mb-1 flex items-center justify-between text-ink-2">
                 <span title="快速档=文档助手直达，日常档=DomainAgent 直接执行，集群档=Meta 全装编排">执行档位（本会话）</span>
-                <span class="text-[10px] shrink-0" :class="gearJustSwitched ? 'text-green-500 font-bold' : 'text-ink-3'">
+                <span class="text-[10px] shrink-0" :class="gearJustSwitched ? 'text-success font-bold' : 'text-ink-3'">
                   {{ gearJustSwitched ? '✓ 已切换，下次发送生效' : '下次发送按此档执行' }}
                 </span>
               </div>
@@ -1430,13 +1430,13 @@ function onKeydown(e: KeyboardEvent) {
                主按钮保持"发送"用于答复——旧"终止"按钮是该态唯一出口，不能没有。 -->
           <el-button v-if="running" type="danger" size="small" round
                      title="停止运行（可选择是否同时停止运行中的子 Agent）；Enter 仍可发送指令"
-                     class="!bg-red-500 !border-red-500 hover:!bg-red-600 hover:!border-red-600"
+                     class="!bg-danger !border-danger hover:!bg-danger hover:!border-danger"
                      @click="emit('stop')">
             <el-icon class="mr-1"><VideoPause /></el-icon> 停止
           </el-button>
           <template v-else>
             <el-button v-if="awaitingClarify" text size="small"
-                       class="!text-ink-3 hover:!text-red-500 !px-2 shrink-0"
+                       class="!text-ink-3 hover:!text-danger !px-2 shrink-0"
                        title="放弃当前提问并停止会话"
                        @click="emit('stop')">
               停止
@@ -1495,7 +1495,7 @@ function onKeydown(e: KeyboardEvent) {
           <div v-for="r in applyAllResults" :key="r.role_id"
                class="flex items-center gap-2 py-0.5">
             <span class="w-24 shrink-0 font-medium">{{ r.role_id }}</span>
-            <span :class="r.status === 'ok' ? 'text-green-500' : r.status === 'skipped' ? 'text-ink-3' : 'text-red-500'">
+            <span :class="r.status === 'ok' ? 'text-success' : r.status === 'skipped' ? 'text-ink-3' : 'text-danger'">
               {{ r.status === 'ok' ? '✓ 已切换' : r.status === 'skipped' ? '跳过' : '✗ 失败' }}
             </span>
             <span v-if="r.error" class="text-[10px] text-ink-3 truncate" :title="r.error">{{ r.error }}</span>

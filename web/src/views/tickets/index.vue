@@ -76,40 +76,47 @@ function fmtTime(iso?: string): string {
 </script>
 
 <template>
-  <div class="h-full flex min-h-0 text-ink">
-    <!-- 左列：列表 -->
-    <aside class="w-[360px] shrink-0 flex flex-col bg-card border-r border-line">
-      <div class="px-4 pt-4 pb-2 flex items-center gap-2">
-        <h2 class="text-base font-bold flex-1">工单</h2>
-        <el-button circle text size="small" class="!text-ink-2" title="刷新" :loading="loading" @click="load"><el-icon><Refresh /></el-icon></el-button>
+  <div class="wb-bleed flex min-h-0 text-ink bg-page">
+    <!-- ============ 左列：列表 ============ -->
+    <aside class="w-[352px] shrink-0 wb-list-col border-r border-line">
+      <div class="wb-list-col-head">
+        <div class="flex items-center gap-2 mb-2">
+          <h2 class="text-sm font-semibold flex-1">工单</h2>
+          <button type="button" class="wb-icon-btn" title="刷新" @click="load">
+            <el-icon class="text-sm" :class="{ 'animate-spin': loading }"><Refresh /></el-icon>
+          </button>
+        </div>
+        <div class="flex items-center gap-2">
+          <el-input v-model="keyword" size="small" clearable placeholder="搜标题 / 目标" class="flex-1 min-w-0">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+          <el-select v-model="groupFilter" size="small" clearable placeholder="全部群" class="!w-[112px] shrink-0">
+            <el-option v-for="g in groups" :key="g.id" :value="g.id" :label="g.name" />
+          </el-select>
+        </div>
+        <!-- 状态分段器 -->
+        <div class="wb-seg mt-2 w-full">
+          <button v-for="s in (['human', 'active', 'closed', 'all'] as const)" :key="s" type="button" class="wb-seg-item flex-1 text-center" :class="{ 'wb-seg-item-on': seg === s }" @click="seg = s">
+            {{ s === 'human' ? '待我处理' : s === 'active' ? '在办' : s === 'closed' ? '已结束' : '全部' }}
+            <span v-if="s !== 'all'" class="wb-seg-count">{{ s === 'human' ? counts.human : s === 'active' ? counts.active : counts.closed }}</span>
+          </button>
+        </div>
       </div>
-      <div class="px-3 pb-2 flex items-center gap-2">
-        <el-input v-model="keyword" size="small" clearable placeholder="搜标题 / 目标" class="flex-1 min-w-0">
-          <template #prefix><el-icon><Search /></el-icon></template>
-        </el-input>
-        <el-select v-model="groupFilter" size="small" clearable placeholder="全部群" class="!w-[120px] shrink-0">
-          <el-option v-for="g in groups" :key="g.id" :value="g.id" :label="g.name" />
-        </el-select>
-      </div>
-      <div class="px-3 pb-2 flex items-center gap-1 text-xs">
-        <button v-for="s in (['human', 'active', 'closed', 'all'] as const)" :key="s" type="button" class="seg" :class="{ 'seg-on': seg === s }" @click="seg = s">
-          {{ s === 'human' ? `待我处理 ${counts.human}` : s === 'active' ? `在办 ${counts.active}` : s === 'closed' ? `已结束 ${counts.closed}` : '全部' }}
-        </button>
-      </div>
-      <div class="flex-1 overflow-y-auto min-h-0">
+
+      <div class="wb-list-col-body">
         <button
           v-for="t in shown"
           :key="t.id"
           type="button"
-          class="list-item"
-          :class="{ 'list-item-on': t.id === selectedId }"
+          class="wb-row wb-row-divided !items-start"
+          :class="{ 'wb-row-on': t.id === selectedId }"
           @click="selectedId = t.id"
         >
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
-              <el-tag size="small" round effect="light" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
+              <el-tag size="small" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
               <span class="text-xs text-ink-3 truncate">{{ groupMap.get(t.group_id)?.name || '未挂群' }}</span>
-              <span class="ml-auto text-[11px] text-ink-3 shrink-0">{{ fmtTime(t.updated_at || t.created_at) }}</span>
+              <span class="ml-auto text-[11px] text-ink-3 shrink-0 tabular-nums">{{ fmtTime(t.updated_at || t.created_at) }}</span>
             </div>
             <div class="text-sm truncate mt-1">{{ t.title || t.goal?.slice(0, 40) }}</div>
             <div class="text-[11px] text-ink-3 truncate mt-0.5">
@@ -118,22 +125,26 @@ function fmtTime(iso?: string): string {
             </div>
           </div>
         </button>
-        <div v-if="!shown.length && !loading" class="px-4 py-12 text-center text-xs text-ink-3 leading-relaxed">
+
+        <div v-if="!shown.length && !loading" class="wb-empty">
           <template v-if="!tickets.length">
             还没有工单。去群聊里对总管说一句要做什么，它会开单。
-            <div class="mt-3"><el-button size="small" @click="router.push('/groups')">去群聊</el-button></div>
+            <div class="mt-2"><el-button size="small" @click="router.push('/groups')">去群聊</el-button></div>
           </template>
           <template v-else>这一栏没有工单</template>
         </div>
       </div>
-      <div class="px-4 py-2 border-t border-line text-[11px] text-ink-3">只读视图：接受 / 驳回 / 取消在群聊里对总管说</div>
+
+      <div class="wb-list-col-foot">只读视图：接受 / 驳回 / 取消在群聊里对总管说</div>
     </aside>
 
-    <!-- 右侧：详情 -->
+    <!-- ============ 右侧：详情 ============ -->
     <main class="flex-1 min-w-0 overflow-y-auto bg-page">
-      <div v-if="!current" class="h-full flex items-center justify-center text-ink-3 text-sm">选一张工单看详情</div>
-      <div v-else class="max-w-2xl mx-auto px-8 py-6">
-        <div class="rounded-xl bg-card border border-line shadow-card p-6">
+      <div v-if="!current" class="h-full flex items-center justify-center">
+        <div class="wb-empty">选一张工单看详情</div>
+      </div>
+      <div v-else class="wb-detail">
+        <div class="wb-panel p-6">
           <TicketDetail ref="detailRef" :ticket-id="current.id" :bots="bots" />
         </div>
       </div>
@@ -141,13 +152,3 @@ function fmtTime(iso?: string): string {
   </div>
 </template>
 
-<style scoped>
-.list-item {
-  display: block; width: 100%; padding: 10px 14px; text-align: left;
-  border-bottom: 1px solid color-mix(in srgb, var(--bma-border) 60%, transparent); transition: background .15s;
-}
-.list-item:hover { background: var(--bma-page); }
-.list-item-on, .list-item-on:hover { background: var(--bma-primary-soft); }
-.seg { padding: 3px 9px; border-radius: 999px; color: var(--bma-text-2); }
-.seg-on { background: var(--bma-primary-soft); color: var(--bma-primary); font-weight: 500; }
-</style>

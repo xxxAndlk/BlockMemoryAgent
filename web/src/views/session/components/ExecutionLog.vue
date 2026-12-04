@@ -125,10 +125,10 @@ const progressStatus = computed(() => {
               <el-icon><component :is="expanded.has(index) ? 'ArrowUp' : 'ArrowDown'" /></el-icon> 详情
             </div>
             <div v-if="expanded.has(index)" class="ml-2 pl-3 border-l-2 border-line space-y-2">
-              <pre v-if="ev.tool_output" class="bg-page p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.tool_output }}</pre>
-              <pre v-if="ev.tool_error" class="bg-page p-2 rounded text-red-400 whitespace-pre-wrap">{{ ev.tool_error }}</pre>
-              <pre v-if="ev.detail_json" class="bg-page p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.detail_json }}</pre>
-              <pre v-if="ev.prompt" class="bg-page p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.prompt }}</pre>
+              <pre v-if="ev.tool_output" class="bg-sunken p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.tool_output }}</pre>
+              <pre v-if="ev.tool_error" class="bg-sunken p-2 rounded text-danger whitespace-pre-wrap">{{ ev.tool_error }}</pre>
+              <pre v-if="ev.detail_json" class="bg-sunken p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.detail_json }}</pre>
+              <pre v-if="ev.prompt" class="bg-sunken p-2 rounded text-ink-2 whitespace-pre-wrap">{{ ev.prompt }}</pre>
             </div>
           </div>
         </div>

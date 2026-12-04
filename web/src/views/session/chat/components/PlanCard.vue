@@ -26,10 +26,10 @@ const verdictLabel = computed(() => {
 
 const verdictColor = computed(() => {
   switch (props.plan.verdict) {
-    case 'pending': return 'text-blue-400'
-    case 'approved': return 'text-green-500'
-    case 'rejected': return 'text-red-400'
-    default: return props.plan.timedOut ? 'text-amber-500' : props.plan.success ? 'text-ink-2' : 'text-red-400'
+    case 'pending': return 'text-primary'
+    case 'approved': return 'text-success'
+    case 'rejected': return 'text-danger'
+    default: return props.plan.timedOut ? 'text-warning' : props.plan.success ? 'text-ink-2' : 'text-danger'
   }
 })
 
@@ -49,7 +49,7 @@ const planHtml = computed(() => renderMd(props.plan.planText || ''))
   <div class="rounded-lg border border-line border-l-2 bg-card my-2 overflow-hidden" :class="accent">
     <button class="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-page transition-colors"
             @click="expanded = !expanded">
-      <el-icon class="text-amber-500 shrink-0"><Tickets /></el-icon>
+      <el-icon class="text-warning shrink-0"><Tickets /></el-icon>
       <span class="text-xs font-medium text-ink shrink-0">{{ title }}</span>
       <span class="text-[11px] shrink-0 flex items-center gap-1" :class="verdictColor">
         <el-icon v-if="plan.verdict === 'pending'" class="is-loading text-[10px]"><Loading /></el-icon>
@@ -74,13 +74,13 @@ const planHtml = computed(() => renderMd(props.plan.planText || ''))
 
       <!-- 驳回意见：审批结论里最该被看见的一行，单独提出去 -->
       <div v-if="plan.feedback"
-           class="rounded border border-red-200 bg-red-50 dark:border-red-700/40 dark:bg-red-900/20 px-2 py-1.5 text-[11px] text-red-600 dark:text-red-300">
+           class="rounded border border-danger bg-danger-soft dark:border-danger dark:bg-danger-soft px-2 py-1.5 text-[11px] text-danger dark:text-danger">
         <span class="font-medium mr-1">修改意见</span>{{ plan.feedback }}
       </div>
 
       <div v-if="plan.resultText && !plan.feedback">
         <div class="text-[10px] text-ink-3 mb-1">审批结论</div>
-        <pre class="bg-page p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono max-h-40 overflow-auto">{{ plan.resultText }}</pre>
+        <pre class="bg-sunken p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono max-h-40 overflow-auto">{{ plan.resultText }}</pre>
       </div>
     </div>
   </div>

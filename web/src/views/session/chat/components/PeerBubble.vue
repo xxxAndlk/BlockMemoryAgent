@@ -19,7 +19,7 @@ const props = defineProps<{
 // 浅色系气泡配色组（bg-50 / border-200 / text-700，对齐 UserBubble 的圆角内边距）
 const PALETTES = [
   'bg-emerald-50 border-emerald-200 text-emerald-700',
-  'bg-amber-50 border-amber-200 text-amber-700',
+  'bg-warning-soft border-warning text-warning',
   'bg-violet-50 border-violet-200 text-violet-700',
   'bg-rose-50 border-rose-200 text-rose-700',
   'bg-cyan-50 border-cyan-200 text-cyan-700',

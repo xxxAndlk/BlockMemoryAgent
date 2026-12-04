@@ -273,132 +273,100 @@ const trendValues = computed(() => {
   return timeline.value.map(p => p.tokens || p.calls || 0)
 })
 
-const tagBgMap: Record<string, string> = {
-  success: 'bg-green-900/30',
-  warning: 'bg-yellow-900/30',
-  danger: 'bg-red-900/30',
-  primary: 'bg-blue-900/30',
-  info: 'bg-page',
-}
-
+// 活动流图标：按事件类型取语义色（走 token，深色自动跟随），不再用写死的 Tailwind 色值。
 const tagIconColorMap: Record<string, string> = {
-  success: 'text-green-400',
-  warning: 'text-yellow-400',
-  danger: 'text-red-400',
-  primary: 'text-blue-400',
-  info: 'text-ink-2',
+  success: 'text-success',
+  warning: 'text-warning',
+  danger: 'text-danger',
+  primary: 'text-primary',
+  info: 'text-ink-3',
 }
 
 function activityStyle(kind: string) {
   const tag = kindTagType(kind)
   return {
     icon: kindIcon(kind),
-    bgClass: tagBgMap[tag] || tagBgMap.info,
     iconClass: tagIconColorMap[tag] || tagIconColorMap.info,
   }
 }
 </script>
 
 <template>
-  <div class="h-full flex gap-6 overflow-hidden">
-    <!-- Left Column -->
-    <div class="flex-1 flex flex-col gap-6 min-w-0 overflow-y-auto pr-2">
-      <!-- Mock data warning -->
-      <div v-if="usingMock" class="bg-amber-50 border border-amber-300 rounded-lg px-4 py-3 text-sm text-amber-700 dark:bg-yellow-900/30 dark:border-yellow-700/50 dark:text-yellow-300 flex items-center gap-2">
-        <el-icon><WarningFilled /></el-icon>
+  <div class="h-full flex gap-5 min-h-0">
+    <!-- ============ 左列：命令区 + 会话列表 ============ -->
+    <div class="flex-1 flex flex-col gap-4 min-w-0 overflow-y-auto">
+      <!-- 后端不可用提示 -->
+      <div v-if="usingMock" class="wb-note wb-note-warning">
+        <el-icon class="shrink-0"><WarningFilled /></el-icon>
         <span>后端不可用，当前显示为示例数据</span>
       </div>
 
-      <!-- Create Session -->
-      <el-card class="!border-line !bg-card">
-        <template #header>
-          <div class="font-bold text-sm text-ink">创建新会话</div>
-        </template>
-        <div class="flex">
-          <div class="flex-1 pr-6 space-y-4">
-            <div class="text-xs text-ink-2">输入你的目标，我们将为你规划并执行任务</div>
-            <el-input
-              v-model="goal"
-              type="textarea"
-              :rows="3"
-              placeholder="例如：分析 gin 项目的架构并生成设计文档（Enter 发送，Shift+Enter 换行）"
-              class="w-full bg-page border-none"
-              @keydown="onGoalKeydown"
-            />
-            <WorkDirPicker v-model="workDir" placeholder="进程默认目录（可更改）" :existing="knownDirs" />
-          </div>
-          <div class="w-48 h-32 flex flex-col items-center justify-center shrink-0 gap-3">
-            <svg class="w-28 h-28" viewBox="0 0 140 140" fill="none">
-              <defs>
-                <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0%" stop-color="#3b82f6" />
-                  <stop offset="100%" stop-color="#1d4ed8" />
-                </linearGradient>
-                <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#60a5fa" />
-                  <stop offset="100%" stop-color="#2563eb" />
-                </linearGradient>
-                <linearGradient id="g3" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#93c5fd" />
-                  <stop offset="100%" stop-color="#3b82f6" />
-                </linearGradient>
-              </defs>
-              <g opacity="0.95">
-                <path d="M70 10L130 44V98L70 132L10 98V44L70 10Z" fill="url(#g1)" />
-                <path d="M70 10L130 44L70 78L10 44L70 10Z" fill="url(#g2)" />
-                <path d="M70 78V132L130 98V44L70 78Z" fill="url(#g3)" />
-                <path d="M70 78L10 44V98L70 132V78Z" fill="#1e40af" fill-opacity="0.6" />
-                <circle cx="70" cy="78" r="8" fill="#bfdbfe" />
-                <circle cx="70" cy="78" r="3" fill="#1e3a8a" />
-              </g>
-            </svg>
-            <el-button type="primary" class="!bg-primary w-40" :loading="loading" @click="runSession">
-              <el-icon class="mr-2"><Promotion /></el-icon> Run Session
+      <!-- 创建会话：命令区形态（输入框 + 目录 + 运行按钮一行），不再是「表单卡 + 大插画」 -->
+      <section class="wb-panel">
+        <div class="p-3">
+          <el-input
+            v-model="goal"
+            type="textarea"
+            :rows="3"
+            resize="none"
+            placeholder="输入目标，Agent 会规划并执行（Enter 发送，Shift+Enter 换行）"
+            class="goal-input"
+            @keydown="onGoalKeydown"
+          />
+          <div class="flex items-center gap-2 mt-2">
+            <div class="flex-1 min-w-0">
+              <WorkDirPicker v-model="workDir" placeholder="进程默认目录（可更改）" :existing="knownDirs" />
+            </div>
+            <el-button type="primary" :loading="loading" :disabled="!goal.trim()" @click="runSession">
+              <el-icon class="mr-1"><Promotion /></el-icon>运行
             </el-button>
           </div>
         </div>
-      </el-card>
+      </section>
 
-      <!-- Session List -->
-      <!-- 卡片按内容高度排布（去掉 flex-1）：列表不再内滚，改由外层页面滚动，
-           保留 min-h 避免空结果时卡片塌成一条。 -->
-      <el-card class="!border-line !bg-card flex flex-col min-h-[400px]">
-        <template #header>
-          <div class="flex justify-between items-center gap-3">
-            <div class="font-bold text-sm text-ink shrink-0">会话列表</div>
-            <el-input v-model="searchSession" size="small" placeholder="搜索会话或目录..." class="w-56 !bg-page">
-              <template #suffix><el-icon><Search /></el-icon></template>
+      <!-- 会话列表 -->
+      <section class="wb-panel flex flex-col min-h-[420px]">
+        <div class="wb-panel-head">
+          <span class="wb-panel-title">会话</span>
+          <span class="wb-panel-sub tabular-nums">{{ filteredSessions.length }}</span>
+          <div class="ml-auto w-56">
+            <el-input v-model="searchSession" size="small" clearable placeholder="搜索目标或目录">
+              <template #prefix><el-icon><Search /></el-icon></template>
             </el-input>
           </div>
-        </template>
+        </div>
 
-        <!-- Tabs + 批量操作 -->
-        <div class="flex gap-2 mb-4 items-center flex-wrap">
-          <el-button
+        <!-- 状态筛选（chip）+ 批量操作 -->
+        <div class="flex items-center gap-1.5 px-3 py-2 border-b border-line flex-wrap">
+          <button
             v-for="f in FILTERS"
             :key="f.key"
-            size="small"
-            :type="filter===f.key ? 'primary' : ''"
-            :class="filter===f.key ? '!bg-primary !border-none !text-white' : '!bg-transparent !border-none !text-ink-2 hover:!text-ink'"
-            @click="filter=f.key"
+            type="button"
+            class="wb-chip"
+            :class="{ 'wb-chip-on': filter === f.key }"
+            @click="filter = f.key"
           >
-            {{ f.label }} {{ counts[f.key] }}
-          </el-button>
-          <div class="ml-auto flex items-center gap-2 shrink-0">
+            {{ f.label }}
+            <span class="wb-seg-count tabular-nums">{{ counts[f.key] }}</span>
+          </button>
+
+          <div class="ml-auto flex items-center gap-1.5 shrink-0">
             <!-- 本页全选：分页后只勾当前页这 10 条（范围写在按钮上，不再用含义模糊的"全选"）。
                  已选集合跨页保留，"删除选中(N)"显示真实总数。 -->
-            <el-button
-              size="small"
-              :type="allSelected ? 'primary' : ''"
-              :plain="!allSelected"
+            <button
+              type="button"
+              class="wb-chip"
+              :class="{ 'wb-chip-on': allSelected }"
               :disabled="pagedSessions.length === 0"
               :title="allSelected ? '取消本页选择的 ' + pagedSessions.length + ' 条' : '选中本页 ' + pagedSessions.length + ' 条'"
               @click="toggleSelectAll"
             >
-              <el-icon class="mr-1"><Check /></el-icon>
+              <el-icon><Check /></el-icon>
               {{ allSelected ? '取消本页' : '本页全选' }}
-              <span v-if="someSelected" class="ml-1 text-[10px] opacity-70">({{ pagedSessions.filter((s) => selectedIds.includes(s.id)).length }}/{{ pagedSessions.length }})</span>
-            </el-button>
+              <span v-if="someSelected" class="text-[10px] opacity-70 tabular-nums">
+                {{ pagedSessions.filter((s) => selectedIds.includes(s.id)).length }}/{{ pagedSessions.length }}
+              </span>
+            </button>
             <el-button
               v-if="selectedIds.length > 0"
               size="small"
@@ -406,179 +374,175 @@ function activityStyle(kind: string) {
               :loading="deleting"
               @click="confirmDelete([...selectedIds])"
             >
-              <el-icon class="mr-1"><Delete /></el-icon>删除选中 ({{ selectedIds.length }})
+              <el-icon class="mr-1"><Delete /></el-icon>删除 ({{ selectedIds.length }})
             </el-button>
           </div>
         </div>
 
-        <!-- 列表不再自带滚动条：分页后每页固定 10 条，滚轮只滚页面本身——
-             此前内层 overflow-y-auto 与外层页面各有一个滚动条，滚轮滚的是内层，
-             和翻页语义打架（用户："滚轮和翻页冲突了，只保留翻页"）。 -->
-        <div class="space-y-3">
+        <!-- 列表不再自带滚动条：分页后每页固定 10 条，滚轮只滚页面本身 -->
+        <div class="flex-1">
           <div
             v-for="s in pagedSessions"
             :key="s.id"
-            class="p-3 bg-page rounded border flex items-center justify-between group cursor-pointer transition-colors"
-            :class="selectedIds.includes(s.id) ? 'border-primary ring-1 ring-primary/40' : 'border-line hover:border-primary'"
+            class="wb-row wb-row-divided group cursor-pointer"
+            :class="selectedIds.includes(s.id) ? 'bg-active' : ''"
             @click="viewSession(s.id)"
           >
-            <span class="mr-3 shrink-0" @click.stop>
+            <span class="shrink-0" @click.stop>
               <el-checkbox
                 :model-value="selectedIds.includes(s.id)"
                 @change="toggleSelect(s.id)"
               />
             </span>
             <div class="flex-1 min-w-0">
-              <div class="flex items-center gap-2 mb-1 min-w-0">
-                <span class="font-bold text-sm text-ink truncate" :title="s.goal">{{ s.title || s.goal }}</span>
-                <span class="shrink-0 inline-flex items-center gap-1.5 text-xs text-ink-2 whitespace-nowrap">
-                  <span class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(s.status)"></span>
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-sm text-ink truncate" :title="s.goal">{{ s.title || s.goal }}</span>
+              </div>
+              <div class="flex items-center gap-2 mt-0.5 text-xs text-ink-3 min-w-0">
+                <span class="inline-flex items-center gap-1.5 shrink-0">
+                  <span :class="statusDotClass(s.status)"></span>
                   {{ statusText(s.status) }}
                 </span>
+                <span class="shrink-0">·</span>
+                <span class="tabular-nums shrink-0">{{ fmtDate(s.started_at) }}</span>
+                <span class="shrink-0">·</span>
+                <span class="font-mono truncate" :title="s.work_dir || '默认目录'">{{ s.work_dir || '默认目录' }}</span>
               </div>
-              <div class="text-xs text-ink-2 truncate">
-                {{ fmtDate(s.started_at) }}
-                <span class="mx-1 text-ink-3">·</span>
-                {{ s.work_dir || '默认目录' }}
-              </div>
-            </div>
-            <div class="w-40 px-4 text-right shrink-0">
-              <!-- 只存库的历史会话没有结束时间（后端用 created_at 占位），此时整格留白而不是写"耗时 —" -->
-              <div v-if="sessionDuration(s) !== '—'" class="text-xs text-ink-2 whitespace-nowrap">
-                耗时 {{ sessionDuration(s) }}
-              </div>
-              <div v-if="s.status === 'running'" class="text-[11px] text-blue-400 mt-0.5">执行中</div>
             </div>
 
-            <div class="w-20 text-right text-xs text-ink-2 flex items-center justify-end gap-2 shrink-0">
-              <el-button
-                link
-                type="danger"
-                size="small"
-                class="!p-1 opacity-0 group-hover:opacity-100 transition-opacity"
+            <!-- 只存库的历史会话没有结束时间（后端用 created_at 占位），此时整格留白而不是写"耗时 —" -->
+            <div class="w-20 text-right shrink-0 tabular-nums">
+              <div v-if="sessionDuration(s) !== '—'" class="text-xs text-ink-3">
+                {{ sessionDuration(s) }}
+              </div>
+            </div>
+
+            <div class="w-7 flex items-center justify-end shrink-0">
+              <button
+                type="button"
+                class="wb-icon-btn !w-7 !h-7 opacity-0 group-hover:opacity-100 transition-opacity hover:!text-danger"
                 :disabled="deleting"
                 title="删除会话"
                 @click.stop="confirmDelete([s.id])"
               >
-                <el-icon><Delete /></el-icon>
-              </el-button>
-              <el-icon class="text-ink-3 group-hover:text-primary"><ArrowRight /></el-icon>
+                <el-icon class="text-sm"><Delete /></el-icon>
+              </button>
             </div>
           </div>
 
-          <div v-if="!pagedSessions.length" class="text-xs text-ink-2 text-center py-10">
+          <div v-if="!pagedSessions.length" class="wb-empty">
             {{ searchSession.trim() ? '没有匹配的会话' : '暂无会话' }}
           </div>
         </div>
 
-        <div class="mt-4 flex justify-between items-center text-xs text-ink-2 gap-3 flex-wrap">
+        <div class="wb-list-col-foot flex items-center justify-between gap-3 flex-wrap border-t border-line">
           <span>
-            共 {{ filteredSessions.length }} 条会话
+            共 {{ filteredSessions.length }} 条
             <span v-if="listCapped" class="text-ink-3">（仅显示最近 {{ SESSION_LIST_LIMIT }} 条，更早的未加载）</span>
           </span>
           <el-pagination v-model:current-page="currentPage" small background layout="prev, pager, next"
                          :total="filteredSessions.length" :page-size="PAGE_SIZE" class="!p-0" />
         </div>
-      </el-card>
+      </section>
     </div>
 
-    <!-- Right Column -->
-    <div class="w-[360px] flex flex-col gap-6 shrink-0 overflow-y-auto">
-      <!-- Stats -->
-      <el-card class="!border-line !bg-card">
-        <template #header>
-          <div class="flex justify-between items-center">
-            <div class="font-bold text-sm text-ink">统计概览</div>
-            <el-button link type="primary" size="small" @click="load">刷新 <el-icon><Refresh /></el-icon></el-button>
+    <!-- ============ 右列：指标 + 趋势 + 活动 ============ -->
+    <div class="w-[340px] flex flex-col gap-4 shrink-0 overflow-y-auto">
+      <!-- 指标：无边框数字块，靠间距分组 -->
+      <section class="wb-panel">
+        <div class="wb-panel-head">
+          <span class="wb-panel-title">概览</span>
+          <button type="button" class="wb-icon-btn ml-auto" title="刷新" @click="load">
+            <el-icon class="text-sm"><Refresh /></el-icon>
+          </button>
+        </div>
+        <div class="grid grid-cols-2 gap-x-4 gap-y-5 p-4">
+          <div class="wb-metric">
+            <div class="wb-metric-label">会话总数</div>
+            <div class="wb-metric-value">{{ listCapped ? SESSION_LIST_LIMIT + '+' : stats.total }}</div>
+            <div class="wb-metric-foot">运行中 {{ stats.running }} · 待澄清 {{ counts.clarify }}</div>
           </div>
-        </template>
-
-        <div class="grid grid-cols-2 gap-4 mb-6">
-          <div class="p-3 bg-page rounded border border-line relative overflow-hidden">
-            <div class="text-xs text-ink-2 mb-1">会话总数</div>
-            <div class="text-2xl font-bold text-ink">{{ listCapped ? SESSION_LIST_LIMIT + '+' : stats.total }}</div>
-            <div class="text-xs text-ink-2 mt-1">运行中 {{ stats.running }} · 待澄清 {{ counts.clarify }}</div>
+          <div class="wb-metric">
+            <div class="wb-metric-label">完成率</div>
+            <div class="wb-metric-value">{{ stats.rate }}%</div>
+            <div class="wb-metric-foot">已完成 {{ counts.completed }} / {{ stats.total }}</div>
           </div>
-
-          <div class="p-3 bg-page rounded border border-line relative overflow-hidden">
-            <div class="text-xs text-ink-2 mb-1">完成率</div>
-            <div class="text-2xl font-bold text-ink">{{ stats.rate }}%</div>
-            <div class="text-xs text-ink-2 mt-1">已完成 {{ counts.completed }} / {{ stats.total }}</div>
+          <div class="wb-metric">
+            <div class="wb-metric-label">近 12 小时调用</div>
+            <div class="wb-metric-value">{{ stats.calls.toLocaleString() }}</div>
+            <div class="wb-metric-foot">LLM 请求次数</div>
           </div>
-
-          <div class="p-3 bg-page rounded border border-line relative overflow-hidden">
-            <div class="text-xs text-ink-2 mb-1">近 12 小时调用</div>
-            <div class="text-2xl font-bold text-ink">{{ stats.calls.toLocaleString() }}</div>
-            <div class="text-xs text-ink-2 mt-1">LLM 请求次数</div>
-          </div>
-
-          <div class="p-3 bg-page rounded border border-line relative overflow-hidden">
-            <div class="text-xs text-ink-2 mb-1">近 12 小时 Token</div>
-            <div class="text-2xl font-bold text-ink">{{ formatTokens(stats.tokens) }}</div>
-            <div class="text-xs text-ink-2 mt-1">输入 + 输出</div>
+          <div class="wb-metric">
+            <div class="wb-metric-label">近 12 小时 Token</div>
+            <div class="wb-metric-value">{{ formatTokens(stats.tokens) }}</div>
+            <div class="wb-metric-foot">输入 + 输出</div>
           </div>
         </div>
+      </section>
 
-        <div>
-          <div class="flex justify-between text-xs text-ink-2 mb-2">
-            <span>Token 消耗趋势 (最近 12 小时)</span>
-            <span>单位: tokens（k = 千）</span>
-          </div>
-          <div class="h-40 bg-page rounded-card border border-line p-3">
+      <!-- Token 趋势 -->
+      <section class="wb-panel">
+        <div class="wb-panel-head">
+          <span class="wb-panel-title">Token 趋势</span>
+          <span class="wb-panel-sub ml-auto">近 12 小时</span>
+        </div>
+        <div class="p-4">
+          <div class="h-36">
             <svg v-if="trendValues.length > 1" class="w-full h-full text-primary" viewBox="0 0 100 40" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width="1.5">
               <path :d="`M0 ${40 - trendValues[0]/40} ${trendValues.slice(1).map((v,i)=>`L${(i+1)*100/(trendValues.length-1)} ${40 - v/40}`).join(' ')}`" />
               <circle v-for="(v,i) in trendValues" :key="i" :cx="i*100/(trendValues.length-1)" :cy="40 - v/40" r="1.2" fill="currentColor" />
             </svg>
-            <div v-else class="h-full flex items-center justify-center text-xs text-ink-2">暂无趋势数据</div>
+            <div v-else class="h-full flex items-center justify-center text-xs text-ink-3">暂无趋势数据</div>
+          </div>
+          <div class="mt-2 flex items-center justify-between text-[11px] text-ink-3">
+            <span>单位 tokens</span>
+            <span>k = 千</span>
           </div>
         </div>
-      </el-card>
+      </section>
 
-      <!-- Recent Activity -->
-      <el-card class="!border-line !bg-card flex-1">
-        <template #header>
-          <div class="flex justify-between items-center">
-            <div class="font-bold text-sm text-ink">最近活动</div>
-          </div>
-        </template>
-
-        <div class="space-y-4">
-          <div v-for="(activity, idx) in activities" :key="idx" class="flex items-start gap-3 text-sm">
-            <div class="mt-0.5 rounded-full p-1 shrink-0" :class="activityStyle(activity.kind).bgClass">
-              <el-icon :class="activityStyle(activity.kind).iconClass"><component :is="activityStyle(activity.kind).icon" /></el-icon>
-            </div>
+      <!-- 最近活动 -->
+      <section class="wb-panel flex-1">
+        <div class="wb-panel-head">
+          <span class="wb-panel-title">最近活动</span>
+        </div>
+        <div class="py-1">
+          <div
+            v-for="(activity, idx) in activities"
+            :key="idx"
+            class="flex items-start gap-2.5 px-4 py-2 hover:bg-hover transition-colors"
+          >
+            <span class="mt-1 shrink-0" :class="activityStyle(activity.kind).iconClass">
+              <el-icon class="text-sm"><component :is="activityStyle(activity.kind).icon" /></el-icon>
+            </span>
             <div class="flex-1 min-w-0">
-              <div class="text-ink break-words line-clamp-2">
-                <span class="text-ink-2 mr-1" v-if="activity.agent">{{ activity.agent }}</span>
-                <span class="text-ink-2 mr-1">[{{ activity.kind }}]</span>
+              <div class="text-xs text-ink break-words line-clamp-2">
+                <span class="text-ink-3 mr-1" v-if="activity.agent">{{ activity.agent }}</span>
+                <span class="text-ink-3 mr-1 font-mono">[{{ activity.kind }}]</span>
                 {{ activity.content }}
               </div>
             </div>
-            <div class="text-xs text-ink-2 shrink-0 whitespace-nowrap">{{ activity.time }}</div>
+            <div class="text-[11px] text-ink-3 shrink-0 whitespace-nowrap tabular-nums">{{ activity.time }}</div>
           </div>
-          <div v-if="!activities.length" class="text-xs text-ink-2 text-center py-4">暂无活动</div>
+          <div v-if="!activities.length" class="wb-empty">暂无活动</div>
         </div>
-      </el-card>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-/* 说明：原 .body-flex-1（让卡片 body 撑满并内滚）已随"列表改由页面滚动"移除，
-   否则卡片仍会被压成固定高度、10 条列表在内部被裁掉。 */
-:deep(.el-textarea__inner) {
-  background-color: transparent;
-  box-shadow: none !important;
-  color: var(--bma-text);
+/* 目标输入：去掉内嵌边框（命令区自己就是面板），只留凹陷底 */
+.goal-input :deep(.el-textarea__inner) {
+  border: none;
+  background: var(--bma-sunken);
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.6;
 }
-:deep(.el-textarea__inner:focus) {
-  box-shadow: none !important;
-}
-:deep(.el-input__wrapper) {
-  background-color: var(--bma-page);
-  box-shadow: 0 0 0 1px var(--bma-border) inset;
-}
-:deep(.el-pagination.is-background .el-pager li:not(.is-disabled).is-active) {
-  background-color: var(--bma-primary);
+.goal-input :deep(.el-textarea__inner:hover),
+.goal-input :deep(.el-textarea__inner:focus) {
+  box-shadow: none;
+  background: var(--bma-sunken);
 }
 </style>

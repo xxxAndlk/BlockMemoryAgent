@@ -75,12 +75,12 @@ const statusLabel = computed(() => {
 })
 
 const statusColor = computed(() => {
-  if (props.turn.status === 'running') return 'text-blue-400'
-  if (props.turn.status === 'error') return 'text-red-400'
+  if (props.turn.status === 'running') return 'text-primary'
+  if (props.turn.status === 'error') return 'text-danger'
   if (props.turn.status === 'cancelled') return 'text-ink-3'
-  if (props.turn.status === 'awaiting_clarify') return 'text-yellow-400'
-  if (props.turn.status === 'awaiting_child') return 'text-sky-400'
-  return 'text-green-400'
+  if (props.turn.status === 'awaiting_clarify') return 'text-warning'
+  if (props.turn.status === 'awaiting_child') return 'text-info'
+  return 'text-success'
 })
 
 const primaryAgent = computed(() => props.turn.agents[0] || 'MetaAgent')
@@ -491,7 +491,7 @@ async function submitBatch() {
     <div class="max-w-[88%] w-full">
       <!-- 元信息行 -->
       <div class="text-xs text-ink-2 flex items-center gap-2 mb-1.5">
-        <el-icon class="text-blue-400 text-sm"><UserFilled /></el-icon>
+        <el-icon class="text-primary text-sm"><UserFilled /></el-icon>
         <span :class="agentTextColor(primaryAgent)" class="font-medium">{{ primaryAgent }}</span>
         <span v-if="turn.agents.length > 1" class="text-ink-2">+{{ turn.agents.length - 1 }}</span>
         <span>·</span>
@@ -538,7 +538,7 @@ async function submitBatch() {
 
       <!-- 错误事件 -->
       <div v-for="(err, i) in turn.errors" :key="'err-' + i"
-           class="bg-red-50 border border-red-200 rounded-lg px-3 py-2 my-2 text-xs text-red-700 dark:bg-red-900/20 dark:border-red-700/40 dark:text-red-300">
+           class="bg-danger-soft border border-danger rounded-lg px-3 py-2 my-2 text-xs text-danger dark:bg-danger-soft dark:border-danger dark:text-danger">
         <div class="flex items-center gap-2 font-medium mb-1">
           <el-icon><WarningFilled /></el-icon>
           <span>{{ err.agent }} 报告错误</span>
@@ -569,7 +569,7 @@ async function submitBatch() {
 
       <!-- 待澄清提示：Agent 请求用户回答，会话挂起 -->
       <div v-if="clarifyCard"
-           class="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 my-2 text-xs text-amber-700 dark:bg-yellow-900/20 dark:border-yellow-700/40 dark:text-yellow-300">
+           class="bg-warning-soft border border-warning rounded-lg px-3 py-2 my-2 text-xs text-warning">
         <div class="flex items-center gap-2 font-medium mb-1">
           <el-icon><QuestionFilled /></el-icon>
           <span>{{ isPlanApproval ? '📋 计划待批准' : (isBatch ? '需要你的澄清（批量提问）' : '需要你的澄清') }}</span>
@@ -579,7 +579,7 @@ async function submitBatch() {
         <!-- 答复倒计时（2026-09-20，ask_user timeout_sec）：服务端每帧现算剩余秒，
              到点工具侧兜底"用户未答复，自行决策"，会话自动恢复运行。 -->
         <div v-if="countdownText"
-             class="mb-2 flex items-center gap-1.5 rounded-md border border-amber-200/80 bg-white/60 dark:bg-yellow-900/20 px-2.5 py-1 text-[11px] text-amber-700 dark:text-yellow-300">
+             class="mb-2 flex items-center gap-1.5 rounded-md border border-warning bg-white/60 px-2.5 py-1 text-[11px] text-warning">
           <el-icon class="is-loading"><Timer /></el-icon>
           <span>剩余 {{ countdownText }}，超时将自行决策</span>
         </div>
@@ -587,24 +587,24 @@ async function submitBatch() {
         <!-- 提交韧性（2026-09-12）：重试进度 / 最终失败原因就地常驻显示——
              toast 一闪而过的 "Failed to fetch" 看不出答复到底有没有送出去。 -->
         <div v-if="submitNotice"
-             class="mb-2 rounded-md border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-700 flex items-center gap-1.5 dark:border-sky-700/40 dark:bg-sky-900/20 dark:text-sky-300">
+             class="mb-2 rounded-md border border-info bg-info-soft px-2.5 py-1.5 text-[11px] text-info flex items-center gap-1.5">
           <el-icon class="is-loading"><Loading /></el-icon>{{ submitNotice }}
         </div>
         <div v-if="submitError"
-             class="mb-2 rounded-md border border-red-200 bg-red-50/80 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-700/40 dark:bg-red-900/20 dark:text-red-300">
+             class="mb-2 rounded-md border border-danger bg-danger-soft px-2.5 py-1.5 text-[11px] text-danger dark:border-danger dark:bg-danger-soft dark:text-danger">
           <div class="flex items-center gap-1.5 font-medium">
             <el-icon><WarningFilled /></el-icon>提交答复失败
           </div>
           <div class="mt-0.5 break-all">{{ submitError }}</div>
-          <div class="mt-0.5 text-red-500/80 dark:text-red-400/70">
+          <div class="mt-0.5 text-danger dark:text-danger/70">
             你的答复仍保留在卡片里：后端恢复后直接再点一次提交即可。
           </div>
         </div>
 
         <!-- 长上下文（任务 140 问题①）：clarify_detail 事件承载，先于问题展示；限高滚动防长盘点刷屏 -->
         <div v-for="(d, i) in turn.clarifyDetails" :key="'cd-' + i"
-             class="mb-2 rounded-md border border-amber-200/80 bg-white/60 dark:bg-yellow-900/20 px-2.5 py-2">
-          <div class="text-[11px] font-medium text-amber-600/80 dark:text-yellow-400/70 mb-1 flex items-center gap-1">
+             class="mb-2 rounded-md border border-warning bg-white/60 px-2.5 py-2">
+          <div class="text-[11px] font-medium text-warning mb-1 flex items-center gap-1">
             <el-icon><Document /></el-icon> 上下文
           </div>
           <div class="whitespace-pre-wrap max-h-44 overflow-y-auto">{{ d.message }}</div>
@@ -614,15 +614,15 @@ async function submitBatch() {
         <template v-if="isBatch && clarify">
           <div class="flex items-center gap-2 mb-1.5">
             <button type="button" :disabled="pagerIndex <= 0 || submittingBatch"
-                    class="w-[22px] h-[22px] rounded-md border border-amber-300 dark:border-yellow-700/40 flex items-center justify-center hover:bg-amber-100 dark:hover:bg-yellow-900/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    class="w-[22px] h-[22px] rounded-md border border-warning flex items-center justify-center hover:bg-warning-soft disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                     @click="goPage(pagerIndex - 1)">‹</button>
             <span class="font-medium">题 {{ pagerIndex + 1 }} / {{ batchQuestions.length }}</span>
             <button type="button" :disabled="pagerIndex >= batchQuestions.length - 1 || submittingBatch"
-                    class="w-[22px] h-[22px] rounded-md border border-amber-300 dark:border-yellow-700/40 flex items-center justify-center hover:bg-amber-100 dark:hover:bg-yellow-900/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    class="w-[22px] h-[22px] rounded-md border border-warning flex items-center justify-center hover:bg-warning-soft disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                     @click="goPage(pagerIndex + 1)">›</button>
             <div class="flex items-center gap-1 ml-2" :title="`已答 ${answeredCount}/${batchQuestions.length} 题`">
               <span v-for="(_q, i) in batchQuestions" :key="'dot-' + i" class="w-1.5 h-1.5 rounded-full"
-                    :class="draftOf(i).trim() ? 'bg-amber-500 dark:bg-yellow-400' : 'bg-amber-200 dark:bg-yellow-800'"></span>
+                    :class="draftOf(i).trim() ? 'bg-warning' : 'bg-warning-soft'"></span>
             </div>
           </div>
 
@@ -636,15 +636,15 @@ async function submitBatch() {
                         :disabled="submittingBatch"
                         class="text-left text-xs rounded-md border px-2.5 py-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         :class="draftOf(pagerIndex) === opt.id
-                          ? 'border-amber-400 bg-amber-200/80 text-amber-800 dark:border-yellow-500 dark:bg-yellow-800/60 dark:text-yellow-100'
-                          : 'border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-700 dark:border-yellow-700/40 dark:bg-yellow-900/30 dark:hover:bg-yellow-900/50 dark:text-yellow-200'"
+                          ? 'border-warning bg-warning-soft text-warning'
+                          : 'border-warning bg-warning-soft hover:bg-warning-soft text-warning'"
                         @click="pickBatchOption(pagerIndex, opt.id)">
                   {{ opt.label }}
-                  <span v-if="opt.description" class="text-amber-600/80 dark:text-yellow-400/70 ml-1.5">{{ opt.description }}</span>
+                  <span v-if="opt.description" class="text-warning ml-1.5">{{ opt.description }}</span>
                 </button>
                 <!-- 内置自由文本逃生口：选项集没有 other 项时也能补充说明 -->
                 <button v-if="otherModeIndex !== pagerIndex" type="button" :disabled="submittingBatch"
-                        class="self-start text-xs rounded-md border border-dashed border-amber-300 bg-amber-50/60 hover:bg-amber-100 px-2.5 py-1.5 text-amber-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed dark:border-yellow-700/40 dark:bg-yellow-900/20 dark:hover:bg-yellow-900/40 dark:text-yellow-200"
+                        class="self-start text-xs rounded-md border border-dashed border-warning bg-warning-soft hover:bg-warning-soft px-2.5 py-1.5 text-warning transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         @click="enterOtherMode(pagerIndex)">
                   其他：自行输入答复
                 </button>
@@ -652,21 +652,21 @@ async function submitBatch() {
                 <div v-if="otherModeIndex === pagerIndex">
                   <textarea rows="2" :value="draftOf(pagerIndex)" :disabled="submittingBatch"
                             placeholder="请输入你的答复…"
-                            class="w-full text-xs rounded-md border border-amber-300 dark:border-yellow-700/40 bg-white/80 dark:bg-yellow-900/30 px-2 py-1.5 text-amber-800 dark:text-yellow-200 outline-none focus:border-amber-400 dark:focus:border-yellow-500"
+                            class="w-full text-xs rounded-md border border-warning bg-white/80 px-2 py-1.5 text-warning outline-none focus:border-warning"
                             @input="onDraftInput(pagerIndex, $event)"></textarea>
                 </div>
               </template>
               <template v-else>
                 <label v-for="opt in currentQuestion.options" :key="opt.id"
-                       class="flex items-center gap-2 text-xs text-amber-700 cursor-pointer dark:text-yellow-200">
+                       class="flex items-center gap-2 text-xs text-warning cursor-pointer">
                   <input type="checkbox" :value="opt.id" v-model="selectedOptions" :disabled="submittingBatch"
-                         class="accent-yellow-500" />
+                         class="accent-primary" />
                   <span>{{ opt.label }}</span>
-                  <span v-if="opt.description" class="text-amber-600/80 dark:text-yellow-400/70">{{ opt.description }}</span>
+                  <span v-if="opt.description" class="text-warning">{{ opt.description }}</span>
                 </label>
                 <button type="button"
                         :disabled="submittingBatch || selectedOptions.length === 0"
-                        class="self-start text-xs rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-amber-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed dark:border-yellow-700/40 dark:bg-yellow-900/30 dark:hover:bg-yellow-900/50 dark:text-yellow-200"
+                        class="self-start text-xs rounded-md border border-warning bg-warning-soft hover:bg-warning-soft px-2.5 py-1 text-warning transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         @click="confirmBatchMulti(pagerIndex)">
                   确定本题选择
                 </button>
@@ -676,7 +676,7 @@ async function submitBatch() {
             <div v-else class="mt-2">
               <textarea rows="3" :value="draftOf(pagerIndex)" :disabled="submittingBatch"
                         placeholder="请输入你的答复…"
-                        class="w-full text-xs rounded-md border border-amber-300 dark:border-yellow-700/40 bg-white/80 dark:bg-yellow-900/30 px-2 py-1.5 text-amber-800 dark:text-yellow-200 outline-none focus:border-amber-400 dark:focus:border-yellow-500"
+                        class="w-full text-xs rounded-md border border-warning bg-white/80 px-2 py-1.5 text-warning outline-none focus:border-warning"
                         @input="onDraftInput(pagerIndex, $event)"></textarea>
             </div>
           </template>
@@ -686,12 +686,12 @@ async function submitBatch() {
             <button type="button" :disabled="!allAnswered || submittingBatch"
                     class="text-xs rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     :class="allAnswered
-                      ? 'bg-amber-500 hover:bg-amber-600 text-white dark:bg-yellow-500 dark:hover:bg-yellow-600'
-                      : 'border border-amber-300 text-amber-600 dark:border-yellow-700/40 dark:text-yellow-500/70'"
+                      ? 'bg-warning hover:bg-warning text-white'
+                      : 'border border-warning text-warning'"
                     @click="submitBatch">
               {{ submittingBatch ? '提交中…' : (!allAnswered ? `提交全部答案（已答 ${answeredCount}/${batchQuestions.length}）` : '提交全部答案') }}
             </button>
-            <span class="text-[11px] text-amber-600/70 dark:text-yellow-500/60">全部作答后才能提交；可 ‹ › 翻页回改</span>
+            <span class="text-[11px] text-warning">全部作答后才能提交；可 ‹ › 翻页回改</span>
           </div>
         </template>
 
@@ -715,29 +715,29 @@ async function submitBatch() {
                 <button type="button" :disabled="submitting"
                         class="text-xs rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         :class="approveArmed
-                          ? 'bg-green-600 hover:bg-green-700 text-white'
-                          : 'bg-amber-500 hover:bg-amber-600 text-white dark:bg-yellow-500 dark:hover:bg-yellow-600'"
+                          ? 'bg-success hover:bg-success text-white'
+                          : 'bg-warning hover:bg-warning text-white'"
                         @click="armApprove">
                   {{ submitting ? '提交中…' : (approveArmed ? '确认批准？再点一次' : '✅ 批准开工') }}
                 </button>
                 <button type="button" :disabled="submitting"
                         class="text-xs rounded-md border px-3 py-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         :class="reviseOpen
-                          ? 'border-amber-500 text-amber-800 bg-amber-100 dark:border-yellow-500 dark:text-yellow-100 dark:bg-yellow-900/50'
-                          : 'border-amber-300 text-amber-700 hover:bg-amber-100 dark:border-yellow-700/40 dark:text-yellow-200 dark:hover:bg-yellow-900/50'"
+                          ? 'border-warning text-warning bg-warning-soft'
+                          : 'border-warning text-warning hover:bg-warning-soft'"
                         @click="reviseOpen = !reviseOpen">
                   ✏️ 需要修改
                 </button>
-                <span class="text-[11px] text-amber-600/70 dark:text-yellow-500/60">批准后立即开工；驳回请给出具体修改意见</span>
+                <span class="text-[11px] text-warning">批准后立即开工；驳回请给出具体修改意见</span>
               </div>
               <div v-if="reviseOpen">
                 <textarea v-model="reviseDraft" rows="3" :disabled="submitting"
                           placeholder="请给出具体修改意见（必填），提交后 Agent 将按意见修订计划重提…"
-                          class="w-full text-xs rounded-md border border-amber-300 dark:border-yellow-700/40 bg-white/80 dark:bg-yellow-900/30 px-2 py-1.5 text-amber-800 dark:text-yellow-200 outline-none focus:border-amber-400 dark:focus:border-yellow-500"></textarea>
+                          class="w-full text-xs rounded-md border border-warning bg-white/80 px-2 py-1.5 text-warning outline-none focus:border-warning"></textarea>
                 <button type="button"
                         :disabled="submitting || !reviseDraft.trim()"
                         class="mt-1.5 text-xs rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        :class="'bg-amber-500 hover:bg-amber-600 text-white dark:bg-yellow-500 dark:hover:bg-yellow-600'"
+                        :class="'bg-warning hover:bg-warning text-white'"
                         @click="submitRevise">
                   {{ submitting ? '提交中…' : '提交修改意见' }}
                 </button>
@@ -755,30 +755,30 @@ async function submitBatch() {
                       :disabled="submitting"
                       class="text-left text-xs rounded-md border px-2.5 py-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       :class="selectedOptionId === opt.id
-                        ? 'border-amber-400 bg-amber-200/80 text-amber-800 dark:border-yellow-500 dark:bg-yellow-800/60 dark:text-yellow-100'
-                        : 'border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-700 dark:border-yellow-700/40 dark:bg-yellow-900/30 dark:hover:bg-yellow-900/50 dark:text-yellow-200'"
+                        ? 'border-warning bg-warning-soft text-warning'
+                        : 'border-warning bg-warning-soft hover:bg-warning-soft text-warning'"
                       @click="selectSingle(opt.id)">
                 {{ opt.label }}
-                <span v-if="opt.description" class="text-amber-600/80 dark:text-yellow-400/70 ml-1.5">{{ opt.description }}</span>
+                <span v-if="opt.description" class="text-warning ml-1.5">{{ opt.description }}</span>
               </button>
             </div>
             <div v-else-if="clarify.options.length > 0" class="mt-2 flex flex-col gap-1.5">
               <label v-for="opt in clarify.options" :key="opt.id"
-                     class="flex items-center gap-2 text-xs text-amber-700 cursor-pointer dark:text-yellow-200">
+                     class="flex items-center gap-2 text-xs text-warning cursor-pointer">
                 <input type="checkbox" :value="opt.id" v-model="selectedOptions" :disabled="submitting"
-                       class="accent-yellow-500" />
+                       class="accent-primary" />
                 <span>{{ opt.label }}</span>
-                <span v-if="opt.description" class="text-amber-600/80 dark:text-yellow-400/70">{{ opt.description }}</span>
+                <span v-if="opt.description" class="text-warning">{{ opt.description }}</span>
               </label>
               <div class="flex items-center gap-2">
                 <button type="button" :disabled="submitting"
-                        class="self-start text-xs rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-amber-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed dark:border-yellow-700/40 dark:bg-yellow-900/30 dark:hover:bg-yellow-900/50 dark:text-yellow-200"
+                        class="self-start text-xs rounded-md border border-warning bg-warning-soft hover:bg-warning-soft px-2.5 py-1 text-warning transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         @click="toggleSelectAll">
                   {{ selectedOptions.length === (clarify.options.filter(o => o.id !== 'other')).length && selectedOptions.length > 0 ? '清空' : '全选' }}
                 </button>
                 <button type="button"
                         :disabled="submitting || selectedOptions.length === 0"
-                        class="self-start text-xs rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-amber-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed dark:border-yellow-700/40 dark:bg-yellow-900/30 dark:hover:bg-yellow-900/50 dark:text-yellow-200"
+                        class="self-start text-xs rounded-md border border-warning bg-warning-soft hover:bg-warning-soft px-2.5 py-1 text-warning transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         @click="submitMulti">
                   提交选择
                 </button>
@@ -787,13 +787,13 @@ async function submitBatch() {
             <div class="mt-2">
               <textarea ref="singleDraftRef" v-model="singleDraft" rows="2" :disabled="submitting"
                         :placeholder="clarify.options.length ? '补充说明（可选）：选中选项后可补充两句；点「其他」在此填写自定义答复' : '请输入你的答复…'"
-                        class="w-full text-xs rounded-md border border-amber-300 dark:border-yellow-700/40 bg-white/80 dark:bg-yellow-900/30 px-2 py-1.5 text-amber-800 dark:text-yellow-200 outline-none focus:border-amber-400 dark:focus:border-yellow-500"></textarea>
+                        class="w-full text-xs rounded-md border border-warning bg-white/80 px-2 py-1.5 text-warning outline-none focus:border-warning"></textarea>
               <button type="button"
                       :disabled="submitting || (!selectedOptionId && !singleDraft.trim())"
                       class="mt-1.5 text-xs rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       :class="selectedOptionId || singleDraft.trim()
-                        ? 'bg-amber-500 hover:bg-amber-600 text-white dark:bg-yellow-500 dark:hover:bg-yellow-600'
-                        : 'border border-amber-300 text-amber-600 dark:border-yellow-700/40 dark:text-yellow-500/70'"
+                        ? 'bg-warning hover:bg-warning text-white'
+                        : 'border border-warning text-warning'"
                       @click="submitSingle">
                 {{ submitting ? '提交中…' : '提交答复' }}
               </button>
@@ -804,7 +804,7 @@ async function submitBatch() {
 
       <!-- 运行中：实时思考（DeepSeek 风格可折叠面板）+ 流式汇报文本（SSE live 帧，对齐 TUI 展示），两者皆空时兜底静态占位 -->
       <div v-if="showRunning" class="mt-2">
-        <div v-if="liveThinking" class="rounded-lg border border-line bg-page">
+        <div v-if="liveThinking" class="rounded-lg border border-line bg-card">
           <button type="button"
                   class="w-full text-left px-3 py-2 flex items-center justify-between hover:bg-card transition-colors"
                   @click="toggleThink">

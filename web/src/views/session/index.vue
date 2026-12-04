@@ -760,24 +760,22 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
 </script>
 
 <template>
-  <div class="h-full flex gap-4 overflow-hidden text-ink">
+  <div class="wb-bleed flex min-h-0 text-ink bg-page">
     <!-- 中栏：标题 + 视图切换 + 双视图（左列「会话列表」面板已删除——会话入口统一走
          全局侧栏目录树，见 2026-10-16 用户定调；原搜索/新建入口随之移除） -->
-    <main class="flex-1 flex flex-col min-w-0 gap-3">
-      <div class="h-12 bg-card border border-line rounded-card flex items-center px-4 gap-3 shrink-0">
-        <span class="font-bold text-sm text-ink truncate" :title="activeSession?.goal || ''">{{ activeSession?.title || activeSession?.goal || '新会话' }}</span>
-        <div class="ml-auto flex bg-page border border-line rounded-lg p-0.5 shrink-0">
-          <button class="px-3 py-1 text-xs rounded-md transition-colors"
-                  :class="view === 'chat' ? 'bg-card text-primary font-bold shadow-sm' : 'text-ink-2 hover:text-ink'"
-                  @click="view = 'chat'">💬 对话</button>
-          <button class="px-3 py-1 text-xs rounded-md transition-colors"
-                  :class="view === 'monitor' ? 'bg-card text-primary font-bold shadow-sm' : 'text-ink-2 hover:text-ink'"
-                  @click="view = 'monitor'">📊 监控</button>
+    <main class="flex-1 flex flex-col min-w-0 min-h-0">
+      <header class="h-header shrink-0 flex items-center px-5 gap-3 bg-card border-b border-line">
+        <span class="text-sm font-semibold tracking-tight text-ink truncate" :title="activeSession?.goal || ''">{{ activeSession?.title || activeSession?.goal || '新会话' }}</span>
+        <!-- 视图切换：分段器 -->
+        <div class="wb-seg ml-auto shrink-0">
+          <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'chat' }" @click="view = 'chat'">对话</button>
+          <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'monitor' }" @click="view = 'monitor'">监控</button>
         </div>
-      </div>
+      </header>
 
       <ChatView
         v-if="view === 'chat'"
+        class="flex-1 min-h-0"
         :session="activeSession"
         :events="events"
         :agents="agents"
@@ -807,6 +805,7 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
       />
       <MonitorView
         v-else-if="view === 'monitor'"
+        class="flex-1 min-h-0"
         :session="activeSession"
         :events="events"
         :agents="agents"
@@ -820,44 +819,42 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
     </main>
 
     <!-- 右栏：可收起侧栏（默认收起为图标条，点击展开；各面板独立宽度，无 tab 切换） -->
-    <aside class="shrink-0 bg-card border border-line rounded-card overflow-hidden flex flex-col transition-all duration-200"
+    <aside class="shrink-0 bg-card border-l border-line overflow-hidden flex flex-col transition-[width] duration-150"
            :style="{ width: (sidebarOpen ? (activeSideTab?.width ?? 640) : 48) + 'px' }">
       <template v-if="!sidebarOpen">
-        <div class="flex flex-col items-center gap-1 py-3 flex-1">
-          <el-tooltip content="展开侧栏" placement="left">
-            <button class="p-2 rounded-lg text-ink-2 hover:text-ink hover:bg-page transition-colors"
-                    @click="sidebarOpen = true">
-              <el-icon :size="16"><ArrowLeft /></el-icon>
-            </button>
-          </el-tooltip>
-          <div class="w-6 border-t border-line my-1"></div>
-          <el-tooltip v-for="t in sideTabs" :key="t.name" :content="t.label" placement="left">
-            <button class="p-2 rounded-lg transition-colors"
-                    :class="rightTab === t.name ? 'text-primary bg-primary-soft' : 'text-ink-2 hover:text-ink hover:bg-page'"
-                    @click="rightTab = t.name; sidebarOpen = true">
-              <el-icon :size="16"><component :is="t.icon" /></el-icon>
-            </button>
-          </el-tooltip>
+        <div class="flex flex-col items-center gap-1 py-2 flex-1">
+          <button type="button" class="wb-icon-btn" title="展开侧栏" @click="sidebarOpen = true">
+            <el-icon class="text-sm"><ArrowLeft /></el-icon>
+          </button>
+          <div class="w-5 border-t border-line my-1"></div>
+          <button
+            v-for="t in sideTabs"
+            :key="t.name"
+            type="button"
+            class="wb-icon-btn"
+            :class="{ 'wb-icon-btn-on': rightTab === t.name }"
+            :title="t.label"
+            @click="rightTab = t.name; sidebarOpen = true"
+          >
+            <el-icon class="text-sm"><component :is="t.icon" /></el-icon>
+          </button>
         </div>
       </template>
       <template v-else>
-        <div class="h-10 shrink-0 flex items-center justify-between px-4 border-b border-line">
-          <span class="text-sm font-bold text-ink">{{ activeSideTab?.label }}</span>
-          <el-tooltip content="收起侧栏" placement="left">
-            <button class="p-1.5 rounded-lg text-ink-2 hover:text-ink hover:bg-page transition-colors"
-                    @click="sidebarOpen = false">
-              <el-icon :size="16"><ArrowRight /></el-icon>
-            </button>
-          </el-tooltip>
+        <div class="h-header shrink-0 flex items-center justify-between px-4 border-b border-line">
+          <span class="text-sm font-semibold text-ink">{{ activeSideTab?.label }}</span>
+          <button type="button" class="wb-icon-btn" title="收起侧栏" @click="sidebarOpen = false">
+            <el-icon class="text-sm"><ArrowRight /></el-icon>
+          </button>
         </div>
         <!-- 单面板渲染：打开哪个只看哪个（无 tab 切换条），面板切换走图标条 -->
-        <div class="flex-1 min-h-0" :class="rightTab === 'files' ? 'overflow-hidden' : 'overflow-y-auto p-3'">
+        <div class="flex-1 min-h-0" :class="rightTab === 'files' ? 'overflow-hidden' : 'overflow-y-auto p-4'">
           <TaskBoardPanel v-if="rightTab === 'board'" :agents="agents" :board="board"
                           :goal="activeSession?.goal || ''" :events="events" />
           <ToolPanel v-else-if="rightTab === 'tools'" :events="events" />
           <FilePreview v-else-if="rightTab === 'files'" :session-id="activeSession?.id || ''" :agents="agents" />
           <SessionMemoryPanel v-else-if="rightTab === 'memory'" :session-id="activeSession?.id || ''" />
-          <div v-else class="space-y-3">
+          <div v-else class="space-y-4">
             <MetricsCard :metrics="metrics" />
             <TokenMetricsCard :token-metrics="tokenMetrics" :session-id="activeSession?.id || ''" />
             <MailboxCard :messages="mailboxMessages" />

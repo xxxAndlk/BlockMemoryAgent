@@ -27,12 +27,12 @@ const liveGroup = computed(() => pending.value || (props.running ? last.value : 
     <!-- 运行中：单行就地替换 -->
     <div v-if="liveGroup" class="flex items-center gap-2 text-xs text-ink-2 px-1 py-1 min-w-0">
       <template v-if="liveGroup.pending">
-        <el-icon class="is-loading text-blue-400 shrink-0"><Loading /></el-icon>
+        <el-icon class="is-loading text-primary shrink-0"><Loading /></el-icon>
         <span class="shrink-0">调用 <span class="font-mono text-ink">{{ liveGroup.tool }}</span> 中</span>
       </template>
       <template v-else>
-        <el-icon v-if="liveGroup.success" class="text-green-400 shrink-0"><Check /></el-icon>
-        <el-icon v-else class="text-red-400 shrink-0"><Close /></el-icon>
+        <el-icon v-if="liveGroup.success" class="text-success shrink-0"><Check /></el-icon>
+        <el-icon v-else class="text-danger shrink-0"><Close /></el-icon>
         <span class="shrink-0">
           <span class="font-mono text-ink">{{ liveGroup.tool }}</span>
           {{ liveGroup.success ? '执行成功' : '执行失败' }}
@@ -43,14 +43,14 @@ const liveGroup = computed(() => pending.value || (props.running ? last.value : 
     </div>
 
     <!-- 结束后：折叠汇总，点开看全部调用 -->
-    <div v-else-if="groups.length" class="rounded-lg border border-line bg-page overflow-hidden">
+    <div v-else-if="groups.length" class="rounded-lg border border-line bg-card overflow-hidden">
       <button class="w-full text-left px-3 py-1.5 flex items-center gap-2 text-xs hover:bg-card transition-colors"
               @click="expanded = !expanded">
-        <el-icon :class="failCount ? 'text-yellow-400' : 'text-green-400'" class="shrink-0">
+        <el-icon :class="failCount ? 'text-warning' : 'text-success'" class="shrink-0">
           <WarningFilled v-if="failCount" /><Check v-else />
         </el-icon>
         <span class="text-ink">已执行 {{ groups.length }} 次工具</span>
-        <span v-if="failCount" class="text-red-400">· {{ failCount }} 次失败</span>
+        <span v-if="failCount" class="text-danger">· {{ failCount }} 次失败</span>
         <el-icon class="ml-auto text-ink-2 transition-transform" :class="{ 'rotate-180': expanded }"><ArrowDown /></el-icon>
       </button>
       <div v-show="expanded" class="px-2 pb-2">

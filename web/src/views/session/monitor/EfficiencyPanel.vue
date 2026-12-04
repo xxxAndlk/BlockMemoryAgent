@@ -106,13 +106,13 @@ function statusClass(status: string): string {
   switch (status) {
     case 'done':
     case 'idle':
-      return 'text-green-600'
+      return 'text-success'
     case 'failed':
-      return 'text-red-500'
+      return 'text-danger'
     case 'running':
-      return 'text-blue-500'
+      return 'text-primary'
     case 'paused':
-      return 'text-orange-500'
+      return 'text-warning'
     default:
       return 'text-ink-2'
   }
@@ -237,7 +237,7 @@ function eventTitle(ev: AgentEventRow): string {
         <div v-for="(ev, i) in branchEvents" :key="i" class="text-xs p-1.5 bg-card rounded border border-line">
           <div class="flex items-center gap-2 mb-0.5">
             <span
-              :class="ev.type === 'tool_call' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'"
+              :class="ev.type === 'tool_call' ? 'bg-primary-soft text-primary' : 'bg-success-soft text-success'"
               class="px-1.5 rounded text-[10px] font-bold"
             >{{ ev.type === 'tool_call' ? ev.tool_name : '终答' }}</span>
             <span class="text-ink-3">{{ new Date(ev.occurred).toLocaleTimeString() }}</span>

@@ -54,8 +54,8 @@ const rows = computed<ToolRow[]>(() => {
       <el-collapse-item v-for="r in rows" :key="r.key">
         <template #title>
           <div class="flex items-center gap-2 w-full pr-2 min-w-0">
-            <el-icon v-if="r.success === true" class="text-green-500 shrink-0"><CircleCheck /></el-icon>
-            <el-icon v-else-if="r.success === false" class="text-red-500 shrink-0"><CircleClose /></el-icon>
+            <el-icon v-if="r.success === true" class="text-success shrink-0"><CircleCheck /></el-icon>
+            <el-icon v-else-if="r.success === false" class="text-danger shrink-0"><CircleClose /></el-icon>
             <el-icon v-else class="text-ink-3 shrink-0"><Clock /></el-icon>
             <span class="font-mono font-bold text-ink shrink-0">{{ r.tool }}</span>
             <span class="font-mono text-ink-3 truncate">{{ r.path }}</span>
@@ -72,7 +72,7 @@ const rows = computed<ToolRow[]>(() => {
             <div class="text-ink-3 mb-1">输出</div>
             <pre class="bg-page border border-line rounded p-2 overflow-x-auto text-ink-2 whitespace-pre-wrap break-all max-h-64 overflow-y-auto">{{ r.output }}</pre>
           </div>
-          <div v-if="r.error" class="text-red-500 break-all">错误：{{ r.error }}</div>
+          <div v-if="r.error" class="text-danger break-all">错误：{{ r.error }}</div>
         </div>
       </el-collapse-item>
     </el-collapse>

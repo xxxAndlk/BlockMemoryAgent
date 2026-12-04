@@ -7,7 +7,7 @@
           <div class="font-bold text-sm flex items-center gap-2">
             <el-icon class="text-primary"><FolderOpened /></el-icon>
             <span class="truncate">{{ treeMode ? rootName : '会话输出文件' }}</span>
-            <span v-if="treeMode && treeTruncated" class="text-[11px] text-amber-600 font-normal shrink-0"
+            <span v-if="treeMode && treeTruncated" class="text-[11px] text-warning font-normal shrink-0"
                   title="目录过大，仅展示前 5000 个节点">已截断</span>
             <span v-if="!treeMode" class="text-xs text-ink-3 font-normal">({{ files.length }})</span>
           </div>
@@ -461,22 +461,22 @@ function fileMeta(name: string): FileMeta {
   const lowerName = name.toLowerCase()
   // Dockerfile 无扩展名（或以 .dockerfile 结尾）：单独走 dockerfile 高亮
   if (lowerName === 'dockerfile' || ext === 'dockerfile') {
-    return { kind: 'code', label: '代码 · dockerfile', icon: Document, iconCls: 'text-sky-400', hlLang: 'dockerfile' }
+    return { kind: 'code', label: '代码 · dockerfile', icon: Document, iconCls: 'text-info', hlLang: 'dockerfile' }
   }
   if (IMAGE_EXTS.has(ext)) {
     return { kind: 'image', label: '图片', icon: PictureFilled, iconCls: 'text-violet-400' }
   }
   if (MARKDOWN_EXTS.has(ext)) {
-    return { kind: 'markdown', label: 'Markdown', icon: Notebook, iconCls: 'text-blue-400' }
+    return { kind: 'markdown', label: 'Markdown', icon: Notebook, iconCls: 'text-primary' }
   }
   if (ext === 'json') {
-    return { kind: 'json', label: 'JSON', icon: Coin, iconCls: 'text-amber-400' }
+    return { kind: 'json', label: 'JSON', icon: Coin, iconCls: 'text-warning' }
   }
   if (ext in CODE_EXTS) {
     const lang = CODE_EXTS[ext]
     return {
       kind: 'code', label: `代码 · ${ext}`, icon: Document,
-      iconCls: 'text-sky-400',
+      iconCls: 'text-info',
       hlLang: HLJS_SUPPORTED.has(lang) ? lang : undefined,
     }
   }

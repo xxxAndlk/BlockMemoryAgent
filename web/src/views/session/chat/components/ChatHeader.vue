@@ -23,12 +23,12 @@ const statusColor = computed(() => {
   if (!props.session) return 'text-ink-2'
   if (userCancelled.value) return 'text-ink-3'
   switch (props.session.status) {
-    case 'running': return props.session.destroy_at ? 'text-orange-400' : 'text-blue-400'
-    case 'completed': return 'text-green-400'
-    case 'error': return 'text-red-400'
-    case 'paused_on_child': return 'text-yellow-400'
-    case 'awaiting_clarify': return 'text-yellow-400'
-    case 'awaiting_child': return 'text-sky-400'
+    case 'running': return props.session.destroy_at ? 'text-warning' : 'text-primary'
+    case 'completed': return 'text-success'
+    case 'error': return 'text-danger'
+    case 'paused_on_child': return 'text-warning'
+    case 'awaiting_clarify': return 'text-warning'
+    case 'awaiting_child': return 'text-info'
     default: return 'text-ink-2'
   }
 })
@@ -163,7 +163,7 @@ function handleChainClick(a: AgentNode) {
 }
 
 function nodeColor(type: string) {
-  if (type === 'meta') return 'text-blue-400'
+  if (type === 'meta') return 'text-primary'
   if (type === 'domain') return 'text-purple-400'
   if (type === 'subdomain') return 'text-fuchsia-400'
   if (type === 'assistant') return 'text-emerald-400'
@@ -176,10 +176,10 @@ interface NodeLiveBadge { dot: string; text: string }
 
 function nodeLiveBadge(a: AgentNode): NodeLiveBadge | null {
   if (a.hot === undefined) return null
-  if (a.status === 'running') return { dot: 'bg-green-500 animate-pulse', text: '运行中' }
+  if (a.status === 'running') return { dot: 'bg-success animate-pulse', text: '运行中' }
   if (a.status === 'idle') {
     return a.hot
-      ? { dot: 'bg-yellow-500', text: '热驻' } // 可唤醒
+      ? { dot: 'bg-warning', text: '热驻' } // 可唤醒
       : { dot: 'bg-ink-3', text: '休眠' } // 已销毁，复用时自动冷恢复
   }
   if (TERMINAL_STATUS.has(a.status)) return { dot: 'bg-ink-3', text: '已结束' }
@@ -263,7 +263,7 @@ const directiveBadgeTitle = computed(() => {
   <!-- 单行布局：操作区 + 存活 Agent 列表弹窗入口（链条不再独立占行） -->
   <div class="border-b border-line bg-card px-6 py-2 shrink-0">
     <div class="flex items-center gap-2 min-w-0 flex-wrap">
-      <el-icon class="text-blue-400"><ChatLineRound /></el-icon>
+      <el-icon class="text-primary"><ChatLineRound /></el-icon>
       <span class="font-semibold text-ink truncate" :title="session?.goal || ''">
         {{ session?.title || session?.goal || '尚未选择会话' }}
       </span>
@@ -274,7 +274,7 @@ const directiveBadgeTitle = computed(() => {
       <el-tag v-if="directiveBadge" size="small" effect="plain" :type="directiveBadge.type"
               class="!bg-transparent !border-line scale-90 shrink-0"
               :title="directiveBadgeTitle">{{ directiveBadge.text }}</el-tag>
-      <span v-if="destroyCountdown" class="text-xs text-orange-400 font-mono shrink-0 animate-pulse">
+      <span v-if="destroyCountdown" class="text-xs text-warning font-mono shrink-0 animate-pulse">
         {{ destroyCountdown }}
       </span>
       <!-- 验收控制徽标（2026-11-24 WP0）：skip/运行中/已关闭，点击切换（skip ↔ resume）。 -->

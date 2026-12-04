@@ -18,8 +18,8 @@ const statusLabel = computed(() => {
 })
 
 const statusColor = computed(() => {
-  if (props.group.pending) return 'text-blue-400'
-  return props.group.success ? 'text-green-400' : 'text-red-400'
+  if (props.group.pending) return 'text-primary'
+  return props.group.success ? 'text-success' : 'text-danger'
 })
 
 const callArgs = computed(() => props.group.call?.detail_json || props.group.call?.tool_args || '')
@@ -44,11 +44,11 @@ const startedAt = computed(() => props.group.call?.timestamp || props.group.resu
 </script>
 
 <template>
-  <div class="rounded-lg border border-line bg-page my-2 overflow-hidden">
+  <div class="rounded-lg border border-line bg-card my-2 overflow-hidden">
     <button class="w-full text-left px-3 py-2 flex items-center justify-between hover:bg-card transition-colors"
             @click="expanded = !expanded">
       <span class="flex items-center gap-2 text-xs">
-        <el-icon class="text-blue-400 text-base"><Tools /></el-icon>
+        <el-icon class="text-primary text-base"><Tools /></el-icon>
         <span class="font-mono text-ink">{{ group.tool }}</span>
         <el-tag size="small" effect="plain" class="!bg-transparent !border-line scale-90"
                 :class="statusColor">
@@ -77,21 +77,21 @@ const startedAt = computed(() => props.group.call?.timestamp || props.group.resu
       </div>
       <div v-if="callArgs">
         <div class="text-[10px] text-ink-2 mb-1">调用参数</div>
-        <pre class="bg-page p-2 rounded text-[11px] text-ink whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ callArgs }}</pre>
+        <pre class="bg-sunken p-2 rounded text-[11px] text-ink whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ callArgs }}</pre>
       </div>
       <div v-if="resultText">
         <div class="text-[10px] text-ink-2 mb-1">执行结果</div>
-        <pre class="bg-page p-2 rounded text-[11px] text-ink whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ resultText }}</pre>
+        <pre class="bg-sunken p-2 rounded text-[11px] text-ink whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ resultText }}</pre>
       </div>
       <div v-if="errorText">
         <div class="text-[10px] text-ink-2 mb-1">错误信息</div>
         <!-- 可行动提示（T11）：说人话 + 可选升集群档 -->
         <div v-if="hint"
-             class="mb-1 rounded border border-amber-200 bg-amber-50 dark:border-orange-800/40 dark:bg-orange-900/20 px-2 py-1.5 text-[11px] text-amber-700 dark:text-orange-300 flex items-start gap-2">
+             class="mb-1 rounded border border-warning bg-warning-soft px-2 py-1.5 text-[11px] text-warning flex items-start gap-2">
           <span class="flex-1">{{ hint.text }}</span>
           <el-button v-if="hint.escalate" size="small" class="!py-0.5 shrink-0" @click="escalateGear">升集群档</el-button>
         </div>
-        <pre class="bg-page p-2 rounded text-[11px] text-red-400 whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ errorText }}</pre>
+        <pre class="bg-sunken p-2 rounded text-[11px] text-danger whitespace-pre-wrap font-mono max-h-64 overflow-auto">{{ errorText }}</pre>
       </div>
       <div v-if="!callArgs && !resultText && !errorText" class="text-[11px] text-ink-2">
         暂无详细信息

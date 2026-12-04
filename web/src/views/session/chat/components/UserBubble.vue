@@ -34,13 +34,13 @@ const displayMessage = computed(() => {
 <template>
   <div class="flex justify-end mb-4">
     <div class="max-w-[75%] flex flex-col items-end gap-1">
-      <div class="text-xs text-ink-2 flex items-center gap-2">
-        <span>{{ fmtTime(event.timestamp) }}</span>
-        <span class="flex items-center gap-1 px-1.5 py-0.5 rounded text-sky-700 bg-sky-100 border border-sky-300 font-medium dark:text-sky-200 dark:bg-sky-900/40 dark:border-sky-700/40">
-          <el-icon class="text-xs"><UserFilled /></el-icon> 你
+      <div class="text-xs text-ink-3 flex items-center gap-2">
+        <span class="tabular-nums">{{ fmtTime(event.timestamp) }}</span>
+        <span class="wb-badge wb-badge-primary">
+          <el-icon class="text-[10px]"><UserFilled /></el-icon> 你
         </span>
       </div>
-      <div v-if="displayMessage" class="user-bubble rounded-2xl rounded-tr-md px-4 py-2.5 text-sm leading-relaxed shadow markdown-body" v-html="renderMd(displayMessage)"></div>
+      <div v-if="displayMessage" class="user-bubble rounded px-3.5 py-2 text-sm leading-relaxed markdown-body" v-html="renderMd(displayMessage)"></div>
       <!-- 文件附件卡片（用户粘贴/上传）：预览/下载/在文件夹中显示复用 ArtifactCard -->
       <div v-if="attachments.length" class="w-full flex flex-col gap-1.5">
         <ArtifactCard v-for="(a, i) in attachments" :key="i" :artifact="a" :session-id="sessionId || ''" />
@@ -50,21 +50,20 @@ const displayMessage = computed(() => {
 </template>
 
 <style scoped>
-/* 白底蓝边气泡：蓝色链接在深蓝底上不可见，改为卡片底 + 主题色描边 */
+/* 用户气泡：强调色实底（与群聊「我的」气泡同一语言），链接用反白下划线 */
 .user-bubble {
-  background: var(--bma-card);
-  border: 1px solid var(--bma-primary);
-  color: var(--bma-text);
+  background: var(--bma-primary);
+  color: #fff;
 }
 .markdown-body :deep(p) { margin: 0; }
 .markdown-body :deep(pre) {
-  background: var(--bma-page);
+  background: rgba(255, 255, 255, .14);
   padding: 8px;
-  border-radius: 4px;
+  border-radius: var(--bma-radius-sm);
   margin-top: 4px;
   overflow-x: auto;
-  color: var(--bma-text);
+  color: #fff;
 }
-.markdown-body :deep(code) { font-family: monospace; }
-.markdown-body :deep(a) { color: var(--bma-primary); }
+.markdown-body :deep(code) { font-family: var(--bma-font-mono); }
+.markdown-body :deep(a) { color: #fff; text-decoration: underline; }
 </style>

@@ -52,12 +52,12 @@ const downloadUrl = computed(() =>
 
 /** 紧凑卡类型元数据：图标（全局注册的 Element Plus 图标名）+ 徽标 + 颜色。 */
 const KIND_META: Record<string, { icon: string; label: string; cls: string }> = {
-  pdf: { icon: 'Tickets', label: 'PDF', cls: 'text-red-400' },
-  markdown: { icon: 'Notebook', label: 'Markdown', cls: 'text-blue-400' },
-  json: { icon: 'Coin', label: 'JSON', cls: 'text-amber-400' },
+  pdf: { icon: 'Tickets', label: 'PDF', cls: 'text-danger' },
+  markdown: { icon: 'Notebook', label: 'Markdown', cls: 'text-primary' },
+  json: { icon: 'Coin', label: 'JSON', cls: 'text-warning' },
   csv: { icon: 'Grid', label: '表格', cls: 'text-emerald-400' },
   xlsx: { icon: 'Grid', label: 'Excel', cls: 'text-emerald-400' },
-  code: { icon: 'Document', label: '代码', cls: 'text-sky-400' },
+  code: { icon: 'Document', label: '代码', cls: 'text-info' },
   txt: { icon: 'Tickets', label: '文本', cls: 'text-ink-2' },
 }
 const kindMeta = computed(() =>

@@ -24,7 +24,7 @@ const body = computed(() => mailBody(props.mail).trim())
 </script>
 
 <template>
-  <div class="my-1.5 rounded-lg border border-line bg-page/70 px-3 py-2"
+  <div class="my-1.5 rounded-lg border border-line bg-card px-3 py-2"
        :class="outbound ? 'border-l-2 border-l-primary' : 'border-l-2 border-l-line'">
     <div class="flex items-center gap-2 text-[11px] text-ink-3 flex-wrap">
       <el-icon class="text-sm" :class="outbound ? 'text-primary' : 'text-ink-2'">

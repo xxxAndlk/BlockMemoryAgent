@@ -75,7 +75,7 @@ watch(() => props.sending, (value, previous) => {
 </script>
 
 <template>
-  <div class="flex-1 flex flex-col bg-card border border-line rounded-card overflow-hidden min-w-0 min-h-0">
+  <div class="flex-1 flex flex-col bg-page overflow-hidden min-w-0 min-h-0">
     <ChatHeader :session="session" :agents="agents" :clarify-active="!!clarify" />
     <!-- 选中非 meta Agent：消息区+输入框换成该 Agent 的对话面板（多人对话 + 三态发送框） -->
     <AgentChatPanel v-if="agent" class="flex-1 min-h-0"
@@ -93,7 +93,7 @@ watch(() => props.sending, (value, previous) => {
                    @update-clarify-drafts="(d: string[]) => emit('update-clarify-drafts', d)" />
       <!-- 常驻最新状态行（T10）：运行中展示最近事件的人话短语 -->
       <div v-if="showStatusLine"
-           class="px-6 py-1 text-xs text-ink-3 border-t border-line bg-page/60 truncate shrink-0">
+           class="px-6 py-1 text-xs text-ink-3 border-t border-line bg-card truncate shrink-0">
         {{ latestStatus }}
       </div>
       <ChatInput :loading="sending"

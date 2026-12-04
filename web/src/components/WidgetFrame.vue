@@ -206,10 +206,10 @@ onUnmounted(() => {
 
     <!-- 部件运行时错误条（已同步回报后端，Agent 可见可自行修代码） -->
     <div v-if="errorMsg"
-         class="flex items-start gap-2 px-3 py-2 text-[11px] text-red-400 bg-red-500/10 border-b border-red-500/30">
+         class="flex items-start gap-2 px-3 py-2 text-[11px] text-danger bg-danger-soft border-b border-danger/30">
       <el-icon class="shrink-0 mt-px"><WarningFilled /></el-icon>
       <span class="flex-1 break-all">部件报错：{{ errorMsg }}</span>
-      <button class="shrink-0 hover:text-red-300" title="关闭错误条" @click="errorMsg = ''">✕</button>
+      <button class="shrink-0 hover:text-danger" title="关闭错误条" @click="errorMsg = ''">✕</button>
     </div>
 
     <!-- 不可用提示卡（不挂 iframe）：不存在/已删除 或 已停用 -->

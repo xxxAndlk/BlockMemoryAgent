@@ -160,63 +160,73 @@ function openTicket(id: string) {
 </script>
 
 <template>
-  <div class="h-full flex min-h-0 text-ink">
-    <!-- 左列：群列表 -->
-    <aside class="w-[300px] shrink-0 flex flex-col bg-card border-r border-line">
-      <div class="px-4 pt-4 pb-2 flex items-center gap-2">
-        <h2 class="text-base font-bold flex-1">群聊</h2>
-        <el-button circle size="small" title="发起群聊" @click="createVisible = true"><el-icon><Plus /></el-icon></el-button>
-      </div>
-      <div class="px-3 pb-2">
+  <div class="wb-bleed flex min-h-0 text-ink bg-page">
+    <!-- ============ 左列：群列表 ============ -->
+    <aside class="w-[292px] shrink-0 wb-list-col border-r border-line">
+      <div class="wb-list-col-head">
+        <div class="flex items-center gap-2 mb-2">
+          <h2 class="text-sm font-semibold flex-1">群聊</h2>
+          <button type="button" class="wb-icon-btn" title="发起群聊" @click="createVisible = true">
+            <el-icon class="text-sm"><Plus /></el-icon>
+          </button>
+        </div>
         <el-input v-model="keyword" size="small" clearable placeholder="搜索群" class="!w-full">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
       </div>
-      <div class="flex-1 overflow-y-auto min-h-0">
+
+      <div class="wb-list-col-body">
         <button
           v-for="g in visibleGroups"
           :key="g.id"
           type="button"
-          class="list-item"
-          :class="{ 'list-item-on': g.id === groupId }"
+          class="wb-row"
+          :class="{ 'wb-row-on': g.id === groupId }"
           @click="select(g)"
         >
-          <GroupAvatar :name="g.name" :members="groupMembers[g.id]" :size="44" />
+          <GroupAvatar :name="g.name" :members="groupMembers[g.id]" :size="36" />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
               <span class="text-sm font-medium truncate">{{ g.name }}</span>
-              <span v-if="g.archived" class="text-[10px] text-ink-3 border border-line rounded px-1 shrink-0">已归档</span>
-              <span class="ml-auto text-[11px] text-ink-3 shrink-0">{{ fmtListTime(sessionOfGroup.get(g.id)?.started_at) }}</span>
+              <span v-if="g.archived" class="wb-badge shrink-0">已归档</span>
+              <span class="ml-auto text-[11px] text-ink-3 shrink-0 tabular-nums">{{ fmtListTime(sessionOfGroup.get(g.id)?.started_at) }}</span>
             </div>
-            <div class="text-xs text-ink-2 truncate mt-0.5">{{ previewOf(g) }}</div>
+            <div class="text-xs text-ink-3 truncate mt-0.5">{{ previewOf(g) }}</div>
           </div>
         </button>
-        <div v-if="!visibleGroups.length && !loading" class="px-4 py-10 text-center text-xs text-ink-3">
+        <div v-if="!visibleGroups.length && !loading" class="wb-empty">
           还没有群。点右上角「+」发起一个。
         </div>
       </div>
-      <div class="px-4 py-2 border-t border-line flex items-center justify-between text-[11px] text-ink-3">
-        <span>{{ visibleGroups.length }} 个群</span>
+
+      <div class="wb-list-col-foot flex items-center justify-between">
+        <span class="tabular-nums">{{ visibleGroups.length }} 个群</span>
         <el-checkbox v-model="showArchived" size="small" label="显示已归档" />
       </div>
     </aside>
 
-    <!-- 右侧：聊天窗口 -->
+    <!-- ============ 右侧：聊天窗口 ============ -->
     <main v-if="group" class="flex-1 flex min-w-0 min-h-0">
       <div class="flex-1 flex flex-col min-w-0 min-h-0">
-        <header class="h-[52px] shrink-0 px-5 flex items-center gap-3 bg-card border-b border-line">
+        <header class="h-header shrink-0 px-5 flex items-center gap-3 bg-card border-b border-line">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
-              <h3 class="text-sm font-bold truncate">{{ group.name }}</h3>
-              <span class="text-xs text-ink-3">{{ groupMembers[groupId]?.length || 0 }} 人</span>
-              <span v-if="groupSessionSummary?.status === 'running'" class="text-[11px] text-primary">· 总管在忙</span>
+              <h3 class="text-sm font-semibold truncate">{{ group.name }}</h3>
+              <span class="text-xs text-ink-3 tabular-nums">{{ groupMembers[groupId]?.length || 0 }} 人</span>
+              <span v-if="groupSessionSummary?.status === 'running'" class="wb-badge wb-badge-primary">总管在忙</span>
             </div>
-            <div class="text-[11px] text-ink-3 font-mono truncate" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
+            <div class="text-[11px] text-ink-3 font-mono truncate mt-0.5" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
           </div>
-          <el-button v-if="groupSessionSummary" text size="small" class="!text-ink-2" title="在会话页打开（完整思考链与监控）" @click="router.push({ path: '/session', query: { id: groupSessionSummary.id } })">会话页</el-button>
-          <el-button circle text size="small" class="!text-ink-2" title="群信息" :class="{ '!text-primary': panelOpen }" @click="panelOpen = !panelOpen">
-            <el-icon><More /></el-icon>
-          </el-button>
+          <el-button v-if="groupSessionSummary" size="small" title="在会话页打开（完整思考链与监控）" @click="router.push({ path: '/session', query: { id: groupSessionSummary.id } })">会话页</el-button>
+          <button
+            type="button"
+            class="wb-icon-btn"
+            :class="{ 'wb-icon-btn-on': panelOpen }"
+            title="群信息"
+            @click="panelOpen = !panelOpen"
+          >
+            <el-icon class="text-sm"><More /></el-icon>
+          </button>
         </header>
         <GroupChatPane
           :key="groupId"
@@ -241,11 +251,15 @@ function openTicket(id: string) {
         />
       </aside>
     </main>
+
+    <!-- 未选中群 -->
     <main v-else class="flex-1 flex items-center justify-center bg-page">
-      <div class="text-center text-ink-3">
-        <el-icon class="text-5xl"><ChatDotRound /></el-icon>
-        <div class="text-sm mt-3">{{ groups.length ? '从左侧选一个群' : '还没有群' }}</div>
-        <div class="text-xs mt-1">{{ groups.length ? '' : '点左上角「+」发起群聊，拉 Bot 进来，然后对总管说要做什么' }}</div>
+      <div class="wb-empty">
+        <el-icon class="wb-empty-icon"><ChatDotRound /></el-icon>
+        <div class="wb-empty-title">{{ groups.length ? '从左侧选一个群' : '还没有群' }}</div>
+        <div v-if="!groups.length" class="max-w-xs">
+          点左上角「+」发起群聊，拉 Bot 进来，然后对总管说要做什么
+        </div>
       </div>
     </main>
 
@@ -254,11 +268,3 @@ function openTicket(id: string) {
   </div>
 </template>
 
-<style scoped>
-.list-item {
-  display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px; text-align: left;
-  border-bottom: 1px solid color-mix(in srgb, var(--bma-border) 60%, transparent); transition: background .15s;
-}
-.list-item:hover { background: var(--bma-page); }
-.list-item-on, .list-item-on:hover { background: var(--bma-primary-soft); }
-</style>

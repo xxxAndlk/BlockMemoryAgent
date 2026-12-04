@@ -342,10 +342,10 @@ const executionBadge = computed(() => {
 
 const statusClass = computed(() => {
   const s = props.agent?.status || ''
-  if (s === 'done') return 'bg-green-50 text-green-600'
-  if (s === 'failed') return 'bg-red-50 text-red-600'
+  if (s === 'done') return 'bg-success-soft text-success'
+  if (s === 'failed') return 'bg-danger-soft text-danger'
   if (s === 'running' || s === 'active') return 'bg-primary-soft text-primary'
-  if (s === 'delivered-unverified') return 'bg-amber-50 text-amber-600'
+  if (s === 'delivered-unverified') return 'bg-warning-soft text-warning'
   return 'bg-page text-ink-3'
 })
 </script>
@@ -380,7 +380,7 @@ const statusClass = computed(() => {
                   :placeholder="placeholder"
                   class="flex-1 resize-none text-xs bg-page border border-line rounded px-2 py-1.5 text-ink placeholder:text-ink-3 focus:outline-none focus:border-primary disabled:opacity-60"
                   @keydown.enter.exact.prevent="handleSend" />
-        <button v-if="canStop" class="px-3 py-2 rounded text-xs font-bold shrink-0 flex items-center gap-1 bg-red-500 text-white hover:bg-red-600"
+        <button v-if="canStop" class="px-3 py-2 rounded text-xs font-bold shrink-0 flex items-center gap-1 bg-danger-soft0 text-white hover:bg-danger"
                 title="停止该 Agent（可选择是否连同其子 Agent）；停止后发送消息可继续"
                 @click="handleStop">
           <el-icon><VideoPause /></el-icon>

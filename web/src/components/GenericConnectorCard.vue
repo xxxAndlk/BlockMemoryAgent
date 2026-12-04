@@ -93,6 +93,6 @@ async function pollNow() {
       等待数据推送…
     </div>
 
-    <div v-if="pollError" class="text-[11px] text-red-400 break-all">刷新失败：{{ pollError }}</div>
+    <div v-if="pollError" class="text-[11px] text-danger break-all">刷新失败：{{ pollError }}</div>
   </div>
 </template>

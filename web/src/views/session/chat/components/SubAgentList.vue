@@ -24,15 +24,15 @@ interface StatusStyle {
 
 /** 状态字典：覆盖编排树全部节点状态（orchestrator.Status.String()）。 */
 const STATUS_MAP: Record<string, StatusStyle> = {
-  running: { text: '运行中', cls: 'text-blue-600 dark:text-blue-300', dot: 'bg-blue-500 animate-pulse' },
-  active: { text: '运行中', cls: 'text-blue-600 dark:text-blue-300', dot: 'bg-blue-500 animate-pulse' },
-  done: { text: '已完成', cls: 'text-green-600 dark:text-green-300', dot: 'bg-green-500' },
-  failed: { text: '失败', cls: 'text-red-600 dark:text-red-300', dot: 'bg-red-500' },
-  error: { text: '失败', cls: 'text-red-600 dark:text-red-300', dot: 'bg-red-500' },
+  running: { text: '运行中', cls: 'text-primary dark:text-primary', dot: 'bg-primary animate-pulse' },
+  active: { text: '运行中', cls: 'text-primary dark:text-primary', dot: 'bg-primary animate-pulse' },
+  done: { text: '已完成', cls: 'text-success dark:text-success', dot: 'bg-success' },
+  failed: { text: '失败', cls: 'text-danger dark:text-danger', dot: 'bg-danger-soft0' },
+  error: { text: '失败', cls: 'text-danger dark:text-danger', dot: 'bg-danger-soft0' },
   cancelled: { text: '已取消', cls: 'text-ink-3', dot: 'bg-ink-3' },
-  paused: { text: '已暂停', cls: 'text-amber-600 dark:text-amber-300', dot: 'bg-amber-500' },
+  paused: { text: '已暂停', cls: 'text-warning dark:text-warning', dot: 'bg-warning-soft0' },
   idle: { text: '空闲（热驻）', cls: 'text-ink-3', dot: 'bg-ink-3' },
-  'delivered-unverified': { text: '已交付待验证', cls: 'text-amber-600 dark:text-amber-300', dot: 'bg-amber-500' },
+  'delivered-unverified': { text: '已交付待验证', cls: 'text-warning dark:text-warning', dot: 'bg-warning-soft0' },
 }
 const UNKNOWN: StatusStyle = { text: '—', cls: 'text-ink-3', dot: 'bg-ink-3' }
 
@@ -101,8 +101,8 @@ const rows = computed(() =>
     let style: StatusStyle = node ? STATUS_MAP[node.status] || UNKNOWN : UNKNOWN
     if (node?.status === 'paused' && node.checkpoint_id) {
       style = node.continuation_decision === 'starting'
-        ? { text: 'Meta 已批准·启动中', cls: 'text-blue-600 dark:text-blue-300', dot: 'bg-blue-500 animate-pulse' }
-        : { text: '等待 Meta 决策', cls: 'text-amber-600 dark:text-amber-300', dot: 'bg-amber-500' }
+        ? { text: 'Meta 已批准·启动中', cls: 'text-primary dark:text-primary', dot: 'bg-primary animate-pulse' }
+        : { text: '等待 Meta 决策', cls: 'text-warning dark:text-warning', dot: 'bg-warning-soft0' }
     }
     // 展示名：事件带的领域名优先；旧事件回退到匹配到的实例领域名；再兜底通用标签。
     const name =
@@ -124,9 +124,9 @@ const counts = computed(() => {
 </script>
 
 <template>
-  <div v-if="items.length" class="rounded-lg border border-line bg-page my-2">
+  <div v-if="items.length" class="rounded-lg border border-line bg-card my-2">
     <div class="px-3 py-2 flex items-center gap-2 text-xs text-ink flex-wrap">
-      <el-icon class="text-blue-400"><Grid /></el-icon>
+      <el-icon class="text-primary"><Grid /></el-icon>
       <span class="font-medium">子 Agent</span>
       <span class="text-ink-2">
         共 {{ counts.total }}

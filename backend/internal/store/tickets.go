@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // ErrTicketNotFound 工单不存在（或已归档）。
@@ -367,6 +369,9 @@ type TransitionInput struct {
 	Note string
 	// Detail 额外审计载荷（可为 nil）。
 	Detail any
+	// Outbox 非空时与状态迁移**同事务**入队一条群回执（B4）。
+	// 保证不会出现"状态改了、回执丢了"或"回执说的是没发生的状态"。
+	Outbox *OutboxRow
 }
 
 // TransitionTicket 原子地落一次迁移：更新投影 + 追加审计行。
@@ -427,6 +432,11 @@ UPDATE tickets
 		ActorType: in.ActorType, ActorID: in.ActorID,
 	}, in.Note, detail); err != nil {
 		return err
+	}
+	if in.Outbox != nil {
+		if err := insertOutboxTx(ctx, tx, *in.Outbox); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("transition ticket: commit: %w", err)
@@ -540,7 +550,7 @@ SELECT id, ticket_id, owner, seq, kind, from_status, to_status, actor_type, acto
 // 并发上限（bots.max_parallel）只能在**派工那一刻**判：已开跑的工单不会因为
 // 后来新增的工单被撤回。所以计数的状态集合与 ticket.Status.IsActive 一致。
 // excludeTicketID 非空时排除该工单自己（重试/重摇时旧行仍是 assigned 的边界情形）。
-func CountActiveTicketsForBot(ctx context.Context, db *sql.DB, botID, excludeTicketID string) (int, error) {
+func CountActiveTicketsForBot(ctx context.Context, db *sql.DB, owner, botID, excludeTicketID string) (int, error) {
 	if db == nil {
 		return 0, fmt.Errorf("count active tickets: db is nil")
 	}
@@ -549,11 +559,14 @@ func CountActiveTicketsForBot(ctx context.Context, db *sql.DB, botID, excludeTic
 		return 0, nil
 	}
 	var n int
+	// owner 参与过滤（硬约定：新表都要能按 owner 隔离）。Bot id 目前全局唯一，
+	// 加上 owner 只是把多租户隔离提前到位，不改变单租户行为。
 	err := db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM tickets
 		 WHERE bot_id = $1 AND archived = FALSE
+		   AND ($2 = '' OR owner = $2)
 		   AND status IN ('assigned','running','discussing','awaiting_router')
-		   AND ($2 = '' OR id <> $2)`, botID, excludeTicketID).Scan(&n)
+		   AND ($3 = '' OR id <> $3)`, botID, strings.TrimSpace(owner), excludeTicketID).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("count active tickets for bot %s: %w", botID, err)
 	}
@@ -583,6 +596,13 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 		row.ID, row.TicketID, row.AttemptNo, row.BotID, row.AgentID, row.Status,
 		row.SeedGoal, row.SpentTokens, started)
 	if err != nil {
+		// 唯一约束按 SQLSTATE 判定，**不看错误文案**：本机 Postgres 可能装着中文
+		// locale（报「重复键违反唯一约束」），按 "duplicate key" 子串匹配会漏判，
+		// 调用方（Executor 的重复派工 fence）就会把"尝试已存在"当成普通错误。
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			return fmt.Errorf("%w: %s", ErrTicketAttemptExists, row.ID)
+		}
 		return fmt.Errorf("insert ticket attempt %s: %w", row.ID, err)
 	}
 	return nil

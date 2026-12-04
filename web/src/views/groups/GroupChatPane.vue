@@ -358,11 +358,11 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
           <!-- 用户气泡（右） -->
           <div v-if="turn.userMessage" class="flex justify-end items-start gap-2">
             <div class="bubble-mine max-w-[68%] whitespace-pre-wrap break-words text-sm">{{ turn.userMessage.message }}</div>
-            <BotAvatar name="我" :size="36" class="mt-0.5" />
+            <BotAvatar name="我" :size="32" class="mt-0.5" />
           </div>
 
           <!-- 过程（折叠）：非工单/派发的工具调用 -->
-          <details v-if="processTools(turn).length" class="ml-11">
+          <details v-if="processTools(turn).length" class="ml-[42px]">
             <summary class="cursor-pointer select-none text-xs text-ink-3 hover:text-ink-2 inline-flex items-center gap-1">
               <el-icon><ArrowRight /></el-icon>
               过程 · {{ processTools(turn).length }} 个操作
@@ -371,13 +371,13 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
               <div v-for="g in processTools(turn)" :key="g.id" class="flex gap-2">
                 <span class="font-mono text-ink-3 shrink-0">{{ g.tool }}</span>
                 <span class="truncate" :title="toolHeadline(g)">{{ toolHeadline(g) }}</span>
-                <el-icon v-if="!g.success && !g.pending" class="text-red-500"><CircleClose /></el-icon>
+                <el-icon v-if="!g.success && !g.pending" class="text-danger"><CircleClose /></el-icon>
               </div>
             </div>
           </details>
 
           <!-- 思考（折叠） -->
-          <details v-if="turn.thinkChain.length" class="ml-11">
+          <details v-if="turn.thinkChain.length" class="ml-[42px]">
             <summary class="cursor-pointer select-none text-xs text-ink-3 hover:text-ink-2 inline-flex items-center gap-1">
               <el-icon><ArrowRight /></el-icon>
               思考了 {{ turn.thinkChain.length }} 段
@@ -419,7 +419,7 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
           <!-- 发言（左）：中间正文 + 最终答复，按时间顺序 -->
           <template v-for="(n, i) in turn.narrations" :key="'n-' + i">
             <div v-if="(n.message || '').trim()" class="flex items-start gap-2.5">
-              <BotAvatar :name="speakerOf(n.agent).name" :avatar="speakerOf(n.agent).avatar" :size="36" class="mt-0.5" />
+              <BotAvatar :name="speakerOf(n.agent).name" :avatar="speakerOf(n.agent).avatar" :size="32" class="mt-0.5" />
               <div class="max-w-[72%] min-w-0">
                 <div class="text-[11px] text-ink-3 mb-1">{{ speakerOf(n.agent).name }}</div>
                 <div class="bubble md-article" v-html="renderMd(speechText(n))"></div>
@@ -428,7 +428,7 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
           </template>
 
           <div v-if="(turn.finalText || turn.finalAnswer?.message || '').trim()" class="flex items-start gap-2.5">
-            <BotAvatar :name="speakerOf(turn.finalAnswer?.agent).name" :avatar="speakerOf(turn.finalAnswer?.agent).avatar" :size="36" class="mt-0.5" />
+            <BotAvatar :name="speakerOf(turn.finalAnswer?.agent).name" :avatar="speakerOf(turn.finalAnswer?.agent).avatar" :size="32" class="mt-0.5" />
             <div class="max-w-[72%] min-w-0">
               <div class="text-[11px] text-ink-3 mb-1">{{ speakerOf(turn.finalAnswer?.agent).name }}</div>
               <div class="bubble md-article" v-html="renderMd(turn.finalText || turn.finalAnswer?.message || '')"></div>
@@ -443,7 +443,7 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
 
         <!-- 流式正文 / 正在输入 -->
         <div v-if="running" class="mt-3 flex items-start gap-2.5">
-          <BotAvatar :name="routerBot?.name || '总管'" :avatar="routerBot?.avatar" :size="36" class="mt-0.5" />
+          <BotAvatar :name="routerBot?.name || '总管'" :avatar="routerBot?.avatar" :size="32" class="mt-0.5" />
           <div class="max-w-[72%] min-w-0">
             <div class="text-[11px] text-ink-3 mb-1">{{ routerBot?.name || '总管' }}</div>
             <div v-if="liveStreaming" class="bubble md-article" v-html="liveHtml"></div>
@@ -455,7 +455,7 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
 
         <!-- 澄清卡（会话页同源：SSE awaiting_clarify 帧） -->
         <div v-if="awaitingClarify && clarify" class="mt-3 flex items-start gap-2.5">
-          <BotAvatar :name="routerBot?.name || '总管'" :avatar="routerBot?.avatar" :size="36" class="mt-0.5" />
+          <BotAvatar :name="routerBot?.name || '总管'" :avatar="routerBot?.avatar" :size="32" class="mt-0.5" />
           <div class="clarify-card">
             <div class="text-sm font-medium text-ink">
               {{ (turns[turns.length - 1]?.clarifyQuestion?.message || '').replace(/^Agent 提问[:：]\s*/, '') || clarify.detail || '请选择' }}
@@ -497,26 +497,30 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
       </div>
     </div>
 
-    <!-- 输入区 -->
-    <div class="shrink-0 border-t border-line bg-card px-4 pt-2 pb-3">
-      <textarea
-        ref="textareaRef"
-        v-model="draft"
-        class="w-full resize-none bg-transparent text-sm text-ink placeholder:text-ink-3 outline-none leading-[22px] px-0.5"
-        :style="{ height: inputRows * 22 + 12 + 'px' }"
-        placeholder="在群里说一句要做什么…（Enter 发送，Shift+Enter 换行）"
-        :disabled="awaitingClarify"
-        @keydown="onKeydown"
-      />
-      <div class="flex items-center justify-between mt-1.5">
-        <div class="text-[11px] text-ink-3 truncate">
-          <template v-if="awaitingClarify">总管在等你答复上面的提问</template>
-          <template v-else-if="running">总管正在处理，再发一句会作为补充说明注入</template>
-          <template v-else>工作目录：{{ group.work_dir || '未指定' }}</template>
-        </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <el-button v-if="running" size="small" plain class="!bg-transparent !border-line !text-ink" @click="stop">停止</el-button>
-          <el-button size="small" type="primary" :disabled="!canSend" :loading="sending" @click="send">发送<span class="opacity-70 ml-0.5">(S)</span></el-button>
+    <!-- 输入区：整块是一个输入框（细边框 + 凹陷底），底部一行提示与动作 -->
+    <div class="shrink-0 border-t border-line bg-card px-4 py-3">
+      <div class="rounded border border-line bg-sunken focus-within:border-primary transition-colors px-3 py-2">
+        <textarea
+          ref="textareaRef"
+          v-model="draft"
+          class="w-full resize-none bg-transparent text-sm text-ink placeholder:text-ink-3 outline-none leading-[22px]"
+          :style="{ height: inputRows * 22 + 12 + 'px' }"
+          placeholder="在群里说一句要做什么…（Enter 发送，Shift+Enter 换行）"
+          :disabled="awaitingClarify"
+          @keydown="onKeydown"
+        />
+        <div class="flex items-center justify-between mt-1">
+          <div class="text-[11px] text-ink-3 truncate">
+            <template v-if="awaitingClarify">总管在等你答复上面的提问</template>
+            <template v-else-if="running">总管正在处理，再发一句会作为补充说明注入</template>
+            <template v-else>工作目录：<span class="font-mono">{{ group.work_dir || '未指定' }}</span></template>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <el-button v-if="running" size="small" @click="stop">停止</el-button>
+            <el-button size="small" type="primary" :disabled="!canSend" :loading="sending" @click="send">
+              发送<el-icon class="ml-1"><Promotion /></el-icon>
+            </el-button>
+          </div>
         </div>
       </div>
     </div>
@@ -524,86 +528,96 @@ watch(() => props.sessionSummary?.id, () => { void nextTick(scrollToBottom) })
 </template>
 
 <style scoped>
+/* 消息区滚动：流式追加时不要锚定到旧位置 */
 .chat-scroll { overflow-anchor: none; scroll-behavior: auto; }
+
+/* 气泡：1px 细边框 + 无阴影 + 8px 圆角；「我的」用强调色实底 */
 .bubble {
   background: var(--bma-card);
   border: 1px solid var(--bma-border);
-  border-radius: 10px;
+  border-radius: var(--bma-radius);
   padding: 8px 12px;
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.65;
   color: var(--bma-text);
-  box-shadow: var(--bma-card-shadow);
   word-break: break-word;
 }
 .bubble-mine {
   background: var(--bma-primary);
   color: #fff;
-  border-radius: 10px;
+  border-radius: var(--bma-radius);
   padding: 8px 12px;
-  line-height: 1.6;
-  box-shadow: var(--bma-card-shadow);
+  font-size: 13.5px;
+  line-height: 1.65;
 }
 .bubble :deep(p) { margin: 0.4em 0; }
 .bubble :deep(p:first-child) { margin-top: 0; }
 .bubble :deep(p:last-child) { margin-bottom: 0; }
-.bubble :deep(pre) { margin: 0.5em 0; padding: 8px 10px; border-radius: 8px; background: var(--bma-page); border: 1px solid var(--bma-border); font-size: 12px; overflow-x: auto; }
+.bubble :deep(pre) { margin: 0.5em 0; padding: 8px 10px; border-radius: var(--bma-radius-sm); background: var(--bma-sunken); border: 1px solid var(--bma-border); font-size: 12px; overflow-x: auto; }
 .bubble :deep(code) { font-size: 12px; }
 .bubble :deep(ul), .bubble :deep(ol) { padding-left: 1.3em; }
 .bubble :deep(table) { border-collapse: collapse; font-size: 12px; margin: 0.5em 0; }
 .bubble :deep(th), .bubble :deep(td) { border: 1px solid var(--bma-border); padding: 3px 6px; }
 .bubble :deep(a) { color: var(--bma-primary); text-decoration: underline; }
-.bubble :deep(img) { max-width: 100%; border-radius: 8px; }
-.bubble.typing { padding: 6px 12px; }
+.bubble :deep(img) { max-width: 100%; border-radius: var(--bma-radius-sm); }
+
+.bubble.typing { padding: 8px 12px; }
 .typing span { display: inline-flex; gap: 3px; align-items: center; }
 .typing span::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--bma-text-3); animation: im-blink 1.2s infinite; }
 @keyframes im-blink { 0%, 80%, 100% { opacity: .2 } 40% { opacity: 1 } }
 :deep(.live-cursor) { color: var(--bma-primary); animation: im-blink 1s infinite; }
+
+/* 系统行：纯文字 + 极浅底，不抢消息的注意力 */
 .sys-chip {
   display: inline-block;
   max-width: 80%;
-  font-size: 12px;
-  color: var(--bma-text-2);
-  background: color-mix(in srgb, var(--bma-text-3) 14%, transparent);
-  border-radius: 999px;
-  padding: 2px 10px;
+  font-size: 11.5px;
+  color: var(--bma-text-3);
+  background: var(--bma-sunken);
+  border-radius: var(--bma-radius-sm);
+  padding: 2px 8px;
   text-align: center;
-  line-height: 1.6;
+  line-height: 1.7;
 }
-.sys-chip-error { color: var(--bma-danger); background: color-mix(in srgb, var(--bma-danger) 12%, transparent); }
+.sys-chip-error { color: var(--bma-danger); background: var(--bma-danger-soft); }
+
+/* 工单卡：左侧 2px 状态指示条代替整块阴影；可点开详情 */
 .ticket-card {
   width: min(440px, 90%);
   background: var(--bma-card);
   border: 1px solid var(--bma-border);
-  border-left: 3px solid var(--bma-text-3);
-  border-radius: 10px;
+  border-left: 2px solid var(--bma-border-strong);
+  border-radius: var(--bma-radius);
   padding: 10px 12px;
-  box-shadow: var(--bma-card-shadow);
-  transition: box-shadow .15s, border-color .15s;
+  transition: border-color .12s, background-color .12s;
 }
 .ticket-card-live { border-left-color: var(--bma-primary); }
-.ticket-card:hover { box-shadow: 0 4px 14px rgba(16, 24, 40, .10); border-color: var(--bma-primary); }
+.ticket-card:hover { border-color: var(--bma-primary); background: var(--bma-hover); }
+
+/* 澄清卡 */
 .clarify-card {
   flex: 1;
   max-width: 72%;
   background: var(--bma-card);
   border: 1px solid var(--bma-border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  box-shadow: var(--bma-card-shadow);
+  border-radius: var(--bma-radius);
+  padding: 12px;
 }
+
+/* 澄清选项：与全局 .wb-chip 同一套语言 */
 .opt {
   border: 1px solid var(--bma-border);
-  background: var(--bma-page);
-  color: var(--bma-text);
+  background: var(--bma-card);
+  color: var(--bma-text-2);
   border-radius: 999px;
   padding: 4px 12px;
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
-  transition: all .15s;
+  transition: border-color .12s, background-color .12s, color .12s;
 }
-.opt:hover { border-color: var(--bma-primary); }
-.opt-on { border-color: var(--bma-primary); background: var(--bma-primary-soft); color: var(--bma-primary); }
+.opt:hover { border-color: var(--bma-border-strong); color: var(--bma-text); }
+.opt-on, .opt-on:hover { border-color: var(--bma-primary); background: var(--bma-primary-soft); color: var(--bma-primary); }
+
 summary::-webkit-details-marker { display: none; }
 details[open] > summary .el-icon { transform: rotate(90deg); }
 summary .el-icon { transition: transform .15s; }

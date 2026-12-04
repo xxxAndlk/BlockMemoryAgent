@@ -59,19 +59,19 @@ function edgePath(e: LayoutEdge): string {
 // 状态点配色对齐看板/树图口径：done 绿、running 黄脉冲、failed 红、
 // cancelled/paused 灰、已交付未验证橙；child_wait（等下级返回）用蓝脉冲区分。
 function dotClass(n: LayoutNode): string {
-  if (isChildWaiting(n)) return 'bg-blue-400 animate-pulse'
+  if (isChildWaiting(n)) return 'bg-primary animate-pulse'
   switch (n.status) {
     case 'done':
-      return 'bg-green-500'
+      return 'bg-success'
     case 'active':
     case 'running':
-      return 'bg-yellow-400 animate-pulse'
+      return 'bg-warning animate-pulse'
     case 'failed':
-      return 'bg-red-500'
+      return 'bg-danger-soft0'
     case 'delivered-unverified':
-      return 'bg-orange-400'
+      return 'bg-warning'
     default:
-      return 'bg-gray-400'
+      return 'bg-muted'
   }
 }
 

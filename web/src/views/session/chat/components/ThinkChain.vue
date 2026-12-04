@@ -52,11 +52,11 @@ function asText(s: string | undefined): string {
   <!-- 简洁模式下 prompt/token_usage 这类调试事件会被折叠掉；若一段思考里**只剩**这类
        事件，面板会渲染成"思考链路 0 步（已折叠 +1）"的空壳（2026-09-12 用户实证），
        既没内容又让人以为出了 bug——没有可视步骤就不出这块。 -->
-  <div v-if="visible.length" class="rounded-lg border border-line bg-page my-2">
+  <div v-if="visible.length" class="rounded-lg border border-line bg-card my-2">
     <button class="w-full text-left px-3 py-2 flex items-center justify-between hover:bg-card transition-colors"
             @click="collapsed = !collapsed">
       <span class="flex items-center gap-2 text-xs text-ink">
-        <el-icon class="text-blue-400"><ChatLineRound /></el-icon>
+        <el-icon class="text-primary"><ChatLineRound /></el-icon>
         <span class="font-medium">思考链路</span>
         <span class="text-ink-2">{{ visible.length }} 步</span>
         <span v-if="!verbose && hiddenCount > 0" class="text-ink-2">（已折叠 +{{ hiddenCount }}）</span>
@@ -92,19 +92,19 @@ function asText(s: string | undefined): string {
             <div v-if="expanded.has(i)" class="mt-2 space-y-1.5 pl-2 border-l-2 border-line">
               <div v-if="ev.prompt">
                 <div class="text-[10px] text-ink-2 mb-0.5">Prompt 摘要</div>
-                <pre class="bg-page p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.prompt }}</pre>
+                <pre class="bg-sunken p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.prompt }}</pre>
               </div>
               <div v-if="ev.detail_json">
                 <div class="text-[10px] text-ink-2 mb-0.5">结构化详情</div>
-                <pre class="bg-page p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.detail_json }}</pre>
+                <pre class="bg-sunken p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.detail_json }}</pre>
               </div>
               <div v-if="ev.tool_output">
                 <div class="text-[10px] text-ink-2 mb-0.5">工具输出</div>
-                <pre class="bg-page p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.tool_output }}</pre>
+                <pre class="bg-sunken p-2 rounded text-[11px] text-ink-2 whitespace-pre-wrap font-mono">{{ ev.tool_output }}</pre>
               </div>
               <div v-if="ev.tool_error">
                 <div class="text-[10px] text-ink-2 mb-0.5">错误</div>
-                <pre class="bg-page p-2 rounded text-[11px] text-red-400 whitespace-pre-wrap font-mono">{{ ev.tool_error }}</pre>
+                <pre class="bg-sunken p-2 rounded text-[11px] text-danger whitespace-pre-wrap font-mono">{{ ev.tool_error }}</pre>
               </div>
               <div v-if="ev.input_tokens || ev.output_tokens" class="text-[10px] text-ink-2">
                 Token: in={{ formatTokens(ev.input_tokens) }} · out={{ formatTokens(ev.output_tokens) }}

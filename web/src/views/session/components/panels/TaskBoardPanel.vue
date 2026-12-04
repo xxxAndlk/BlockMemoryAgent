@@ -34,17 +34,17 @@ const shownMilestones = computed(() =>
 )
 
 const statusLegend = [
-  { icon: CircleCheck, cls: 'text-green-500', label: '完成' },
-  { icon: Loading, cls: 'text-yellow-500', label: '运行中' },
+  { icon: CircleCheck, cls: 'text-success', label: '完成' },
+  { icon: Loading, cls: 'text-warning', label: '运行中' },
   { icon: Lock, cls: 'text-ink-2', label: '等待/阻塞' },
 ]
 
 /** 里程碑圆点配色：user=主色 / dispatch=蓝 / done=绿 / failed=红。 */
 function milestoneDot(kind: string): string {
   if (kind === 'user') return 'bg-primary'
-  if (kind === 'dispatch') return 'bg-blue-500'
-  if (kind === 'done') return 'bg-green-500'
-  return 'bg-red-500'
+  if (kind === 'dispatch') return 'bg-primary'
+  if (kind === 'done') return 'bg-success'
+  return 'bg-danger-soft0'
 }
 
 function fmtTime(iso?: string): string {
@@ -88,10 +88,10 @@ function fmtTime(iso?: string): string {
         <div v-for="(t, i) in tasks" :key="i"
              class="flex items-center gap-2 p-1.5 bg-page rounded border border-line">
           <span class="w-4 text-right text-ink-3 font-mono shrink-0">{{ i + 1 }}.</span>
-          <el-icon v-if="t.status === 'done'" class="text-green-500 text-sm shrink-0"><CircleCheck /></el-icon>
-          <el-icon v-else-if="t.status === 'running' || t.status === 'in_progress'" class="text-yellow-500 text-sm shrink-0"><Loading /></el-icon>
-          <el-icon v-else-if="t.status === 'delivered-unverified'" class="text-yellow-500 text-sm shrink-0"><WarningFilled /></el-icon>
-          <el-icon v-else-if="t.status === 'failed'" class="text-red-500 text-sm shrink-0"><CircleClose /></el-icon>
+          <el-icon v-if="t.status === 'done'" class="text-success text-sm shrink-0"><CircleCheck /></el-icon>
+          <el-icon v-else-if="t.status === 'running' || t.status === 'in_progress'" class="text-warning text-sm shrink-0"><Loading /></el-icon>
+          <el-icon v-else-if="t.status === 'delivered-unverified'" class="text-warning text-sm shrink-0"><WarningFilled /></el-icon>
+          <el-icon v-else-if="t.status === 'failed'" class="text-danger text-sm shrink-0"><CircleClose /></el-icon>
           <el-icon v-else-if="t.status === 'blocked'" class="text-ink-2 text-sm shrink-0"><Lock /></el-icon>
           <el-icon v-else class="text-ink-3 text-sm shrink-0"><CirclePlus /></el-icon>
           <span class="text-ink truncate flex-1" :class="t.status === 'done' ? 'opacity-60' : ''">{{ t.title || t.name }}</span>

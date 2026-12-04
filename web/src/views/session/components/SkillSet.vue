@@ -22,7 +22,7 @@
             <div class="flex justify-between items-start">
               <div>
                 <div class="font-bold text-sm text-ink">{{ skill.name }}</div>
-                <div class="text-xs text-ink-2 mt-1">Tool: <span class="text-blue-400">{{ skill.tool_ref }}</span></div>
+                <div class="text-xs text-ink-2 mt-1">Tool: <span class="text-primary">{{ skill.tool_ref }}</span></div>
                 <div class="text-xs text-ink-2 mt-1">Cost: {{ skill.cost }}</div>
               </div>
             </div>
@@ -54,7 +54,7 @@
         <div v-else class="grid grid-cols-3 gap-4">
           <div v-for="skill in availableSkills" :key="skill.skill_id" class="p-4 bg-page rounded border border-line hover:border-primary transition-colors flex flex-col">
             <div class="font-bold text-sm text-ink mb-1">{{ skill.name }}</div>
-            <div class="text-xs text-ink-2 mb-1">Tool: <span class="text-blue-400">{{ skill.tool_ref }}</span></div>
+            <div class="text-xs text-ink-2 mb-1">Tool: <span class="text-primary">{{ skill.tool_ref }}</span></div>
             <div class="text-xs text-ink-2 mb-4">Cost: {{ skill.cost }}</div>
 
             <div class="mt-auto">

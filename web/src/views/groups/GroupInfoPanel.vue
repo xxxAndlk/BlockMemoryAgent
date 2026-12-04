@@ -134,21 +134,27 @@ async function archive() {
 
 <template>
   <div class="h-full flex flex-col text-ink">
-    <div class="px-4 pt-4 pb-3 border-b border-line">
-      <div class="flex items-center gap-1.5">
-        <h3 class="text-sm font-bold truncate">{{ group.name }}</h3>
-        <button type="button" class="text-[11px] text-ink-3 hover:text-primary shrink-0" title="改群名" @click="rename">改名</button>
-        <button type="button" class="text-[11px] text-ink-3 hover:text-primary shrink-0 disabled:opacity-50" title="让模型按群里的需求重新取名" :disabled="naming" @click="autoName">{{ naming ? '取名中…' : '重新取名' }}</button>
+    <div class="px-4 py-3 border-b border-line">
+      <div class="flex items-center gap-2">
+        <h3 class="text-sm font-semibold truncate flex-1">{{ group.name }}</h3>
+        <button type="button" class="wb-icon-btn !w-auto px-1.5 text-xs" title="改群名" @click="rename">改名</button>
+        <button type="button" class="wb-icon-btn !w-auto px-1.5 text-xs disabled:opacity-50" title="让模型按群里的需求重新取名" :disabled="naming" @click="autoName">{{ naming ? '取名中…' : '重新取名' }}</button>
       </div>
       <p class="text-xs text-ink-2 mt-1 leading-relaxed">{{ group.description || '暂无群说明' }}</p>
       <div class="mt-2 text-[11px] text-ink-3 font-mono break-all" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
     </div>
 
-    <div class="px-4 pt-3 flex items-center gap-1 text-xs">
-      <button type="button" class="tab" :class="{ 'tab-on': tab === 'members' }" @click="tab = 'members'">成员 {{ memberBots.length }}</button>
-      <button type="button" class="tab" :class="{ 'tab-on': tab === 'tickets' }" @click="tab = 'tickets'">
-        工单 {{ tickets.length }}<span v-if="humanCount" class="ml-1 badge">{{ humanCount }}</span>
-      </button>
+    <!-- 分段器：成员 / 工单 -->
+    <div class="px-4 pt-3">
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'members' }" @click="tab = 'members'">
+          成员<span class="wb-seg-count">{{ memberBots.length }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'tickets' }" @click="tab = 'tickets'">
+          工单<span class="wb-seg-count">{{ tickets.length }}</span>
+          <span v-if="humanCount" class="wb-badge wb-badge-warning !h-4 !px-1 ml-1">{{ humanCount }}</span>
+        </button>
+      </div>
     </div>
 
     <!-- 成员 -->
@@ -156,7 +162,7 @@ async function archive() {
       <div class="grid grid-cols-4 gap-y-3 gap-x-1">
         <div v-for="b in memberBots" :key="b.id" class="flex flex-col items-center gap-1 group/member">
           <div class="relative">
-            <BotAvatar :name="b.name" :avatar="b.avatar" :size="44" />
+            <BotAvatar :name="b.name" :avatar="b.avatar" :size="40" />
             <button
               type="button"
               class="kick"
@@ -165,7 +171,7 @@ async function archive() {
             >−</button>
           </div>
           <div class="text-[11px] text-ink truncate w-full text-center" :title="b.name">{{ b.name }}</div>
-          <div v-if="group.router_bot_id === b.id" class="text-[10px] text-primary -mt-1">总管</div>
+          <div v-if="group.router_bot_id === b.id" class="wb-badge wb-badge-primary !h-4 -mt-1">总管</div>
         </div>
         <div class="flex flex-col items-center gap-1">
           <el-popover placement="bottom" width="240" trigger="click">
@@ -182,8 +188,8 @@ async function archive() {
         </div>
       </div>
 
-      <div class="mt-4">
-        <div class="text-xs text-ink-2 mb-1.5">群总管</div>
+      <div class="mt-5">
+        <div class="wb-section-title">群总管</div>
         <el-select v-model="routerId" size="small" filterable class="!w-full" placeholder="默认使用系统总管" clearable>
           <el-option v-for="b in memberBots" :key="b.id" :value="b.id" :label="b.name" />
         </el-select>
@@ -193,12 +199,17 @@ async function archive() {
         </div>
       </div>
 
-      <div class="mt-4">
-        <div class="text-xs text-ink-2 mb-1.5">成员简介</div>
-        <div class="space-y-1.5">
-          <div v-for="b in memberBots" :key="'d-' + b.id" class="flex items-start gap-2 text-xs cursor-pointer rounded px-1 py-0.5 hover:bg-page" @click="emit('manage-bot', b)">
-            <BotAvatar :name="b.name" :avatar="b.avatar" :size="18" class="mt-0.5" />
-            <div class="min-w-0">
+      <div class="mt-5">
+        <div class="wb-section-title">成员简介</div>
+        <div>
+          <div
+            v-for="b in memberBots"
+            :key="'d-' + b.id"
+            class="wb-row !px-1.5 !py-1.5 rounded-sm cursor-pointer"
+            @click="emit('manage-bot', b)"
+          >
+            <BotAvatar :name="b.name" :avatar="b.avatar" :size="18" class="shrink-0" />
+            <div class="min-w-0 text-xs truncate">
               <span class="font-medium">{{ b.name }}</span>
               <span class="text-ink-3"> · {{ b.description || '（无介绍）' }}</span>
             </div>
@@ -209,48 +220,44 @@ async function archive() {
 
     <!-- 工单 -->
     <div v-else class="flex-1 overflow-y-auto px-4 py-3">
-      <div class="flex items-center gap-1 text-[11px] mb-2 flex-wrap">
-        <button v-for="f in (['all', 'human', 'running', 'closed'] as const)" :key="f" type="button" class="chip" :class="{ 'chip-on': ticketFilter === f }" @click="ticketFilter = f">
+      <div class="flex items-center gap-1 mb-2 flex-wrap">
+        <button v-for="f in (['all', 'human', 'running', 'closed'] as const)" :key="f" type="button" class="wb-chip" :class="{ 'wb-chip-on': ticketFilter === f }" @click="ticketFilter = f">
           {{ f === 'all' ? `全部 ${tickets.length}` : f === 'human' ? `待处理 ${humanCount}` : f === 'running' ? `在跑 ${runningCount}` : '已结束' }}
         </button>
       </div>
-      <div v-if="!shownTickets.length" class="text-xs text-ink-3 py-6 text-center">还没有工单</div>
+      <div v-if="!shownTickets.length" class="wb-empty">还没有工单</div>
       <button
         v-for="t in shownTickets"
         :key="t.id"
         type="button"
-        class="w-full text-left rounded-lg border border-line bg-page px-3 py-2 mb-2 hover:border-primary transition-colors"
+        class="w-full text-left wb-panel px-3 py-2 mb-2 hover:border-primary transition-colors"
         @click="emit('open-ticket', t.id)"
       >
         <div class="flex items-center gap-2">
-          <el-tag size="small" round effect="light" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
-          <span class="text-[11px] text-ink-3 ml-auto">{{ new Date(t.created_at).toLocaleDateString() }}</span>
+          <el-tag size="small" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
+          <span class="text-[11px] text-ink-3 ml-auto tabular-nums">{{ new Date(t.created_at).toLocaleDateString() }}</span>
         </div>
         <div class="text-xs font-medium mt-1 truncate">{{ t.title }}</div>
       </button>
     </div>
 
-    <div class="px-4 py-3 border-t border-line flex items-center justify-between">
-      <el-button text size="small" type="danger" @click="archive">归档群</el-button>
+    <div class="px-4 py-2.5 border-t border-line flex items-center justify-between">
+      <el-button size="small" type="danger" plain @click="archive">归档群</el-button>
     </div>
   </div>
 </template>
 
 <style scoped>
-.tab { padding: 4px 8px; border-radius: 6px; color: var(--bma-text-2); }
-.tab-on { background: var(--bma-primary-soft); color: var(--bma-primary); font-weight: 500; }
-.badge { display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--bma-warning); color: #fff; font-size: 10px; line-height: 16px; text-align: center; }
 .kick {
   position: absolute; top: -4px; right: -4px; width: 18px; height: 18px; border-radius: 50%;
   background: var(--bma-danger); color: #fff; font-size: 13px; line-height: 16px; text-align: center;
-  border: 2px solid var(--bma-card); opacity: 0; transition: opacity .15s; cursor: pointer;
+  border: 2px solid var(--bma-card); opacity: 0; transition: opacity .12s; cursor: pointer;
 }
 .group\/member:hover .kick { opacity: 1; }
 .add-tile {
-  width: 44px; height: 44px; border-radius: 10px; border: 1px dashed var(--bma-text-3);
+  width: 40px; height: 40px; border-radius: var(--bma-radius); border: 1px dashed var(--bma-border-strong);
   color: var(--bma-text-3); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  transition: border-color .12s, color .12s;
 }
 .add-tile:hover { border-color: var(--bma-primary); color: var(--bma-primary); }
-.chip { padding: 2px 8px; border-radius: 999px; color: var(--bma-text-2); }
-.chip-on { background: var(--bma-primary-soft); color: var(--bma-primary); }
 </style>
