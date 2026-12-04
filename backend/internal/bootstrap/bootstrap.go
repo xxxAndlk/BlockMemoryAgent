@@ -1696,6 +1696,10 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		// 验收/退回/取消的 HTTP 入口：翻译成与群里一模一样的控制命令，交同一个
 		// Gate 执行器——HTTP 层不直接改状态（否则绕过状态机、审计与并发闸）。
 		if ticketHandler != nil {
+			// 线程内发言（D1）：与群内 @Bot 走同一条投递实现（装配层已接好）。
+			ticketHandler.ThreadMessage = func(ctx context.Context, ticketID, content string) (bool, string, error) {
+				return agentSvc.PostTicketThread(ctx, ticketID, content)
+			}
 			ticketHandler.Command = func(ctx context.Context, ticketID, command, note string) (string, error) {
 				text := "/" + command
 				if ticketID != "" {

@@ -225,3 +225,62 @@ func TestTicketCommandEndpoint(t *testing.T) {
 		t.Errorf("note 应为空，got %q", gotNote)
 	}
 }
+
+// 线程内发言（D1）：POST /api/tickets/:id/thread
+//
+// 三个口径：未接线 503（不给"看起来发出去了"的假象）、空内容 400、
+// 业务拒绝（没有执行者/忙碌）409 —— 与 agents/message 的状态码同口径。
+func TestTicketThreadEndpoint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &TicketHandler{DB: &sql.DB{}, Owner: "u1"}
+	h.RegisterRoutes(r.Group("/api"))
+
+	do := func(body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/tickets/tk_1/thread", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	if w := do(map[string]any{"content": "hi"}); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未接线 code=%d，期望 503", w.Code)
+	}
+
+	var gotTicket, gotContent string
+	h.ThreadMessage = func(_ context.Context, ticketID, content string) (bool, string, error) {
+		gotTicket, gotContent = ticketID, content
+		if content == "没人在" {
+			return false, "", errors.New("工单还没有执行记录，没有可留言的 Bot")
+		}
+		return true, "s1/bot:bot_x-1", nil
+	}
+
+	if w := do(map[string]any{"content": "  "}); w.Code != http.StatusBadRequest {
+		t.Fatalf("空内容 code=%d，期望 400", w.Code)
+	}
+
+	if w := do(map[string]any{"content": "没人在"}); w.Code != http.StatusConflict {
+		t.Fatalf("业务拒绝 code=%d，期望 409", w.Code)
+	}
+
+	w := do(map[string]any{"content": " 数字不对，重数 "})
+	if w.Code != http.StatusOK {
+		t.Fatalf("code=%d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	if gotTicket != "tk_1" || gotContent != "数字不对，重数" {
+		t.Errorf("投递参数不对: ticket=%q content=%q", gotTicket, gotContent)
+	}
+	var resp struct {
+		Queued  bool   `json:"queued"`
+		AgentID string `json:"agent_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	if !resp.Queued || resp.AgentID != "s1/bot:bot_x-1" {
+		t.Errorf("响应应说明 queued 与目标 agent，got %+v", resp)
+	}
+}

@@ -114,6 +114,25 @@ export function commandTicket(
   return fetchJson(`/tickets/${id}/command`, { method: 'POST', body: JSON.stringify({ command, note: note || '' }) })
 }
 
+/** 线程面（D1）：最近一次执行者可投递的 agent id（空 = 还没跑过）。 */
+export interface TicketThread {
+  agent_id: string
+  directable: boolean
+}
+
+/**
+ * 线程内发言（D1）：给这张单的执行 Bot 留一句话。
+ *
+ * 后端语义不在前端猜测：运行中 → 邮箱注入（下一轮生效，queued=true）；
+ * 终态 → 同 ID 复活重跑；没有执行者 → 409。
+ */
+export function postTicketThread(
+  id: string,
+  content: string,
+): Promise<{ queued: boolean; agent_id: string }> {
+  return fetchJson(`/tickets/${id}/thread`, { method: 'POST', body: JSON.stringify({ content }) })
+}
+
 export function getTicket(
   id: string,
   afterSeq = 0,
@@ -121,6 +140,7 @@ export function getTicket(
   ticket: TicketRow
   events: TicketEventRow[]
   attempts: TicketAttemptRow[]
+  thread?: TicketThread
   events_error?: string
   attempts_error?: string
 }> {

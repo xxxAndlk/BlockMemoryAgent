@@ -154,3 +154,60 @@ func TestAppendTicketStatusEvent(t *testing.T) {
 		t.Error("目标会话不存在应报错")
 	}
 }
+
+// `@Bot` 寻址（D2）：群会话里以 @ 开头的消息交给寻址器，不进模型；普通会话不拦。
+func TestBotMentionInterceptedForGroupSession(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	var gotGroup, gotText string
+	svc.SetBotMentionHandler(func(_ context.Context, _ string, groupID, text string) (bool, string, error) {
+		gotGroup, gotText = groupID, text
+		return true, "已转给 测试助手（工单 tk_x…）：它正在跑，消息已进邮箱，下一轮生效", nil
+	})
+	sess := svc.store.createSession("群会话", "")
+	svc.store.mu.Lock()
+	sess.groupID = "g1"
+	svc.store.mu.Unlock()
+
+	if err := svc.sendMessage(context.Background(), sess.ID, "@测试助手 数字不对，重数"); err != nil {
+		t.Fatalf("sendMessage: %v", err)
+	}
+	if gotGroup != "g1" || gotText != "@测试助手 数字不对，重数" {
+		t.Fatalf("@ 消息没交到寻址器: group=%q text=%q", gotGroup, gotText)
+	}
+	svc.store.mu.RLock()
+	var sawReply bool
+	for _, ev := range sess.Events {
+		if ev.Type == eventkind.System && strings.Contains(ev.Message, "已转给") {
+			sawReply = true
+		}
+	}
+	svc.store.mu.RUnlock()
+	if !sawReply {
+		t.Error("投递结果应作为 System 事件落进事件流（用户在群里要看得见）")
+	}
+
+	// 寻址器认为不是 @ 寻址（handled=false）→ 落回正常对话
+	svc.SetBotMentionHandler(func(context.Context, string, string, string) (bool, string, error) {
+		return false, "", nil
+	})
+	if err := svc.sendMessage(context.Background(), sess.ID, "@2024 年总结"); err != nil {
+		t.Fatalf("未命中时应正常继续: %v", err)
+	}
+}
+
+// 普通会话的 @ 不拦截：那是发言里的普通字符（提及某人/文件名）。
+func TestBotMentionIgnoredForPlainSession(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	called := false
+	svc.SetBotMentionHandler(func(context.Context, string, string, string) (bool, string, error) {
+		called = true
+		return true, "", nil
+	})
+	sess := svc.store.createSession("普通会话", "")
+	if err := svc.sendMessage(context.Background(), sess.ID, "@某人 看下"); err != nil {
+		t.Fatalf("sendMessage: %v", err)
+	}
+	if called {
+		t.Error("普通会话不应走 @ 寻址拦截")
+	}
+}

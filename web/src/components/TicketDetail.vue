@@ -3,7 +3,7 @@
 // 群页（右侧信息栏 / 抽屉）与工单页（右栏）共用——一份详情逻辑只维护一处。
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { commandTicket, getTicket, type TicketRow, type TicketEventRow, type TicketAttemptRow } from '@/api/tickets'
+import { commandTicket, getTicket, postTicketThread, type TicketRow, type TicketEventRow, type TicketAttemptRow, type TicketThread } from '@/api/tickets'
 import { ticketStatusMeta, formatTokens } from '@/utils/ticket'
 import BotAvatar from '@/components/BotAvatar.vue'
 
@@ -18,6 +18,7 @@ const emit = defineEmits<{ (e: 'changed'): void }>()
 const ticket = ref<TicketRow | null>(null)
 const events = ref<TicketEventRow[]>([])
 const attempts = ref<TicketAttemptRow[]>([])
+const thread = ref<TicketThread>({ agent_id: '', directable: false })
 const loading = ref(false)
 const error = ref('')
 const warn = ref('')
@@ -35,6 +36,7 @@ async function load() {
     ticket.value = res.ticket
     events.value = res.events || []
     attempts.value = res.attempts || []
+    thread.value = res.thread || { agent_id: '', directable: false }
     if (res.events_error || res.attempts_error) warn.value = res.events_error || res.attempts_error || ''
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -86,6 +88,27 @@ async function act(command: 'accept' | 'return' | 'cancel') {
     ElMessage.error(e instanceof Error ? e.message : String(e))
   } finally {
     acting.value = false
+  }
+}
+
+// 线程内发言（D1）：投给这张单最近一次的执行 Bot。
+// 运行中后端会直接进邮箱（下一轮生效）；已终态会复活它重跑一遍。
+const threadText = ref('')
+const sendingThread = ref(false)
+async function sendThread() {
+  const content = threadText.value.trim()
+  if (!content || !ticket.value || sendingThread.value) return
+  sendingThread.value = true
+  try {
+    const res = await postTicketThread(ticket.value.id, content)
+    ElMessage.success(res.queued ? '它正在跑，消息已进邮箱（下一轮生效）' : 'Bot 已复活重跑')
+    threadText.value = ''
+    await load()
+    emit('changed')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    sendingThread.value = false
   }
 }
 
@@ -185,6 +208,24 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
       <section v-if="ticket.last_error" class="wb-section">
         <div class="wb-section-title !text-danger">最近错误</div>
         <div class="whitespace-pre-wrap break-words rounded border border-line bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger">{{ ticket.last_error }}</div>
+      </section>
+
+      <section class="wb-section mt-5">
+        <div class="wb-section-title">给执行 Bot 留言</div>
+        <div v-if="!thread.directable" class="text-xs text-ink-3">这张单还没有执行记录，没有可留言的 Bot。</div>
+        <template v-else>
+          <div class="text-[11px] text-ink-3 mb-1.5 font-mono truncate" :title="thread.agent_id">执行者 {{ thread.agent_id }}</div>
+          <textarea
+            v-model="threadText"
+            rows="2"
+            class="w-full rounded border border-line bg-card px-2.5 py-1.5 text-xs leading-relaxed resize-y focus:outline-none focus:border-primary"
+            placeholder="例如：数字不对，重数一遍；或补充一条要求（它正在跑就会在下一轮生效）"
+            @keydown.enter.exact.prevent="sendThread"
+          />
+          <div class="mt-1.5 flex justify-end">
+            <el-button size="small" type="primary" :loading="sendingThread" :disabled="!threadText.trim()" @click="sendThread">发出</el-button>
+          </div>
+        </template>
       </section>
 
       <section class="wb-section mt-5">

@@ -13,7 +13,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 	"log"
 	"strings"
 
@@ -235,6 +237,83 @@ func wireSuperagentRuntime(
 		if err := svc.AppendTicketStatusEvent(ctx, sessionID, text, string(detail)); err != nil {
 			log.Printf("[bootstrap] ticket status event: ticket=%s err=%v", ev.TicketID, err)
 		}
+	})
+
+	// 3.6) 线程面（D1/D2，2026-12-05）：把"给某张单的执行 Bot 留言"收成一条路径。
+	//      运行中 → 邮箱注入（下一轮生效）；终态 → 同 ID 复活重跑（种子带这条消息）；
+	//      没执行者 → 明确报错（从没跑过/已被淘汰，没有可投递对象）。
+	threadMessage := func(ctx context.Context, ticketID, content string) (bool, string, error) {
+		tk, err := w.Core.Get(ctx, ticketID)
+		if err != nil {
+			return false, "", err
+		}
+		agentID, err := store.LastAttemptAgent(ctx, db, ticketID)
+		if err != nil {
+			return false, "", err
+		}
+		if agentID == "" {
+			// 竞态窗口：工单已经 running，但 dispatch 还没返回、agent_id 还没回填
+			// （Executor 的顺序是 建 attempt → 推 running → 派发 → 绑 agent）。此时
+			// 一秒钟之内就能绑上，等一小段比直接报"没有执行记录"诚实得多。
+			attempts, _ := store.ListTicketAttempts(ctx, db, ticketID)
+			if len(attempts) == 0 {
+				return false, "", fmt.Errorf("工单 %s 还没有执行记录（先用 assign_ticket 派工）", ticketID)
+			}
+			for i := 0; i < 15 && agentID == ""; i++ {
+				select {
+				case <-ctx.Done():
+				case <-time.After(200 * time.Millisecond):
+				}
+				agentID, _ = store.LastAttemptAgent(ctx, db, ticketID)
+			}
+			if agentID == "" {
+				return false, "", fmt.Errorf("工单 %s 的执行 Bot 还在拉起（尝试已建但执行者未就位），稍后再试", ticketID)
+			}
+		}
+		queued, merr := svc.MessageAgent(ctx, tk.SessionID, agentID, content)
+		if merr != nil {
+			return false, agentID, merr
+		}
+		return queued, agentID, nil
+	}
+	svc.SetTicketThreadPoster(threadMessage)
+
+	// 3.7) `@Bot` 寻址（D2）：群消息以 @ 开头时按群成员名解析 → 找它的在办单 →
+	//      投进那张单的线程。解析失败把候选名单回给用户（绝不猜人）。
+	svc.SetBotMentionHandler(func(ctx context.Context, _ string, groupID, text string) (bool, string, error) {
+		res, err := superagent.ResolveMention(ctx, w.Core, owner, groupID, text)
+		if res == nil && err == nil {
+			return false, "", nil // 不像 @ 寻址：落回正常对话
+		}
+		if errors.Is(err, superagent.ErrBotNotInGroup) {
+			names := strings.Join(res.Candidates, "、")
+			if names == "" {
+				names = "（群里没有可用的 Bot）"
+			}
+			return true, "群里没有叫这个名字的 Bot。可用：" + names, nil
+		}
+		if err != nil {
+			return true, "寻址失败：" + err.Error(), err
+		}
+		if res.TicketID == "" {
+			return true, fmt.Sprintf("%s 现在没有在办工单（等它接了活再 @ 它）", res.BotName), nil
+		}
+		body := res.Body
+		if body == "" {
+			return true, fmt.Sprintf("%s 的工单 %s 在（%s），要说什么？", res.BotName,
+				shortTicketIDForWire(res.TicketID), statusLabelForWire(res.TicketStatus)), nil
+		}
+		queued, agentID, perr := threadMessage(ctx, res.TicketID, "@我（群内插话）："+body)
+		if perr != nil {
+			return true, fmt.Sprintf("转给 %s 失败：%v", res.BotName, perr), perr
+		}
+		mode := "已复活它重跑"
+		if queued {
+			mode = "它正在跑，消息已进邮箱，下一轮生效"
+		}
+		log.Printf("[superagent] mention: bot=%s ticket=%s agent=%s queued=%v", res.BotID, res.TicketID, agentID, queued)
+		return true, fmt.Sprintf("已转给 %s（工单 %s）：%s", res.BotName,
+			shortTicketIDForWire(res.TicketID), mode), nil
 	})
 
 	// 4) Worker 提问 → 工单标 waiting_human（B5 过渡；问答面属批次 D）。

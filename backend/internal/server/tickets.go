@@ -4,6 +4,8 @@
 //   - GET /api/tickets          — 列工单（?group=&bot=&session=&status=&waiting_on=&limit=）
 //   - GET /api/tickets/:id      — 读单张（附事件流与 attempt 历史）
 //   - POST /api/tickets/:id/command — 验收/退回/取消（**经 Gate 命令执行器**，见下）
+//   - POST /api/tickets/:id/thread  — 给这张单的执行 Bot 留言（D1 线程面；运行中走
+//     邮箱注入，终态走同 ID 复活重跑，全部由 agent.MessageAgent 决定）
 //
 // **为什么 GET 是只读、写口只有 command 一个**：工单状态的唯一写入口是 superagent.Core
 // （状态机 + 审计 + 并发闸）。HTTP 层直接 UPDATE 等于绕过它。command 端点自己也不改库，
@@ -42,6 +44,10 @@ type TicketHandler struct {
 	// Command 控制命令执行器（bootstrap 接 Gate.ExecuteCommand）。
 	// nil 时 command 端点 503：**不**退化成直连 SQL 的写口子。
 	Command func(ctx context.Context, ticketID, command, note string) (reply string, err error)
+
+	// ThreadMessage 线程内发言（bootstrap 接 agent.MessageAgent 的工单路由）。
+	// nil 时 thread 端点 503（读侧仍可用：尝试链在 GET /tickets/:id 里）。
+	ThreadMessage func(ctx context.Context, ticketID, content string) (queued bool, agentID string, err error)
 }
 
 // RegisterRoutes 注册 /tickets/* 路由（挂在 /api 鉴权组下）。
@@ -49,6 +55,7 @@ func (h *TicketHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/tickets", h.List)
 	rg.GET("/tickets/:id", h.Get)
 	rg.POST("/tickets/:id/command", h.CommandTicket)
+	rg.POST("/tickets/:id/thread", h.PostThreadMessage)
 }
 
 func (h *TicketHandler) guard(c *gin.Context) bool {
@@ -146,6 +153,45 @@ func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"reply": reply})
 }
 
+// PostThreadMessage POST /api/tickets/:id/thread —— 给这张单的执行 Bot 留言。
+//
+// 请求体 `{"content":"..."}`。语义完全交给 agent.MessageAgent：
+//   - Worker 还在跑 → 邮箱注入，下一轮生效（`queued=true`）；
+//   - Worker 已终态（done/unverified/failed）→ 同 ID 复活重跑，种子带上这条消息
+//     （父 Agent 会收到「复活返工」通知）；
+//   - 没有执行者（从没跑过/被淘汰）→ 409，明确告诉调用方没有可投递对象。
+//
+// 为什么不做"直接写消息表"：Worker 的上下文归 Dispatcher/Tree 管，绕过它们写
+// 一条消息既不进 LLM 的下一轮，也会在复活时被覆盖——看着"发出去了"，实际没人读。
+func (h *TicketHandler) PostThreadMessage(c *gin.Context) {
+	if !h.guard(c) {
+		return
+	}
+	if h.ThreadMessage == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "线程通道未接线"})
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体不是合法 JSON"})
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "content 不能为空"})
+		return
+	}
+	queued, agentID, err := h.ThreadMessage(c.Request.Context(), c.Param("id"), content)
+	if err != nil {
+		// 业务拒绝（工单不存在 / 没有执行者 / 忙碌）一律 409，与 agents/message 同口径。
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "agent_id": agentID})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"queued": queued, "agent_id": agentID})
+}
+
 // Get GET /api/tickets/:id —— 读单张工单 + 事件流 + attempt 历史。
 //
 // 三块一次返回：工单详情页要同时画状态时间线、attempt 时间线与结果摘要，
@@ -186,6 +232,16 @@ func (h *TicketHandler) Get(c *gin.Context) {
 	attempts, attemptErr := lstAttempts(c.Request.Context(), h.DB, row.ID)
 	// 事件/attempt 读取失败不阻断详情：状态与契约是主体，历史缺失只降级展示。
 	resp := gin.H{"ticket": row, "events": events, "attempts": attempts}
+	// 线程面（D1）：最近一次尝试的执行者是"插话"的投递目标；前端凭它去拉
+	// `/api/sessions/{sid}/agents/{aid}/messages`，不必再猜 agent id。
+	threadAgentID := ""
+	for _, a := range attempts {
+		if strings.TrimSpace(a.AgentID) != "" {
+			threadAgentID = a.AgentID
+			break
+		}
+	}
+	resp["thread"] = gin.H{"agent_id": threadAgentID, "directable": threadAgentID != ""}
 	if eventErr != nil {
 		resp["events_error"] = eventErr.Error()
 	}

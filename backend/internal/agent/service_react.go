@@ -303,6 +303,13 @@ type ReactService struct {
 	groupNoticeFn func(ctx context.Context, sessionID, text string) error
 	// ticketAskFn 工单 Worker 提问时通知工单侧（把工单标 waiting_human）。
 	ticketAskFn func(ctx context.Context, sessionID, agentID, question string)
+	// mentionFn 群会话里 `@Bot` 的寻址投递（D2）。返回 handled=true 时这条消息
+	// **不进模型**（它已经被转给某个 Bot 的工单线程），reply 回给用户。
+	mentionFn func(ctx context.Context, sessionID, groupID, text string) (handled bool, reply string, err error)
+	// threadPostFn 线程内发言（D1）：给某张工单的执行 Bot 留一句话。装配层负责
+	// "工单 → 执行者 agent_id → MessageAgent"的解析（它同时要 ticket 存储与 agent
+	// 服务，agent 包不持有工单语义）。nil 时线程端点 503。
+	threadPostFn func(ctx context.Context, ticketID, content string) (queued bool, agentID string, err error)
 }
 
 // SetGroupInfoProvider 注入群信息解析（2026-12-04，batch B1）。
@@ -325,6 +332,28 @@ func (s *ReactService) SetSupervisorBlockProvider(fn func(ctx context.Context, s
 // nil 时命令照常当普通文本进模型（老行为）。
 func (s *ReactService) SetTicketCommandHandler(fn func(ctx context.Context, sessionID, groupID, text string) (bool, string, error)) {
 	s.ticketCommandFn = fn
+}
+
+// SetBotMentionHandler 注入 `@Bot` 寻址投递（D2）。群会话里以 `@` 开头的消息由它
+// 解析、投递给对应 Bot 的工单线程（不是发消息给模型让它猜谁是谁）。nil 时 `@` 照常
+// 当普通文本进模型（老行为）。
+func (s *ReactService) SetBotMentionHandler(fn func(ctx context.Context, sessionID, groupID, text string) (bool, string, error)) {
+	s.mentionFn = fn
+}
+
+// SetTicketThreadPoster 注入线程内发言的投递实现（D1）。签名与 HTTP 端点同构：
+// 返回 queued=true 表示 Worker 正在跑、消息进了邮箱；false 表示已终态、走了复活重跑。
+func (s *ReactService) SetTicketThreadPoster(fn func(ctx context.Context, ticketID, content string) (bool, string, error)) {
+	s.threadPostFn = fn
+}
+
+// PostTicketThread 线程内发言（供 server 层的 POST /api/tickets/:id/thread 使用）。
+// 未接线返回 error（端点转 503）。
+func (s *ReactService) PostTicketThread(ctx context.Context, ticketID, content string) (bool, string, error) {
+	if s.threadPostFn == nil {
+		return false, "", fmt.Errorf("线程通道未接线")
+	}
+	return s.threadPostFn(ctx, ticketID, content)
 }
 
 // SetGroupNoticeDeliverer 注入群回执直投入口（与 superagent.Outbox.Deliver 同签名）。
@@ -5653,6 +5682,34 @@ func (s *ReactService) sendMessageFull(ctx context.Context, sessionID, content s
 				}
 				if err != nil {
 					return nil // 已把原因回给用户；不把命令错误抛成 HTTP 500
+				}
+				return nil
+			}
+		}
+	}
+
+	// `@Bot` 寻址拦截（D2，2026-12-05）：群会话里以 @ 开头的消息交给寻址器，
+	// 它按群成员名解析 → 找到那个 Bot 在本群的在办工单 → 投进线程（运行中邮箱注入，
+	// 终态复活重跑）。**不进模型**：让模型猜"用户叫的是群里哪个名字"是纯浪费。
+	// 锁纪律与上面命令拦截相同：先交还锁再调外部函数。
+	if s.mentionFn != nil && strings.TrimSpace(session.groupID) != "" {
+		txt := strings.TrimSpace(content)
+		if strings.HasPrefix(txt, "@") {
+			gid := session.groupID
+			s.store.mu.Unlock()
+			handled, reply, err := s.mentionFn(ctx, sessionID, gid, txt)
+			if !handled {
+				s.store.mu.Lock()
+				if cur := s.store.sessions[sessionID]; cur != session {
+					return ErrSessionNotFound
+				}
+			} else {
+				s.store.addEvent(session, eventkind.UserMessage, "User", content, "", "", "", "", "", true)
+				if strings.TrimSpace(reply) != "" {
+					s.store.addEvent(session, eventkind.System, "System", reply, "", "", "", "", "", true)
+				}
+				if err != nil {
+					return nil // 原因已回给用户，不当成 HTTP 500
 				}
 				return nil
 			}
