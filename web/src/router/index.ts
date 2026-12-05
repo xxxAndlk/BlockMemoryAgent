@@ -30,8 +30,9 @@ const routes: Array<RouteRecordRaw> = [
       // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
       // 群聊页（微信群式）：/groups 未选中、/groups/:id 选中，同一页面；选中态可分享/刷新恢复。
       {
-        // 总管直聊入口：/supervisor 是 /groups 的别名（页面同一个），
-        // 让"我要找总管"这件事在地址栏里也说得出口。
+        // 存量地址别名（S7）：/supervisor 是群聊时代的总管入口名。
+        // 现在「总管」改叫「路由」，这个路径只作书签兼容——保留重定向，
+        // 不新增页面（删掉会让用户的老书签 404，代价比留一行大）。
         path: 'supervisor',
         name: 'Supervisor',
         redirect: '/groups',

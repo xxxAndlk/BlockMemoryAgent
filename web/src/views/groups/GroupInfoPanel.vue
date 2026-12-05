@@ -1,6 +1,9 @@
 <script setup lang="ts">
 // GroupInfoPanel.vue 群信息侧栏（微信群右上角「···」展开的那块）：
-// 群说明 / 目录 / 本群工单 / 成员九宫格（拉人、踢人）/ 换总管 / 归档。
+// 群说明 / 目录 / 本群工单 / 成员九宫格（拉人、踢人）/ 换路由 / 归档。
+//
+// S7 措辞对齐：群从"项目边界 + 入口"降级为"协作房间"，「总管」这个称呼
+// 在新架构里叫「路由」。字段名 router_bot_id 保留（改列名要迁移，不值当）。
 import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -109,7 +112,7 @@ async function changeRouter() {
   if (!routerId.value) return
   try {
     await setGroupRouter(props.group.id, routerId.value)
-    ElMessage.success('群总管已更换')
+    ElMessage.success('群路由已更换')
     emit('changed')
   } catch (e) {
     ElMessage.error('指定失败：' + (e instanceof Error ? e.message : String(e)))
@@ -171,7 +174,7 @@ async function archive() {
             >−</button>
           </div>
           <div class="text-[11px] text-ink truncate w-full text-center" :title="b.name">{{ b.name }}</div>
-          <div v-if="group.router_bot_id === b.id" class="wb-badge wb-badge-primary !h-4 -mt-1">总管</div>
+          <div v-if="group.router_bot_id === b.id" class="wb-badge wb-badge-primary !h-4 -mt-1">路由</div>
         </div>
         <div class="flex flex-col items-center gap-1">
           <el-popover placement="bottom" width="240" trigger="click">
@@ -189,8 +192,8 @@ async function archive() {
       </div>
 
       <div class="mt-5">
-        <div class="wb-section-title">群总管</div>
-        <el-select v-model="routerId" size="small" filterable class="!w-full" placeholder="默认使用系统总管" clearable>
+        <div class="wb-section-title">群路由</div>
+        <el-select v-model="routerId" size="small" filterable class="!w-full" placeholder="默认使用系统路由" clearable>
           <el-option v-for="b in memberBots" :key="b.id" :value="b.id" :label="b.name" />
         </el-select>
         <div class="flex items-center justify-between mt-1.5">

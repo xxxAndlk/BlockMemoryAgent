@@ -60,13 +60,6 @@ export function createGroup(req: CreateGroupRequest): Promise<CreateGroupRespons
  * 进来就能对总管说话：目录已有群就复用（reused=true，一个字段不改），没有就建一个
  * 并把启用中的 Bot 全量拉进来。workDir 省略 → 落进程默认工作目录。
  */
-export function ensureGroup(workDir?: string): Promise<{ group: BotGroup; reused: boolean; member_errors?: string[] }> {
-  return fetchJson('/groups/ensure', {
-    method: 'POST',
-    body: JSON.stringify(workDir ? { work_dir: workDir } : {}),
-  })
-}
-
 export function getGroup(id: string): Promise<{ group: BotGroup }> {
   return fetchJson(`/groups/${id}`)
 }

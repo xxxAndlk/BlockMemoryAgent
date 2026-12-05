@@ -13,7 +13,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Session, SessionSummary } from '@/types'
 import { listSessions } from '@/api/session'
-import { listGroups, ensureGroup, type BotGroup } from '@/api/groups'
+import { listGroups, type BotGroup } from '@/api/groups'
 import { listBots, type BotSpec } from '@/api/bots'
 import { listTickets, type TicketRow } from '@/api/tickets'
 import { needsHuman } from '@/utils/ticket'
@@ -160,36 +160,17 @@ watch(group, async (g) => {
 
 watch(() => route.path, () => { loadSessions() })
 
-const landing = ref(false)
-const landingError = ref('')
-
-/**
- * 落地即总管：按进程默认目录 ensure 一个群并直接进它的聊天窗口。
- *
- * 不用"列表里第一个群"——那是历史顺序，跟用户此刻想做的那件事无关。目录是唯一
- * 稳定的锚点：同一个项目永远落在同一个群（ensure 会复用），工单与产物不会被切散。
- */
-async function landOnSupervisor() {
-  landing.value = true
-  landingError.value = ''
-  try {
-    const res = await ensureGroup()
-    await loadGroups()
-    router.replace(`/groups/${res.group.id}`)
-  } catch (e) {
-    landingError.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    landing.value = false
-  }
-}
+// 群页的空态（S7，2026-12-06）：以前没有 :id 时按默认目录 **ensure** 一个群并
+// 直接进去（"落地即总管"）。新架构里路由才是入口（`/groups` 只是协作房间列表），
+// 所以不再替用户建群 —— 建群是路由在需要多 Worker 协作时的动作（create_group）。
 
 onMounted(async () => {
   await Promise.all([loadGroups(), loadBots()])
   await Promise.all([loadSessions(), loadTickets()])
   // 群头像需要成员：对列表里的群逐个补（量小，串行足够）
   for (const g of groups.value.slice(0, 30)) await loadMembersFor(g.id)
-  // 没有 :id 时按默认目录落到总管（不要求用户先建群/选群）
-  if (!groupId.value) await landOnSupervisor()
+  // **不再自动建群**（S7）：没有 :id 就停在列表页，让用户选一个房间。
+  // 路由页才是"说需求"的地方，群页是"看协作现场"的地方。
   scheduleTicketRefresh()
 })
 
@@ -293,23 +274,24 @@ function openTicket(id: string) {
       </aside>
     </main>
 
-    <!-- 落地过渡 / ensure 失败：只在没选中群时出现（正常路径会立刻跳走） -->
+    <!-- 空态（S7）：群页是**协作房间的列表**，不再自动建群。
+         说需求去路由页；这里只在多个 Worker 要一起干活时才建。 -->
     <main v-else class="flex-1 flex items-center justify-center bg-page">
-      <div v-if="landingError" class="wb-empty">
-        <el-icon class="wb-empty-icon"><Warning /></el-icon>
-        <div class="wb-empty-title">没能进到总管</div>
-        <div class="max-w-sm text-xs leading-relaxed">{{ landingError }}</div>
+      <div class="wb-empty">
+        <el-icon class="wb-empty-icon"><ChatLineRound /></el-icon>
+        <div class="wb-empty-title">
+          {{ groups.length ? '从左侧选一个协作群' : '还没有协作群' }}
+        </div>
+        <div class="max-w-xs text-xs leading-relaxed">
+          群只在多个 Worker 需要互相通气时才建 —— 由路由在派活时自己拉。
+          想说需求，去「路由」页直接说。
+        </div>
         <div class="mt-3 flex gap-2">
-          <el-button size="small" type="primary" @click="landOnSupervisor">重试</el-button>
+          <el-button size="small" type="primary" @click="createVisible = true">手动建一个</el-button>
           <el-button v-if="groups.length" size="small" @click="router.replace(`/groups/${visibleGroups[0].id}`)">
-            从左侧选一个群
+            进第一个群
           </el-button>
         </div>
-      </div>
-      <div v-else class="wb-empty">
-        <el-icon class="wb-empty-icon"><ChatDotRound /></el-icon>
-        <div class="wb-empty-title">{{ landing ? '正在找总管…' : '从左侧选一个群' }}</div>
-        <div v-if="landing" class="max-w-xs text-xs">按默认工作目录复用或新建群，稍等一下</div>
       </div>
     </main>
 

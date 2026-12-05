@@ -78,9 +78,14 @@ func TestCreateTicketGroupWithoutWorkDir(t *testing.T) {
 	}
 }
 
-// TestCreateTicketGroupDirStillBounds 群目录约束仍在（S7 之前保留）：
-// 工单目录跑出群目录必须被拒。
-func TestCreateTicketGroupDirStillBounds(t *testing.T) {
+// TestCreateTicketGroupDirNoLongerBounds 群目录**不再是写边界**（S7，2026-12-06）。
+//
+// 旧口径要求工单目录必须在群目录内 —— 那时群是"项目边界"。新架构里群是
+// "协作房间"：几个 Worker 可能分别在自己的项目目录里干活（一个改后端、一个改前端），
+// 把它们硬塞进同一个目录正是协作场景最不需要的约束。
+//
+// 保留的只有"未指定目录时按群目录补"这一条便利（下面第三段验）。
+func TestCreateTicketGroupDirNoLongerBounds(t *testing.T) {
 	if os.Getenv("TICKET_TEST_PG_DSN") == "" {
 		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
 	}
@@ -98,18 +103,23 @@ func TestCreateTicketGroupDirStillBounds(t *testing.T) {
 	}
 	defer func() { _, _ = core.db.ExecContext(ctx, `DELETE FROM bot_groups WHERE id = $1`, g.ID) }()
 
-	// 群目录之外的目录：必须拒。
+	// 群目录之外的目录：现在**允许**（协作场景里两个 Worker 各有各的项目目录）。
 	outside := t.TempDir()
-	if _, err := core.CreateTicket(ctx, ticket.Ticket{
-		Owner: owner, Title: "越界", Goal: "写到群目录外面",
+	row, err := core.CreateTicket(ctx, ticket.Ticket{
+		Owner: owner, Title: "另一个项目", Goal: "在别的目录干活",
 		SessionID: "s-nwd-b", GroupID: g.ID, WorkDir: outside,
 		Status: ticket.StatusBacklog,
-	}); err == nil {
-		t.Error("工单目录跑出群目录应被拒（S7 之前的存量约束）")
+	})
+	if err != nil {
+		t.Fatalf("群目录不再限制工单目录（S7）：%v", err)
+	}
+	defer func() { _, _ = core.db.ExecContext(ctx, `DELETE FROM tickets WHERE id = $1`, row.ID) }()
+	if row.WorkDir != outside {
+		t.Errorf("work_dir 应按传入值落地，want %q got %q", outside, row.WorkDir)
 	}
 
 	// 群内目录：正常。顺便验证「工单没给目录时按群目录补」。
-	row, err := core.CreateTicket(ctx, ticket.Ticket{
+	row, err = core.CreateTicket(ctx, ticket.Ticket{
 		Owner: owner, Title: "群内", Goal: "写在群里",
 		SessionID: "s-nwd-b", GroupID: g.ID, Status: ticket.StatusBacklog,
 	})

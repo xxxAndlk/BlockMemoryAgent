@@ -1644,28 +1644,16 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 			len(botRoster.List()), len(botRoster.Enabled()))
 	}
 
-	// 第十九步附a2：群（Bot 模式，2026-12-02）。群 = 项目边界，不是通知渠道：
-	// Router 只能在群成员里挑 Worker，挑不到就说明"该拉人"，不许跨界派工。
+	// 第十九步附a2：群（Bot 模式，2026-12-02 → S7 降级，2026-12-06）。
+	//
+	// 群从"项目边界 + 入口"降级为**协作房间**：它是多 Worker 一起干活时用
+	// create_group 拉的房间，不再是建会话/建工单的前置。所以这里不再注入
+	// DefaultWorkDir / EnabledBotIDs（那是给已删除的 ensure 入口用的），也不预拉人。
 	var groupHandler *server.GroupHandler
 	if pgStore != nil {
 		groupHandler = &server.GroupHandler{
 			Store: &groupStoreAdapter{db: pgStore.DB()},
 			Owner: botOwner,
-			// 总管直聊入口（POST /api/groups/ensure）：没传目录就用进程默认目录，
-			// 群里没人就自动拉全量启用中的 Bot——"进来就能对总管说话"不该先逼用户
-			// 选目录、勾人。
-			DefaultWorkDir:     workDir,
-			DefaultRouterBotID: bot.RouterRoleID,
-		}
-		if botRoster != nil {
-			groupHandler.EnabledBotIDs = func(ctx context.Context) ([]string, error) {
-				specs := botRoster.Enabled()
-				ids := make([]string, 0, len(specs))
-				for _, sp := range specs {
-					ids = append(ids, sp.ID)
-				}
-				return ids, nil
-			}
 		}
 		if botStore != nil {
 			// 拉人进群前校验 Bot 存在（避免群成员指向不存在的 Bot）。

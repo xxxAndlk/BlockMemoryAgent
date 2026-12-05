@@ -261,20 +261,17 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 		if !ok {
 			return nil, fmt.Errorf("create ticket: group %s not found（工单必须挂到一个存在的群）", gid)
 		}
+		// 群目录已**不再**是写边界（S7，2026-12-06）。
+		//
+		// 旧口径：工单目录必须在群目录内 —— 那时群是"项目边界"。新架构里群是
+		// "协作房间"：几个 Worker 可能分别在自己的项目目录里干活（一个改后端、
+		// 一个改前端），把它们硬塞进同一个目录正是协作场景最不需要的约束。
+		//
+		// 保留的只有"未指定目录时按群目录补"这一条便利：群带了目录说明用户建群时
+		// 指定过，新单默认落在那里是预期行为。但**不再校验越界**。
 		groupDir := strings.TrimSpace(g.WorkDir)
-		// 工单未指定目录时按群目录补——群有目录说明这是个项目型的群，
-		// 新单默认落在项目里是用户预期。群也没目录就留空。
 		if strings.TrimSpace(t.WorkDir) == "" && groupDir != "" {
 			t.WorkDir = groupDir
-		}
-		// 写边界只在两个目录都非空时校验：无目录任务不该被“群目录”无故绑定上。
-		if groupDir != "" && strings.TrimSpace(t.WorkDir) != "" {
-			if inside, err := withinDir(groupDir, t.WorkDir); err != nil || !inside {
-				if err != nil {
-					return nil, fmt.Errorf("create ticket: work_dir %q: %w", t.WorkDir, err)
-				}
-				return nil, fmt.Errorf("create ticket: work_dir %q 不在群目录 %q 内", t.WorkDir, groupDir)
-			}
 		}
 	}
 	// ProjectKey 缺省推导：有目录而调用方没给时，按目录算（旧行为）；
@@ -380,9 +377,8 @@ func (c *Core) UpdateTicketFields(ctx context.Context, ticketID string, patch ma
 			if !found {
 				return fmt.Errorf("update ticket %s: group %s not found", ticketID, gid)
 			}
-			if inside, err := withinDir(g.WorkDir, s); err != nil || !inside {
-				return fmt.Errorf("update ticket %s: work_dir %q 不在群目录 %q 内", ticketID, s, g.WorkDir)
-			}
+			// S7：群目录不再是写边界（见 CreateTicket 处的说明）。
+			_ = g
 		}
 	}
 	return store.UpdateTicketFields(ctx, c.db, ticketID, patch)
