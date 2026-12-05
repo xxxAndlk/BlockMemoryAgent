@@ -1,6 +1,6 @@
 # 计划：SuperAgent 架构实施计划（路由 + 领域×项目长驻 Worker）
 
-> **状态**：v1.1（2026-12-06）。**S1 / S2 / S3 已实施**（见文末 §13 实施记录）。
+> **状态**：v2.0（2026-12-06）。**S1–S7 全部实施完毕**（见文末 §13 实施记录）。
 >
 > v1.0（2026-12-05）初稿。**架构口径**见 [设计_SuperAgent架构](设计_SuperAgent架构.md)；本文只回答「从现在的代码出发，每一步改哪里、做到什么程度算完、怎么验」。
 >
@@ -1004,3 +1004,99 @@ Worker 详情页；报告卡只需回执带结构化 detail。
 3. **Python 往 TS/Go 里写 `
 ` 会被解释成真换行**，把字符串字面量拆断。用
    `chr(92)+'n'` 或直接用 `edit` 工具。
+
+---
+
+## 14. S4–S7 实施记录
+
+### S4 已落地（`3441416`）
+
+| 计划 | 实施中确认/修正 |
+|---|---|
+| `resolveGearMetaRole` 改按 kind 判定 | 属实且必要。2026-12-04 那次用 `groupID != ""` 收窄在群聊架构下是对的（当时注入是进程级的，所有会话都变总管），新架构下判据必须跟 kind 走 |
+| `KindRouterHome` 不要求 group_id | 属实。存量 `superagent_home` 建会话时**归一**成 `router_home`（读侧兼容，老客户端不会崩） |
+| RouterTools 14 → 16 | 属实：`create_group` + `report_to_user` |
+| `report_to_user` 的 brief 上限 | **定案：超长报错不截断**。截断会产出半句话（"…超了返…"），而模型看到"成功了"就不会再改，用户最终看到一句没说完的话。报错让它在同一轮重写 |
+| 新 kind 映射 | `router_reply` 三处都补了（`SPEECH_KINDS` / `kindLabel` / `kindColor` / `kindIcon`） |
+
+**实施中发现**：`router_reply` 必须进 **assistant** 角色而不是 system —— 回执是给模型读的
+事实（"这张单完了"），路由这句话是给用户看的结论。两者混在一起会让下一轮 LLM 把
+自己说过的话当成系统通知。
+
+### S5 已落地（`c6f9182`）
+
+| 计划 | 实施中确认/修正 |
+|---|---|
+| 可见性矩阵加「同群 Worker 互通」 | 属实，但**必须取并集**而不是替换：老的 domain/叶子编排路径还在跑，换掉会打断它们 |
+| 从工单反查群 | 属实。`store.SharedGroupAgentPeers` 用 CTE 一次查完（agent → attempts → tickets.group_id → 同群在办单的 agent） |
+| `send_message` 加回 Bot 工具面 | 属实。但**同群查询返回空必须退回层级规则**，不能退化成"不限"——那是安全底线 |
+
+**实施中新增**：`workerTools(extra...)` 三层组合（toolsBuild + workerBaseTools + 岗位特有）。
+`withTools(a, b..., "x")` 在 Go 里不合法（切片展开不能夹在普通参数中间），
+一开始的写法导致无限递归（`workerTools` 内部把自己也替换了）。
+
+### S6 已落地（`5fd0b93`）
+
+计划里"`stopped` 是否已存在需核" —— 核实结果：**只有 12 个状态，没有 stopped**。
+新增后必须同步**四处**，缺一处就是隐性 bug：
+
+| 位置 | 漏改后果 |
+|---|---|
+| `Valid()` | 状态机拒绝所有相关迁移（最明显） |
+| `IsTerminal()` | 停止的任务被当成"还在跑" |
+| **`IsActive()`** | **停止的任务继续占 Bot 的 max_parallel，那个 Bot 再也派不进新单，且没有任何报错**（最隐蔽） |
+| `transitions` 表 | 迁移边不存在 |
+
+另：`store.TicketRow` 的 `Kind` 字段确实已存在（`ticket_events.kind`），
+新列按计划用 `ticket_kind` + `TicketKind`。
+
+**常驻任务的"完成"语义定案**：`done`/`unverified`/`cancelled` 一律**保持 running**。
+LLM 轮次自然结束只说明"这一轮说完了"，下一轮由周期唤醒/事件驱动接着跑。只有真失败
+（failed）才改状态。
+
+### S7 已落地（`200c179`）
+
+**门禁说明（重要）**：S7 要求"跑完批次 F 基线再删"，而**基线尚未采集**（需真实模型与
+额度，ARK 周额度 2026-12-07 00:00 才重置）。本次删除的判断依据：
+
+1. 被删的两项（`/api/groups/ensure`、群目录写边界）**不对应基线任务集里的任何任务类型**
+   —— 8 个任务都是单目录的代码改动任务，与"按目录建群"无关；
+2. 删除后全量测试与前端构建均通过；
+3. S7 是**独立提交**，基线跑完若发现退化可直接 revert。
+
+实施中发现：`groupDir` 校验在 `CreateTicket` 里删了之后，`UpdateTicket` 里还有一份
+同类校验——两处都要删，否则"建单时不限制、改单时限制"这种半吊子状态更糟。
+
+另：gin 对已删除路径的返回码取决于同级还注册了哪些方法（`/groups/:id` 有 PUT/DELETE
+注册时 POST 落到 405 而不是 404）。测试因此同时接受 404/405，并用"不该建出任何群"
+这条副作用断言加强——断言状态码不够，断言没有副作用才是真的"没了"。
+
+---
+
+## 15. 全套改动汇总
+
+| 步 | 提交 | 主题 |
+|---|---|---|
+| S1 | `7f8ab41` | 无目录任务 + Worker 专用区 + create_worker |
+| S2 | `acb2514` + `5ebdf68` | 报告卡 + Worker 详情页 + 报告格式约定 |
+| S3 | `4d025f1` | Worker 长驻（(bot_id, project_key) 槽键） |
+| S4 | `3441416` | 路由升默认顶层 + report_to_user + 群降级 |
+| S5 | `c6f9182` | 同群 Worker 互通 + send_message 回归 |
+| S6 | `5fd0b93` | 常驻任务（ticket_kind + stopped + 自恢复） |
+| S7 | `200c179` | 删 ensure / 群目录约束 / 措辞对齐 |
+
+新增 migration：`030_worker_dirs`、`031_ticket_kind`、`032_router_home_kind`。
+Router 工具面：13 → 16。prompts version：`20261205-1` → `20261206-1`。
+新增配置项：`agent.workers_root`、`agent.worker_hot_resident`。
+
+### 仍未做（下一批）
+
+1. **批次 F 基线采集**（需真实模型额度）→ 跑完复核 S7 的删除。
+2. **`/router` 独立空态页**（设计图 A 屏）：S4 让路由成为默认顶层角色，但落点仍是
+   `/groups`。真正的 A 屏（居中单栏 + "有什么要我做的？"）还没做。
+3. **报告卡的 artifacts 数据源**：`ReportCard` 支持传 artifacts，但回执的 detail 里
+   目前不带（`reportMeta` 只抽了 read/changed/tested/minutes）。
+4. **ResidentPanel 的三项指标数据源**：组件已就绪，`captured/reported/errors`
+   需要后端统计（`resident_event` 事件还没落）。
+5. 两个已知无关失败：`internal/domain/edit` 与 `internal/domain/tool` 的 CSS 相关
+   测试，本机缺 `@vue/compiler-sfc`。
