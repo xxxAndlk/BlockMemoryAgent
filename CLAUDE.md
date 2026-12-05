@@ -78,6 +78,56 @@ See `Makefile` (`make help` lists all targets). Key targets: `make run` (build w
 - 后端 `GET /api/health` 新增 `build`（version/commit/built_at/go）、`pid`、`uptime_sec`——更新脚本据此确认"跑的是不是新版本"（2026-10-30 事故：旧进程占端口、新进程 bind 失败退出，健康检查却仍 200）。
 - 全新装机需自行填 `.env` 凭据（模板占位符会被严格启动拒绝：embed 401）；`install` 只补缺失配置并自动生成 `BMA_API_TOKEN`（占位符 `change-me*` 视为未设）。**`REDIS_PASSWORD` 必须与 compose 的 `requirepass` 一致（`.env.example` 已是 `blockmemory_dev`）**——空口令会撞 NOAUTH。
 
+## SuperAgent 架构（S1–S7 已实施，2026-12-06）
+
+**用户入口 = 路由（Router），Worker = 干活的人，群 = 协作房间**。完整实施记录见
+`doc/计划_SuperAgent实施计划.md` §13–§15。日常改动需知的稳定语义：
+
+- **任务可以没有工作目录**（`ticket.work_dir` 空是合法状态，典型「监听某个微信群消息」）。
+  空目录时派发侧注入 `tool.WithNoWorkDir`，`Registry.Dispatch` 用黑名单
+  （`noWorkDirBlockedTools`：解析路径 + 起子进程两类）拒掉一切碰文件的工具。
+  **绝不让它回落进程 cwd** —— `WithWorkDir(ctx,"")` 是 no-op，`workDirOf` 会回落，
+  这个组合就是"监听任务悄悄在程序目录堆文件"的来源。
+- **Worker 专用区**：`agent.workers_root`（默认 `workers`，相对 BMA_HOME，**空值回落
+  `<BMA_HOME>/workers` 而不是 cwd**）。需要落盘时 `create_worker` 按
+  `<workers_root>/<bot_id>/<project_slug>` 建目录，slug 白名单校验（禁 `..`/盘符/分隔符）。
+  登记在 `worker_dirs`（唯一键 `(owner,bot_id,project_key)`，幂等）。
+- **Worker 长驻**（`agent.worker_hot_resident`，默认 false）：开启后槽键 =
+  `(bot_id, project_key)`，同一 Worker 在同一项目上复用同一 Agent 实例。无目录任务
+  用 `∅` 占位（**不能是空串**——那会被当成"没设"而丢掉长驻）。
+  槽键语义是"按这个键新建或命中"，**不是** `reuse_agent_id` 的"唤醒已存在的槽"
+  （Worker 首次派活时槽必然不存在）。查槽走全局索引 `domainPool.slotByID`，不限会话。
+- **路由工具面 16 个**（`RouterTools`）：工单 8 + 造人 1 + 建群 1 + 回话 1 + 查询/消息 5。
+  **没有一个能执行**。三个"不干活"的：`create_worker` 建名册行与空目录、
+  `create_group` 建房间、`report_to_user` 只说一句话。
+- **`report_to_user` 是路由对用户说话的唯一出口**。`brief` ≤120 runes 且**超长报错
+  不截断**（截断产出半句话，而模型看到"成功了"就不再改）。它进 assistant 角色 +
+  `kind=router_reply` 事件，detail `{brief,tone,ticket_id}` → 前端渲染报告卡。
+- **主界面只显示路由一句话 + 报告卡**：`ticket_result` / `router_reply` 进
+  `Turn.reports`（渲染成 `ReportCard`），**不进 narrations**。Worker 完整报告在
+  Worker 页（`/workers/detail?bot=&ticket=`，复用 `TicketDetail`）。
+- **同群 Worker 互通**（`WithWorkerGroupPeers` → `store.SharedGroupAgentPeers`）：
+  Worker 之间没有父子关系，旧层级矩阵对它们拿不到目标。可见性 = 同群 ∪ 层级，
+  **同群查询返回空必须退回层级规则，不能退化成"不限"**。
+  `send_message` 已加回 Bot 工具面（放开工具不等于放开权限）。
+- **常驻任务**（`tickets.ticket_kind = once|resident`）：不挂完成回调、**不进
+  pending_acceptance**（`done`/`unverified`/`cancelled` 一律保持 running）、重启自恢复
+  （对账的**例外**，幂等键 `(ticket_id,attempt_no)`）、只能显式 `/stop`
+  （`running → stopped`）、**不设超时自动停**。
+- **`stopped` 状态新增后必须同步四处**：`Valid` / `IsTerminal` / **`IsActive`** /
+  `transitions`。`IsActive` 漏改最隐蔽——停止的任务继续占 `max_parallel`，
+  那个 Bot 再也派不进新单且无任何报错。
+- **群目录不再是写边界**（S7）：可在群外建单（协作场景里几个 Worker 各有各的项目目录）。
+  保留的只有"未指定目录时按群目录补"。
+- **`/api/groups/ensure` 已删除**（S7）：路由是入口，群由 `create_group` 按需拉。
+  `/supervisor` 保留为重定向别名（老书签）。
+- **会话 kind**：`router_home`（路由入口，**不需要 group_id**）/ `superagent_home`
+  （存量别名，建会话时归一）。判 `resolveGearMetaRole` 按 **kind** 不按 groupID ——
+  2026-12-04 那次用 groupID 收窄在群聊架构下是对的，新架构下必须跟 kind 走。
+  **HTTP 层（`session_http.go`）与内核要同步改**：只改内核不改 HTTP，前端提交恒 400。
+- 新 migration：`030_worker_dirs`、`031_ticket_kind`、`032_router_home_kind`。
+  新配置：`agent.workers_root`、`agent.worker_hot_resident`。
+
 ## Documentation Map
 
 - **`doc/技术逻辑/`** - **代码级权威实现说明**（16 章，按子系统还原；正文基于 2026-09-16 快照，**2026-10-19 ~ 10-23 的增量见 `00-总览与阅读指引.md` §0.8 索引**）。行号仅供定位，以函数名/符号名为准。
