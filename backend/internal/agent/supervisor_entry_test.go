@@ -66,7 +66,8 @@ func TestResolveGearMetaRole_LegacyMappingUnchanged(t *testing.T) {
 	}
 }
 
-// TestResolveGearMetaRole_SupervisorOverridesAllGears 注入总管后，**群会话**任何档位都是总管入口。
+// TestResolveGearMetaRole_SupervisorOverridesAllGears 注入总管后，**router_home 会话**
+// 任何档位都是路由入口（S4：判据从"挂了群"改成"kind=router_home"）。
 //
 // 为什么档位不再影响入口：Bot 模式下档位是旧概念（fast=文档助手直达、daily=domain
 // 直跑）。顶层的职责只剩"拆工单 + 派活"，谁跑什么由工单决定，档位无从区分。
@@ -80,9 +81,10 @@ func TestResolveGearMetaRole_SupervisorOverridesAllGears(t *testing.T) {
 		sess := svc.store.createSession("x", "")
 		svc.store.mu.Lock()
 		sess.setGear(gear)
-		// 2026-12-04 起总管入口**只对群会话生效**：注入是进程级的，若对所有会话都生效，
-		// 普通会话的工具面会只剩工单/消息工具（连 WriteFile 都没有），直接变成废人。
-		sess.groupID = "g1"
+		// 2026-12-04 起入口**只对特定会话生效**（那时判据是"挂了群"）：注入是进程级的，
+		// 若对所有会话都生效，普通会话的工具面会只剩工单/消息工具（连 WriteFile 都没有）。
+		// S4（2026-12-06）判据换成 kind=router_home：路由不再需要先有群。
+		sess.kind = KindRouterHome
 		svc.store.mu.Unlock()
 		role, got := svc.resolveGearMetaRole(sess)
 		if got != botRouterRoleID {

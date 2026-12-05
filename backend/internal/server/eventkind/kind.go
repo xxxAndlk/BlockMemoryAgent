@@ -45,4 +45,10 @@ const (
 	TicketStatus = "ticket_status" // 工单状态迁移播报（开了/派了/验收了）
 	TicketResult = "ticket_result" // Worker 完成回执（结果摘要回到群里）
 	TicketNotice = "ticket_notice" // 控制命令结果（/accept /return /status 的答复）
+
+	// RouterReply 路由对用户说的话（S4，2026-12-06）。与 TicketResult 的区别：
+	// 那个是 system 回执（给模型读的事实），这个是 assistant 发言（给用户看的结论），
+	// detail 里带跳转目标 → 前端渲染成"一句话 + 前往详细报告"。
+	// **新增 kind 必须同步 turns.ts 与 eventStyles.ts**。
+	RouterReply = "router_reply"
 )

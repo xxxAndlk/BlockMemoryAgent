@@ -1143,7 +1143,8 @@ func (s *ReactService) supervisorBlock(session *reactInternalSession) string {
 	if s.supervisorBlockFn == nil || session == nil {
 		return ""
 	}
-	if session.groupID == "" && session.kind != KindSuperagentHome {
+	// S4：kind 判定扩到 router_home（存量 superagent_home 也算，迁移期兼容）。
+	if session.groupID == "" && session.kind != KindSuperagentHome && session.kind != KindRouterHome {
 		return ""
 	}
 	return s.supervisorBlockFn(sessionContext(session), session.ID, session.groupID)
@@ -1743,8 +1744,13 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	kind := strings.TrimSpace(req.Kind)
 	groupID := strings.TrimSpace(req.GroupID)
 	botID := strings.TrimSpace(req.BotID)
-	if kind == KindSuperagentHome && groupID == "" {
-		return nil, fmt.Errorf("超级入口会话必须绑定一个群（group_id 为空）")
+	// 存量 kind 视为 router_home（S4 迁移期的读侧兼容）：老会话不该因为常量改名而崩。
+	if kind == KindSuperagentHome {
+		kind = KindRouterHome
+	}
+	if kind == KindRouterHome {
+		// **不要求 group_id**（S4）：路由是默认入口，用户第一句话就该能落地。
+		// 群此时是可选的协作房间，不再是建单前置。
 	}
 	if groupID != "" && s.groupInfoFn != nil {
 		groupDir, ok, err := s.groupInfoFn(ctx, groupID)
@@ -4433,10 +4439,16 @@ func (s *ReactService) resolveGearMetaRole(session *reactInternalSession) (*type
 	// 档位仍是旧概念（fast=文档助手直达 / daily=domain 直跑），Bot 模式下顶层的职责
 	// 只剩"拆工单 + 派活"，谁跑什么由工单决定——档位无从区分，保留字段只为兼容。
 	//
-	// **只对群会话生效**（2026-12-04 修正）：注入是进程级的，以前所有会话（含用户
-	// 随手开的普通会话）顶层都会变成总管，工具面只剩 12 个工单/消息工具，连 WriteFile
-	// 都没有——普通会话直接变成废人。开关只该影响群，不该改普通会话的用法。
-	if sup := s.SupervisorRole(); sup != "" && strings.TrimSpace(session.groupID) != "" {
+	// **按 kind 判定，不按"有没有挂群"**（S4，2026-12-06 改定）。
+	//
+	// 2026-12-04 曾经用 `groupID != ""` 收窄范围：那时注入是进程级的，所有会话
+	// （含用户随手开的普通会话）顶层都会变成总管，工具面只剩工单/消息类，连
+	// WriteFile 都没有——普通会话直接变成废人。那条修正在群聊架构下是对的。
+	//
+	// 新架构下群降级为"协作房间"，路由是默认入口且**不需要先有群**，于是判据换成
+	// kind：只有 kind=router_home 的会话顶层是路由，普通会话（kind 空）完全不受影响。
+	// 这样"不想用路由"和"想用但还没建群"两种人都得到正确行为。
+	if sup := s.SupervisorRole(); sup != "" && session.kind == KindRouterHome {
 		if r := s.roleRegistry.Get(sup); r != nil {
 			return r, sup
 		}

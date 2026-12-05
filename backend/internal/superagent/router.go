@@ -25,19 +25,23 @@ import (
 // 两者的工具面与成本profile 完全不同。共用 ID 会让白名单互相污染。
 const RouterRoleID = "bot_router"
 
-// RouterTools Router 的工具白名单（14 个，S1，2026-12-06）。
+// RouterTools Router 的工具白名单（16 个，S4，2026-12-06）。
 //
-// 分五组，全部是"工单 / 名册 / 消息"类，**没有一个能执行**：
+// 分六组，全部是"工单 / 名册 / 协作 / 回话"类，**没有一个能执行**：
 //   - 开单：create_ticket / split_ticket / update_ticket
 //   - 派工：assign_ticket / reroll_ticket
-//   - 造人：create_worker（S1 新增：在专用区建 Worker + 目录）
+//   - 造人：create_worker（S1：在专用区建 Worker + 目录）
+//   - 协作：create_group（S4：多个 Worker 一起干时才建群）
 //   - 问答：ask_user / answer_ticket / forward_ticket / close_ticket
-//   - 查询：list_tickets / get_ticket / list_bots / send_message
+//   - 查询与回话：list_tickets / get_ticket / list_bots / send_message / report_to_user
 //
 // 刻意不含：WriteFile/EditFile/ReadFile/RunCommand/HTTPGet/浏览器/生图生视频。
 //
-// create_worker 为什么算"不干活"：它建的是**名册行与空目录**，不写业务文件、
-// 不起进程。真正干活的是被造出来的 Worker（它有独立的工具面与工单账本）。
+// 三个"为什么算不干活"的：
+//   - create_worker 建的是**名册行与空目录**，不写业务文件、不起进程；
+//   - create_group 建的是**协作房间**，不改任何人的工具面；
+//   - report_to_user 只是往会话里**说一句话**（+ 一个跳转目标），不产出任何东西。
+// 真正干活的是被造出来的 Worker（它有独立的工具面与工单账本）。
 var RouterTools = []string{
 	"create_ticket",
 	"split_ticket",
@@ -49,6 +53,8 @@ var RouterTools = []string{
 	"forward_ticket",
 	"close_ticket",
 	"create_worker",
+	"create_group",
+	"report_to_user",
 	"list_tickets",
 	"get_ticket",
 	"list_bots",

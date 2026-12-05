@@ -11,13 +11,15 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/bot"
@@ -41,6 +43,51 @@ type superagentWiring struct {
 	Tickets []tool.Tool
 	// Workers 已注册的 Worker 管理工具（S1：create_worker）。
 	Workers []tool.Tool
+	// Groups 协作群工具（S4/S5：create_group）。
+	Groups []tool.Tool
+	// Reports 回话工具（S4：report_to_user）。
+	Reports []tool.Tool
+	// GroupDeps / ReportDeps 留给 wireSuperagentRuntime 补会话依赖。
+	GroupDeps  *superagent.GroupToolDeps
+	ReportDeps *superagent.ReportToolDeps
+}
+
+// createCollabGroup 建一个协作群并拉成员（create_group 的实体）。
+//
+// 与旧的 /api/groups/ensure 的差别：**不预拉全部 Bot、不要求工作目录、不建会话**。
+// 它是一个房间，不是一个项目。
+func createCollabGroup(ctx context.Context, db *sql.DB, owner string, d superagent.GroupDraft) (string, error) {
+	// 群名不截断：它出现在侧栏与群页标题上，截断会让用户认不出。
+	id := "g-" + shortGroupID()
+	row := store.BotGroupRow{
+		ID: id, Owner: owner, Name: d.Name,
+		WorkDir: d.WorkDir, Description: d.Reason,
+		RouterBotID: bot.RouterRoleID,
+	}
+	if d.WorkDir != "" {
+		row.ProjectKey = store.ProjectKeyForDir(d.WorkDir)
+	}
+	if err := store.InsertBotGroup(ctx, db, row); err != nil {
+		return "", err
+	}
+	for _, bid := range d.BotIDs {
+		// 成员写入失败不回滚群：群已建好，少一个人比整次失败轻。
+		// 但要回错误让模型知道——它可以选择补人或换人。
+		if err := store.AddGroupMember(ctx, db, id, bid, owner, "member"); err != nil {
+			return "", fmt.Errorf("拉成员 %s 进群失败: %w", bid, err)
+		}
+	}
+	log.Printf("[bootstrap] create_group: %s（%s）成员 %d 人", id, d.Name, len(d.BotIDs))
+	return id, nil
+}
+
+// shortGroupID 生成 12 位十六进制群 ID（与 server 包的 newGroupID 同规则）。
+func shortGroupID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // wireSuperAgent 装配 SuperAgent 的工单控制面并把工具注册进 Registry。
@@ -169,9 +216,38 @@ func wireSuperAgent(
 	}
 	log.Printf("[bootstrap] superagent: 注册 %d 个 Worker 管理工具（workers_root=%s）", len(workers), workersRoot)
 
+	// 协作群工具（S4/S5）：create_group 拉一个房间，让几个 Worker 能互相通气。
+	// 群从"项目边界"降级为"协作房间"——建群不再要求目录，也不再是全量拉人。
+	groupDeps := &superagent.GroupToolDeps{
+		Owner: owner,
+		CreateGroup: func(ctx context.Context, d superagent.GroupDraft) (string, error) {
+			return createCollabGroup(ctx, pgStore.DB(), owner, d)
+		},
+		AppendRoomNote: func(ctx context.Context, groupID, text string) error {
+			return fmt.Errorf("room note 未接线") // 占位：由 wireSuperagentRuntime 补
+		},
+	}
+	groups := superagent.GroupTools(groupDeps)
+	for _, tl := range groups {
+		toolRegistry.Register(tl)
+	}
+
+	// 回话工具（S4）：report_to_user 是路由对用户说话的**唯一出口**。
+	// Append 在静态装配阶段拿不到 agent 服务，由 wireSuperagentRuntime 补。
+	reportDeps := &superagent.ReportToolDeps{}
+	reports := superagent.ReportTools(reportDeps)
+	for _, tl := range reports {
+		toolRegistry.Register(tl)
+	}
+	log.Printf("[bootstrap] superagent: 注册 %d 个协作群 + %d 个回话工具", len(groups), len(reports))
+
 	return &superagentWiring{
 		Core: core, Executor: exec, Gate: superagent.NewGate(),
 		Deps: deps, Tickets: tickets, Workers: workers,
+		Groups: groups, Reports: reports,
+		// 这两份依赖留给 wireSuperagentRuntime 补（它们要 agent 服务）。
+		GroupDeps:  groupDeps,
+		ReportDeps: reportDeps,
 	}
 }
 
@@ -229,6 +305,25 @@ func wireSuperagentRuntime(
 	w.Executor.SetTokenUsage(func(sessionID string) (int64, int64) {
 		return svc.TeamTokenUsage(sessionID)
 	})
+
+	// 1.5) 路由回话（S4，2026-12-06）：report_to_user 是路由对用户说话的**唯一出口**。
+	//      它往当前会话追加一条"路由发言"（不是 system 消息——那是给模型读的，
+	//      这条是给用户看的），并把 detail（一句话 + 跳转目标 + 语气）一起落库，
+	//      前端据此渲染报告卡。
+	if w.ReportDeps != nil {
+		w.ReportDeps.Append = func(ctx context.Context, sessionID, text, detailJSON string) error {
+			return svc.AppendRouterReply(ctx, sessionID, text, detailJSON)
+		}
+	}
+	// 1.6) 协作群的"为什么建这个群"首条消息（S4）：同样是往会话里追加一句说明。
+	if w.GroupDeps != nil {
+		w.GroupDeps.AppendRoomNote = func(ctx context.Context, groupID, text string) error {
+			// 群刚建出来还没有会话：这条说明等第一个会话起来再投（此处只落群描述，
+			// 已在 createCollabGroup 里写进 bot_groups.description）。
+			// 直接返回 nil 而不是报错：没有会话不是失败，是时序。
+			return nil
+		}
+	}
 
 	// 2) 群回执发件箱（B4）：状态迁移与入队同事务（Executor 里做），这里只管投递。
 	//    Deliver 走 AppendGroupNoticeDetail：消息进会话 + 事件流（kind=ticket_result），

@@ -123,7 +123,20 @@ func ParseWireVideos(vs []WireVideo, maxBytes int64) ([]WireVideo, error) {
 
 // KindSuperagentHome 总管入口会话的 kind 标记（2026-12-04，batch B1）。
 // 会话必须绑定一个群（GroupID 必填），顶层角色由 SetSupervisorRole 注入的 bot_router 接管。
+//
+// **已由 KindRouterHome 取代**（S4，2026-12-06）：群从"项目边界"降级为"协作房间"，
+// 路由不再需要先有群。保留常量只为读出存量会话（建会话时的兼容映射 + 迁移 SQL）。
 const KindSuperagentHome = "superagent_home"
+
+// KindRouterHome 路由入口会话的 kind 标记（S4，2026-12-06）。
+//
+// 与 KindSuperagentHome 的两点差别：
+//  1. **不要求 group_id**：路由是默认入口，用户第一句话就该能落地，不该先建群；
+//  2. 顶层角色按 kind 判定（而不是按"有没有挂群"），普通会话完全不受影响。
+//     S4 之前那条 `groupID != ""` 的判定在群聊架构下是对的（2026-12-04 修过一次
+//     "所有会话都变总管、普通会话连 WriteFile 都没有"），但新架构下它会让
+//     "不想用路由的用户"和"想用但还没建群的用户"都得不到正确行为。
+const KindRouterHome = "router_home"
 
 // CreateRequest 表示创建新会话的请求。
 // Goal 是会话的目标或任务描述，Meta 用于携带额外的元数据。

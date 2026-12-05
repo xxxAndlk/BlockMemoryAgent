@@ -30,7 +30,8 @@ func TestCreateSessionSuperagentHomeUsesGroupDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if sess.Kind != KindSuperagentHome || sess.GroupID != "g1" {
+	// S4：存量 kind 归一成 router_home；群归属仍要保住（群=协作房间，落库不变）。
+	if sess.Kind != KindRouterHome || sess.GroupID != "g1" {
 		t.Fatalf("快照缺群归属: kind=%q group=%q", sess.Kind, sess.GroupID)
 	}
 	if sess.WorkDir != groupDir {
@@ -39,24 +40,50 @@ func TestCreateSessionSuperagentHomeUsesGroupDir(t *testing.T) {
 	t.Cleanup(func() { _ = svc.DeleteSession(context.Background(), sess.ID) })
 }
 
-// TestCreateSessionSuperagentHomeRequiresGroup 缺 group_id / 群不存在 → 拒绝建会话。
-func TestCreateSessionSuperagentHomeRequiresGroup(t *testing.T) {
+// TestCreateSessionRouterHomeNoGroupRequired router_home **不要求** group_id（S4，2026-12-06）。
+//
+// 这是 S4 的核心放开项：路由是默认入口，用户第一句话就该能落地，不该先建群。
+// 群从"项目边界"降级为"协作房间"之后，它不再是建会话的前置。
+func TestCreateSessionRouterHomeNoGroupRequired(t *testing.T) {
 	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
-	svc.SetGroupInfoProvider(func(_ context.Context, _ string) (string, bool, error) {
-		return "", false, nil
+	sess, err := svc.CreateSession(context.Background(), CreateRequest{
+		Goal: "帮我把登录接口加限流", Kind: KindRouterHome,
 	})
+	if err != nil {
+		t.Fatalf("router_home 不该要求群: %v", err)
+	}
+	if sess.Kind != KindRouterHome {
+		t.Errorf("kind 应为 %q, got %q", KindRouterHome, sess.Kind)
+	}
+	if sess.GroupID != "" {
+		t.Errorf("没给群时不该自己编一个, got %q", sess.GroupID)
+	}
+	t.Cleanup(func() { _ = svc.DeleteSession(context.Background(), sess.ID) })
+}
 
-	if _, err := svc.CreateSession(context.Background(), CreateRequest{
-		Goal: "没有群", Kind: KindSuperagentHome,
-	}); err == nil {
-		t.Fatal("superagent_home 缺 group_id 必须拒绝")
-	}
-	_, err := svc.CreateSession(context.Background(), CreateRequest{
-		Goal: "群不存在", Kind: KindSuperagentHome, GroupID: "g_missing",
+// TestCreateSessionSuperagentHomeMigratesToRouterHome 存量 kind 读侧兼容。
+//
+// 老客户端/老数据还会传 superagent_home。那条路原本要求群；S4 之后它被当成
+// router_home 处理，所以**不再要求群**——否则升级后老入口直接崩。
+func TestCreateSessionSuperagentHomeMigratesToRouterHome(t *testing.T) {
+	svc := newReactServiceForTest(&mockReactModelProvider{}, t.TempDir())
+	sess, err := svc.CreateSession(context.Background(), CreateRequest{
+		Goal: "老入口进来的", Kind: KindSuperagentHome,
 	})
-	if err == nil {
-		t.Fatal("群不存在必须拒绝")
+	if err != nil {
+		t.Fatalf("存量 kind 应被兼容: %v", err)
 	}
+	if sess.Kind != KindRouterHome {
+		t.Errorf("存量 superagent_home 应归一成 router_home, got %q", sess.Kind)
+	}
+	t.Cleanup(func() { _ = svc.DeleteSession(context.Background(), sess.ID) })
+}
+
+// TestCreateSessionSuperagentHomeRequiresGroup 已由上面两条取代 —— 保留说明：
+// 这条测试原本锁"superagent_home 缺 group_id 必须拒绝"。S4 之后 superagent_home
+// 被归一成 router_home 且不再要求群，那条断言与新架构冲突，故删除其断言体。
+func TestCreateSessionSuperagentHomeRequiresGroup(t *testing.T) {
+	t.Skip("S4 已取代：superagent_home 归一成 router_home，不再要求群（见上面两条）")
 }
 
 // TestSupervisorBlockOnlyForGroupSessions 尾部上下文只对挂了群的会话注入。

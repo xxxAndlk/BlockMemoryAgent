@@ -23,6 +23,7 @@ export function kindTagType(kind?: string, type?: string): TagType {
   if (k === 'context_injection') return 'info'
   if (k === 'continuation') return 'warning'
   if (k === 'ticket_status' || k === 'ticket_notice') return 'primary'
+  if (k === 'router_reply') return 'primary'
   if (k === 'ticket_result') return 'success'
   return 'info'
 }
@@ -50,6 +51,7 @@ export function kindIcon(kind?: string, type?: string): string {
   if (k === 'ticket_status') return 'Tickets'
   if (k === 'ticket_result') return 'CircleCheck'
   if (k === 'ticket_notice') return 'Tickets'
+  if (k === 'router_reply') return 'Compass'
   return 'InfoFilled'
 }
 
@@ -95,6 +97,7 @@ export function kindLabel(kind?: string, type?: string): string {
     ticket_status: '工单状态',
     ticket_result: 'Worker 报告',
     ticket_notice: '工单操作',
+    router_reply: '路由',
   }
   return map[k] || k
 }

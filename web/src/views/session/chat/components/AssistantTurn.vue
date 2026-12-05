@@ -537,6 +537,7 @@ async function submitBatch() {
           :bot-name="r.botName || 'Worker'"
           :summary="r.brief"
           :status="r.status"
+          :tone="r.tone"
           :meta="r.meta"
           :artifacts="r.artifacts"
           :session-id="sessionId"

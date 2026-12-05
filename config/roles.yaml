@@ -152,6 +152,7 @@ fixed_roles:
     # 不写业务文件、不起进程——真正干活的是被造出来的 Worker。
     tools: [create_ticket, split_ticket, update_ticket, assign_ticket, reroll_ticket,
             ask_user, answer_ticket, forward_ticket, close_ticket, create_worker,
+            create_group, report_to_user,
             list_tickets, get_ticket,
             list_bots, send_message]
     model_config:

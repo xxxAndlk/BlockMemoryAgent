@@ -49,6 +49,51 @@ func (s *ReactService) AppendTicketStatusEvent(ctx context.Context, sessionID, t
 	return s.appendGroupEvent(ctx, sessionID, text, detailJSON, eventkind.TicketStatus, false)
 }
 
+// AppendRouterReply 追加一条**路由发言**（S4，2026-12-06）。
+//
+// 与回执的区别：
+//   - 回执（ticket_result）是 system 消息 + 事件，是给**模型**读的"事实"（这张单完了）；
+//   - 路由发言是**对用户说的话**，进 assistant 消息 + kind=router_reply 事件。
+//     用户下一轮看到的就是这句，而不是一条系统提示。
+//
+// detailJSON 里有 {brief, tone, ticket_id}，前端据此把这句话和跳转按钮绑在一起。
+// 空 detail 时退化成普通 assistant 消息。
+func (s *ReactService) AppendRouterReply(ctx context.Context, sessionID, text, detailJSON string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return fmt.Errorf("append router reply: empty text")
+	}
+	if sessionID == "" {
+		return fmt.Errorf("append router reply: missing session id")
+	}
+	if s.store.getSession(sessionID) == nil {
+		if restored := s.store.restoreOneSession(ctx, sessionID); restored == nil {
+			return fmt.Errorf("append router reply: session %s not found", sessionID)
+		}
+	}
+	s.store.mu.Lock()
+	session := s.store.sessions[sessionID]
+	if session == nil {
+		s.store.mu.Unlock()
+		return fmt.Errorf("append router reply: session %s vanished", sessionID)
+	}
+	// 进 assistant 角色：这是"路由说的话"，下一轮模型读到会当作自己说过的内容，
+	// 不会误认为新指令（与 system 回执不同）。
+	session.Messages = append(session.Messages, Message{
+		Role:      string(enums.ChatRoleAssistant),
+		Content:   text,
+		Timestamp: time.Now(),
+	})
+	s.store.mu.Unlock()
+
+	if detailJSON != "" {
+		s.store.addEventDetail(session, eventkind.Message, "路由", text, eventkind.RouterReply, "", "", "", "", true, detailJSON)
+	} else {
+		s.store.addEvent(session, eventkind.Message, "路由", text, eventkind.RouterReply, "", "", "", "", true)
+	}
+	return nil
+}
+
 // appendGroupEvent 懒恢复会话后追加一条事件（systemText 非空时同时进 system 消息）。
 func (s *ReactService) appendGroupEvent(ctx context.Context, sessionID, text, detailJSON, kind string, intoMessages bool) error {
 	text = strings.TrimSpace(text)

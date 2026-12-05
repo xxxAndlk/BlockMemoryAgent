@@ -52,6 +52,8 @@ export interface TicketReport {
   status?: string
   meta?: { read?: number; changed?: number; tested?: boolean; minutes?: number }
   artifacts?: ArtifactRef[]
+  /** 语气（router_reply 用）：normal|warning|error，决定卡片的色。 */
+  tone?: string
   /** 事件时间戳（列表 key）。 */
   key: string
 }
@@ -149,6 +151,9 @@ const SPEECH_KINDS = new Set([
   'ticket_result',
   // 控制命令结果（/accept /return /cancel /status 的答复）：同样是给用户看的话。
   'ticket_notice',
+  // 路由对用户说的话（S4）：一句话结论 + 跳转目标。它天然属于"发言"档，
+  // 只是渲染时带卡片（见 reportFromEvent）。
+  'router_reply',
 ])
 
 /**
@@ -222,7 +227,7 @@ export function classifyEvent(ev: SessionEvent): EventCategory {
  * 那是给界面用的；正文仍是给人读的话。解析失败返回 null —— 调用方据此回退成
  * 普通正文（S2 之前的老回执没有 detail，不能因此消失）。
  */
-function reportFromEvent(ev: SessionEvent): TicketReport | null {
+function reportFromEvent(ev: SessionEvent, opts: { routerReply?: boolean } = {}): TicketReport | null {
   const raw = ev.detail_json
   if (!raw) return null
   let parsed: any
@@ -233,7 +238,11 @@ function reportFromEvent(ev: SessionEvent): TicketReport | null {
   }
   if (!parsed || typeof parsed !== 'object') return null
   const ticketId = String(parsed.ticket_id || '')
-  if (!ticketId) return null
+  // 路由发言可以不带 ticket_id（纯回话，没有跳转目标）——那种情况仍要显示这句话，
+  // 只是不渲染「前往详细报告」按钮（由 ReportCard 按 ticketId 是否为空自行处理）。
+  if (!ticketId && !opts.routerReply) return null
+  const brief = String(parsed.brief || '').trim() || splitFirstLine(ev.message || '')
+  if (!brief) return null
 
   const meta = parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : undefined
   const artifacts = artifactsFromDetail(raw)
@@ -241,8 +250,9 @@ function reportFromEvent(ev: SessionEvent): TicketReport | null {
     ticketId,
     botId: parsed.bot_id ? String(parsed.bot_id) : undefined,
     botName: parsed.bot_name ? String(parsed.bot_name) : (ev.tool || undefined),
-    brief: String(parsed.brief || '').trim() || splitFirstLine(ev.message || ''),
+    brief,
     status: parsed.status ? String(parsed.status) : undefined,
+    tone: parsed.tone ? String(parsed.tone) : undefined,
     meta: meta
       ? {
           read: Number(meta.read) || undefined,
@@ -550,6 +560,16 @@ export function groupEventsToTurns(events: SessionEvent[], priorReplies?: Record
     // 工单回执 → 报告卡（S2）：它仍属"说给用户的结果"，但**渲染成卡**而不是正文块。
     // 之前整段「结论 + 600 字摘要 + /accept 命令」铺在对话栏里，正是要消掉的噪声。
     // 没有 detail 的老回执退化成正文（不丢信息）。
+    // 路由发言（S4）：一句话 + 跳转卡。与 ticket_result 用同一种卡，但语气由
+    // tone 决定（warning/error 用对应色），文案就是路由自己写的那句。
+    if (eventKind(ev) === 'router_reply') {
+      const rep = reportFromEvent(ev, { routerReply: true })
+      if (rep) {
+        current!.reports.push(rep)
+        continue
+      }
+    }
+
     if (eventKind(ev) === 'ticket_result') {
       const rep = reportFromEvent(ev)
       if (rep) {

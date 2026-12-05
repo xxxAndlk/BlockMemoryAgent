@@ -14,8 +14,8 @@ import type { ArtifactRef } from '@/types'
 import { workspaceUrl } from '@/api/session'
 
 const props = defineProps<{
-  /** 工单 id（跳转目标，不显示）。 */
-  ticketId: string
+  /** 工单 id（跳转目标，不显示）。空 = 纯回话，不渲染「前往详细报告」。 */
+  ticketId?: string
   /** 执行者（显示名字，不显示 id）。 */
   botName: string
   /** 三行摘要（Worker 报告的要点，由后端截取或路由概括）。 */
@@ -28,6 +28,8 @@ const props = defineProps<{
   artifacts?: ArtifactRef[]
   /** 目标 Worker 的 bot_id（跳转 Worker 详情页用）。 */
   botId?: string
+  /** 语气（路由发言用）：normal|warning|error。 */
+  tone?: string
   /** 会话 id：产物链接需要它才能拼出工作区 URL。 */
   sessionId?: string
 }>()
@@ -79,15 +81,24 @@ function artifactHref(a: ArtifactRef) {
 }
 
 function openDetail() {
+  if (!props.ticketId) return
   const q: Record<string, string> = { ticket: props.ticketId }
   if (props.botId) q.bot = props.botId
   router.push({ path: '/workers/detail', query: q })
 }
+
+/** 语气 → 左边框色（warning/error 让用户一眼看出这不是"好了"）。 */
+const toneBorder = computed(() => {
+  if (props.tone === 'error') return 'border-l-2 border-l-rose-500'
+  if (props.tone === 'warning') return 'border-l-2 border-l-amber-500'
+  return ''
+})
 </script>
 
 <template>
   <div
-    class="rounded-card border border-line bg-card overflow-hidden transition-colors hover:border-line-strong"
+    class="rounded-card border border-line bg-card overflow-hidden transition-colors"
+    :class="[toneBorder, ticketId ? 'hover:border-line-strong' : '']"
   >
     <!-- 头：执行者 + 状态 + 详细报告入口 -->
     <div class="flex items-center gap-2 px-3.5 pt-2.5 pb-1.5">
@@ -98,6 +109,7 @@ function openDetail() {
         <span :class="statusMeta.text">{{ statusMeta.label }}</span>
       </span>
       <button
+        v-if="ticketId"
         type="button"
         class="ml-auto shrink-0 text-2xs text-primary hover:text-primary-hover transition-colors"
         @click="openDetail"
@@ -137,6 +149,7 @@ function openDetail() {
     <div class="flex items-center gap-3 px-3.5 py-2 border-t border-line bg-page/40">
       <span v-if="metaLine" class="text-2xs text-ink-3 truncate">{{ metaLine }}</span>
       <button
+        v-if="ticketId"
         type="button"
         class="ml-auto shrink-0 text-xs text-primary hover:text-primary-hover transition-colors flex items-center gap-0.5"
         @click="openDetail"
