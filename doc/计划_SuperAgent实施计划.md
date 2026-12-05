@@ -1,6 +1,8 @@
 # 计划：SuperAgent 架构实施计划（路由 + 领域×项目长驻 Worker）
 
-> **状态**：v1.0（2026-12-05）。**架构口径**见 [设计_SuperAgent架构](设计_SuperAgent架构.md)；本文只回答「从现在的代码出发，每一步改哪里、做到什么程度算完、怎么验」。
+> **状态**：v1.1（2026-12-06）。**S1 / S2 / S3 已实施**（见文末 §13 实施记录）。
+>
+> v1.0（2026-12-05）初稿。**架构口径**见 [设计_SuperAgent架构](设计_SuperAgent架构.md)；本文只回答「从现在的代码出发，每一步改哪里、做到什么程度算完、怎么验」。
 >
 > **代码基线**：`072c6c5`。锚点一律用**路径 + 符号名**（行号会漂移）；本文所有"现状"都是 2026-12-05 对工作区实测核对的，不是从旧文档推断。
 >
@@ -933,3 +935,72 @@ S1 ─────┤               ├── S4 ──┐
 
 > **S1 解硬阻塞（无目录任务开不出单），S2 交付用户要的核心界面，S3 让 Worker 真的长驻。**
 > 后四步是在这三步之上把入口、协作、常驻、清理做完。每步一个开关，回退不用改代码。
+
+---
+
+## 13. 实施记录
+
+### S1 已落地（2026-12-06，`7f8ab41`）
+
+改动与验收全按 §2 执行。实施中确认/修正的事实：
+
+| 计划里的假设 | 实施时核实 |
+|---|---|
+| `Core.CreateTicket` 有「群没有目录就不能开单」 | 属实，已删；群目录只在两个目录都非空时当写边界（`withinDir` 保留到 S7） |
+| 空 `work_dir` 会静默落 cwd | **属实且严重**：`WithWorkDir(ctx,"")` 是 no-op，`workDirOf` 回落 Executor 默认目录（最终 cwd）。已加 `WithNoWorkDir` 标记 + `Registry.Dispatch` 黑名单硬门 |
+| 无目录任务该不该允许读 | 选**读写全拒**。只挡写的话，`ReadFile("a.txt")` 会去读服务启动目录里恰好同名的文件 |
+| `ProjectKeyForDir` 认 `.git` | 只认**目录**形态。worktree（`.git` 是文件）会一路爬到盘根，把整块盘当成一个项目 —— 已修 |
+| `store.TicketRow` 无 kind 冲突 | `TicketRow.Kind` **已存在**（那是 `ticket_events.kind`）。S6 的新列改名 `ticket_kind` |
+
+新增符号：`bootstrap.resolveWorkersRoot` / `DefaultWorkersRootName`、
+`tool.WithNoWorkDir` / `NoWorkDirFromContext` / `ErrNoWorkDir` / `noWorkDirBlockedTools`、
+`superagent.WorkerToolDeps` / `WorkerTools` / `createWorkerTool` / `sanitizePathSegment`、
+`store.EnsureWorkerDirsSchema` / `UpsertWorkerDir` / `GetWorkerDir` / `ListWorkerDirs` / `BotSpecToRow`。
+
+另：`create_worker` 的 `tools` 参数实际**必填**（`bot.BotSpec.Validate` 拒空工具面）。
+工具给了带指引的拒绝文案，而不是让内核口吻的 `tools must not be empty` 冒到模型面前。
+
+### S2 已落地（2026-12-06，`acb2514` + `5ebdf68`）
+
+比计划更省：**不需要新端点**。`GET /api/tickets/:id` + 现有的 agent 消息端点就够拼出
+Worker 详情页；报告卡只需回执带结构化 detail。
+
+| 计划 | 实施 |
+|---|---|
+| S2 走方案 B（Worker 报告里约定「结论：」行） | 已实施，格式写进 `prompts.BotWorker`（`Version` → `20261206-1`），由 `reportBrief` 宽松解析 |
+| 前端过滤 Worker 自己的话 | 用更省的做法：`ticket_result` 进 `turn.reports` 而**不进 narrations**。Worker 的报告本来就不在 `session.Messages` 里（只有回执那条），不需要额外过滤 |
+| `ReportCard` 四个状态 | 已实施（running / pending / done / failed），状态用「色点 + 文字」双编码 |
+| 元信息（读了 N 个文件…） | 后端 `reportMeta` 从报告正文正则抽，抽不到就整行不显示（不显示 0） |
+
+**老回执兼容**：没有 `detail_json` 的 `ticket_result` 退化成普通正文，不丢信息。
+
+### S3 已落地（2026-12-06，`4d025f1`）
+
+计划里的槽键方案 A（ID 里编码 `@project_key`）确认是正确选择，但实施中发现一个
+计划没写到的关键区别：
+
+**`reuse_agent_id` 与 Worker 槽键语义不同**。前者是"唤醒一个**已存在**的槽"（槽不在
+就 not found 拒绝），后者必须是"按这个键**新建或命中**槽" —— Worker 第一次派活时槽
+必然不存在，用 reuse 语义会被直接拒掉。所以新增 `dispatchOpts.slotKey` 而不是复用
+`reuseAgentID`。
+
+另外两处：
+
+- **跨会话命中是特性**：Worker 槽键 `(bot_id, project_key)` 与"哪个会话派的活"无关。
+  查槽必须用全局索引（`domainPool.slotByID`），不能用 `sessionIDFromAgentID(parentID)`
+  —— 那会把新会话的活永远派到新槽上，长驻等于没做。
+- **`dispatchToIdleSlot` 的投递体抽成 `dispatchToFoundSlot`**：两条入口共用同一份
+  语义（idle 唤醒 / 忙碌入队 / 暂停拦截 / 队列满 / 销毁竞态）。两份实现必然在某个
+  边界分叉。
+
+无目录任务用 `∅` 占位而不是空串：空串会被 `WithWorkerSlotKey` 当成"没设"而丢掉长驻。
+
+### 实施中新增的通用规矩
+
+1. **`bot:<id>` 才是 Worker 的运行时角色形态**。测试里不能用 `"domain"` —— 那是会话
+   顶层编排者，`isControlledDispatchTarget` 会把它挡在受控派发之外。
+2. **`git add <目录>` 会卷进未跟踪的临时文件**。S1 与 S2 的提交各卷进一次
+   （`design/`、`web/tmp/`），都已拆出来单独回退。下次按具体路径 add。
+3. **Python 往 TS/Go 里写 `
+` 会被解释成真换行**，把字符串字面量拆断。用
+   `chr(92)+'n'` 或直接用 `edit` 工具。
