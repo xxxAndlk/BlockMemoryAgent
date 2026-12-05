@@ -1,6 +1,6 @@
 # SuperAgent 与 Bot 模式 — 进展与下一阶段
 
-> **快照：2026-12-05，代码 `97d9c15`（批次 D1/D2 最小面：线程发言 + @Bot 寻址）。** 本文只回答两件事：现在做到哪了，接下来做什么。
+> **快照：2026-12-05，代码 `26d5acd`（批次 D1/D2/D3：线程发言 + @Bot 寻址 + 讨论模式硬门）。** 本文只回答两件事：现在做到哪了，接下来做什么。
 >
 > 设计与取舍不在这里重复，见[总计划](计划_SuperAgent与Bot模式重构.md)（v0.8）、[详设](设计文档_SuperAgent与Bot模式.md)（v0.8）、[后续执行计划](计划_SuperAgent后续执行计划.md)（批次详单）。逐项改动见[变更](变更.md)第十六至十九批。
 >
@@ -32,8 +32,8 @@
 | | 今天的状态 |
 |---|---|
 | 你能做的 | 像微信一样用：左列群列表、右侧群聊窗口、右上角「···」管成员与总管；在群里对总管说话 → 总管开单派工 → Worker 干完在群里贴回执 → `/accept` `/return` `/cancel` `/status` 直接生效。花名册是通讯录式，工单页能直接点「验收通过 / 退回返工 / 取消」。`agent.bot_mode_enabled` **已默认开**（只对挂群会话生效，改回 false 即回旧路径） |
-| 你还不能做的 | 私聊派活（E）、讨论中开关（D3）、问答卡（D4）、工作台（I）；`/stop` `/pause` `/resume` 未接线；线程**消息流**尚未在页面上按线程折叠展示（现在是工单详情里一个留言框 + 既有 Agent 消息面板） |
-| 下一步 | D3（讨论中：`answer_only` 执行模式 → `discussing`，写/执行工具被硬门挡住）→ D4（问答卡）→ F（冻结任务集基线）→ 其余批次 |
+| 你还不能做的 | 私聊派活（E）、问答卡（D4）、工作台（I）；`/stop` `/pause` 未接线；线程**消息流**尚未在页面上按线程折叠展示（现在是工单详情里一个留言框 + 既有 Agent 消息面板） |
+| 下一步 | D4（问答卡）→ F（冻结任务集基线）→ E（私聊派活）→ 其余批次。**注意**：ARK 账号本周配额已耗尽（2026-12-07 00:00 重置），真模型端到端验证要等它恢复 |
 
 ## 1. 已交付
 
@@ -55,6 +55,7 @@
 | `69085e1` `c104a09` | 角色提示词瘦身：DomainAgent −77%、MetaAgent −73%、BotWorker −67%；机器契约标记不动 |
 | `4a95379` | **闭环补齐**：B4 群回执（outbox 表 + 迁移同事务入队 + 启动重放/轮询，回执以 system 消息 + `ticket_result` 事件进群）；B5 控制命令（`Gate.ExecuteCommand` 落 `/accept /return /cancel /status`，**唯一到 done 的路径**；群消息拦截 + `POST /api/tickets/:id/command` 同一条写路径 + 工单页操作条）；四处断头（wall_clock、spent_tokens、answer_ticket 唤醒、总管只对群会话生效、并发计数按 owner）；`close_ticket`；真库测试一跑就红四类问题全修（含 SQLSTATE 23505 判重、夹具隔离 + `TestMain` 自清理） |
 | `56caf59` | **B0 真跑第一轮修洞**：`assign_ticket` 把 `bot_id` 落到列（此前只进审计 detail，执行器读列→空 role→`role "" not allowed`）；强制角色（总管）不再吃 `settings.top_level` 预挂载（`web_search` 曾出现在"没有手"的总管工具面）；`Executor` 遇空 Bot 给可读原因 |
+| `26d5acd` | **D3 讨论模式**：`/discuss` `/resume` 落状态机（`running ↔ discussing`）+ 给 Worker 投话；`tool.Registry` 硬门按工单状态只放行只读白名单（闭包读取器，状态一变立即生效）；命令解析修正（整句当说明、候选集按命令分）；工单页多两个按钮 |
 | `97d9c15` | **D1/D2 最小面**：`POST /api/tickets/:id/thread`（运行中邮箱注入 / 终态复活重跑 / 无执行者 409）；`GET /api/tickets/:id` 带 `thread.agent_id`；`@Bot` 按群成员名解析后投进它的在办单（最长前缀 + 边界，失败回候选名单）；`TicketDetail` 增留言区 |
 | `8761bf5` | **C2 后半（事件档）**：`Core.SetStatusObserver` 在每次建单/迁移后播 `ticket_status`（元数据进 `detail_json`）；`AppendTicketStatusEvent` 懒恢复会话后再落事件（回合结束后的 `/accept` 也能播）；群页收到工单类事件即去抖重拉，6 秒轮询降级为 20 秒兜底 |
 | `c9f4ea8` | **B0 收口**：`/return` 退回后自动重派同一 Bot（`Gate.Redispatch` + `cmdReturn` + `redispatchCtx` 补父 Agent 身份）；总管提示词去掉"退回后要 assign"；6 个真库用例补 DSN 未设即 skip |
