@@ -39,6 +39,8 @@ type superagentWiring struct {
 	Deps *superagent.TicketToolDeps
 	// Tickets 已注册进 Registry 的工单工具（供自检/测试断言工具面）。
 	Tickets []tool.Tool
+	// Workers 已注册的 Worker 管理工具（S1：create_worker）。
+	Workers []tool.Tool
 }
 
 // wireSuperAgent 装配 SuperAgent 的工单控制面并把工具注册进 Registry。
@@ -55,6 +57,7 @@ func wireSuperAgent(
 	disp *subagent.Dispatcher,
 	toolRegistry *tool.Registry,
 	owner string,
+	workersRoot string,
 ) *superagentWiring {
 	if pgStore == nil || toolRegistry == nil {
 		return nil
@@ -126,7 +129,50 @@ func wireSuperAgent(
 	}
 	log.Printf("[bootstrap] superagent: 注册 %d 个工单工具（core+executor 接线完成）", len(tickets))
 
-	return &superagentWiring{Core: core, Executor: exec, Gate: superagent.NewGate(), Deps: deps, Tickets: tickets}
+	// Worker 管理工具（S1）：create_worker 在专用区造人 + 建目录。
+	//
+	// 名字册写入走的是"内存 roster 同步 + DB upsert"两步：只写 DB 不会让新 Worker
+	// 立刻能接单（Router 的 list_bots 读 roster），只写内存重启就丢。
+	workerDeps := &superagent.WorkerToolDeps{
+		Owner:       owner,
+		WorkersRoot: workersRoot,
+		BotLookup: func(ctx context.Context, botID string) (store.BotRow, bool, error) {
+			b, ok := lookupBotRow(ctx, pgStore.DB(), botID)
+			return b, ok, nil
+		},
+		BotCreate: func(ctx context.Context, spec bot.BotSpec) error {
+			row := store.BotSpecToRow(store.BotSpecInput{
+				ID: spec.ID, Owner: spec.Owner, Name: spec.Name, Avatar: spec.Avatar,
+				Persona: spec.Persona, Duties: spec.Duties, Description: spec.Description,
+				Tools: spec.Tools, Skills: spec.Skills, ModelID: spec.ModelID,
+				Thinking: spec.Thinking, Temperature: spec.Temperature,
+				WallClockMin: spec.WallClockMin, MaxParallel: spec.MaxParallel,
+				AskBudget: spec.AskBudget, Builtin: spec.Builtin, Enabled: spec.Enabled,
+			})
+			if err := store.UpsertBot(ctx, pgStore.DB(), row); err != nil {
+				return err
+			}
+			// 名册热更新：不 Put 的话这个 Worker 在重启前都接不到单
+			// （Router 的 list_bots 读 roster，Executor 的 roster.Get 也读它）。
+			if roster != nil {
+				roster.Put(spec)
+			}
+			return nil
+		},
+		DirUpsert: func(ctx context.Context, row store.WorkerDirRow) (*store.WorkerDirRow, error) {
+			return store.UpsertWorkerDir(ctx, pgStore.DB(), row)
+		},
+	}
+	workers := superagent.WorkerTools(workerDeps)
+	for _, tl := range workers {
+		toolRegistry.Register(tl)
+	}
+	log.Printf("[bootstrap] superagent: 注册 %d 个 Worker 管理工具（workers_root=%s）", len(workers), workersRoot)
+
+	return &superagentWiring{
+		Core: core, Executor: exec, Gate: superagent.NewGate(),
+		Deps: deps, Tickets: tickets, Workers: workers,
+	}
 }
 
 // shouldInjectSupervisor 决定是否把会话顶层交给总管（bot_router）。

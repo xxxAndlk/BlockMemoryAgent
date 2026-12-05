@@ -242,9 +242,17 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 	if threadID == "" {
 		threadID = t.ID
 	}
-	// 群目录约束（batch B6，计划 D24）：工单必挂一个存在的群；目录默认取群目录，
-	// 可以在群目录内收窄，不能跑到外面。群边界不是分类标签——否则“踢出群”
-	// 只影响派工名单，不影响产出落地位置。
+	// 群目录约束（batch B6，计划 D24 → S1 改定，2026-12-06）。
+	//
+	// 旧口径：工单必挂一个**有目录**的群，工单目录必须在群目录内。这条把「监昕某个
+	// 微信群消息」这类任务彻底堵死——它们本来就不该有目录，也谈不上挂在哪个项目下。
+	//
+	// 新口径（SuperAgent 架构）：
+	//   - 群 → 可选的**协作房间**，不再是建单前置。`group_id` 为空直接放行。
+	//   - 群目录只在**群目录非空且工单目录也非空**时当写边界用（保留 S7 前的存量约束，
+	//     确保已有群项目的产物仍不会跑到外面）。
+	//   - 群没有目录 → 不再报错，工单目录照建单传入（可能为空）。
+	//   - 工单目录为空 → 合法（无目录任务），ProjectKey 保持空串（上下文键 (bot_id, ∅)）。
 	if gid := strings.TrimSpace(t.GroupID); gid != "" {
 		g, ok, err := store.GetBotGroup(ctx, c.db, t.Owner, gid)
 		if err != nil {
@@ -254,18 +262,25 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 			return nil, fmt.Errorf("create ticket: group %s not found（工单必须挂到一个存在的群）", gid)
 		}
 		groupDir := strings.TrimSpace(g.WorkDir)
-		if groupDir == "" {
-			return nil, fmt.Errorf("create ticket: group %s has no work_dir（群没有目录就不能开单）", gid)
-		}
-		if strings.TrimSpace(t.WorkDir) == "" {
+		// 工单未指定目录时按群目录补——群有目录说明这是个项目型的群，
+		// 新单默认落在项目里是用户预期。群也没目录就留空。
+		if strings.TrimSpace(t.WorkDir) == "" && groupDir != "" {
 			t.WorkDir = groupDir
 		}
-		if inside, err := withinDir(groupDir, t.WorkDir); err != nil || !inside {
-			if err != nil {
-				return nil, fmt.Errorf("create ticket: work_dir %q: %w", t.WorkDir, err)
+		// 写边界只在两个目录都非空时校验：无目录任务不该被“群目录”无故绑定上。
+		if groupDir != "" && strings.TrimSpace(t.WorkDir) != "" {
+			if inside, err := withinDir(groupDir, t.WorkDir); err != nil || !inside {
+				if err != nil {
+					return nil, fmt.Errorf("create ticket: work_dir %q: %w", t.WorkDir, err)
+				}
+				return nil, fmt.Errorf("create ticket: work_dir %q 不在群目录 %q 内", t.WorkDir, groupDir)
 			}
-			return nil, fmt.Errorf("create ticket: work_dir %q 不在群目录 %q 内", t.WorkDir, groupDir)
 		}
+	}
+	// ProjectKey 缺省推导：有目录而调用方没给时，按目录算（旧行为）；
+	// 无目录任务保持空串——它是 (bot_id, ∅) 这个上下文键的一半，不能填值。
+	if strings.TrimSpace(t.ProjectKey) == "" && strings.TrimSpace(t.WorkDir) != "" {
+		t.ProjectKey = store.ProjectKeyForDir(t.WorkDir)
 	}
 	row := store.TicketRow{
 		ID: t.ID, Owner: t.Owner, SessionID: t.SessionID, GroupID: t.GroupID,

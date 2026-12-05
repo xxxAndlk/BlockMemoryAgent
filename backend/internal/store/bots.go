@@ -450,3 +450,62 @@ func BackfillLegacyCustomPosts(ctx context.Context, db *sql.DB) (int64, error) {
 	}
 	return res.RowsAffected()
 }
+
+// BotSpecToRow 把运行时的 BotSpec 落成持久化行（写库前调用）。
+//
+// 为什么放在 store 包而不是 server：superagent 的 create_worker 也要写 Bot，
+// 而它不能 import server（依赖方向：control 面 → store，不经过适配层）。
+// 两处共用同一份转换，避免 tools/skills 的 JSON 序列化规则在两处漂移。
+func BotSpecToRow(s BotSpecInput) BotRow {
+	toolsJSON, _ := json.Marshal(orEmptyStrings(s.Tools))
+	skillsJSON, _ := json.Marshal(orEmptyStrings(s.Skills))
+	return BotRow{
+		ID:           s.ID,
+		Owner:        s.Owner,
+		Name:         s.Name,
+		Avatar:       s.Avatar,
+		Persona:      s.Persona,
+		Duties:       s.Duties,
+		Description:  s.Description,
+		Tools:        string(toolsJSON),
+		ModelID:      s.ModelID,
+		Skills:       string(skillsJSON),
+		Thinking:     s.Thinking,
+		Temperature:  s.Temperature,
+		WallClockMin: s.WallClockMin,
+		MaxParallel:  s.MaxParallel,
+		AskBudget:    s.AskBudget,
+		Builtin:      s.Builtin,
+		Enabled:      s.Enabled,
+	}
+}
+
+// BotSpecInput BotSpec 的字段镜像（store 不 import bot 包：bot 依赖 store 的接口
+// 在 roster 里，反向 import 会成环）。字段一一对应，由调用方填。
+type BotSpecInput struct {
+	ID           string
+	Owner        string
+	Name         string
+	Avatar       string
+	Persona      string
+	Duties       string
+	Description  string
+	Tools        []string
+	Skills       []string
+	ModelID      string
+	Thinking     string
+	Temperature  float64
+	WallClockMin int
+	MaxParallel  int
+	AskBudget    int
+	Builtin      bool
+	Enabled      bool
+}
+
+// orEmptyStrings nil 切片 → 空切片（JSON 序列化出 [] 而不是 null）。
+func orEmptyStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}

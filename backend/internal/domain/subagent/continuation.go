@@ -115,8 +115,16 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 	// Bot 模式（2026-12-02）：WorkDir 非空时注入 ctx，让本次尝试在工单自己的工作目录里执行。
 	// 只在非空时注入——空值保持既有行为（回落 Dispatcher 默认目录），
 	// 这样扩展不会改变 C-03/C-06 现有调用方的语义。
+	//
+	// 无目录任务（S1，2026-12-06）：**工单派发（worker=true）且目录为空**与
+	// “没设目录”是两回事——前者是用户明确要一个不碰文件的任务（监昕类），
+	// 不能静默回落到进程 cwd。用 WithNoWorkDir 显式标记，Registry 据此拒掉
+	// 一切解析路径/起子进程的工具。C-03 固定叶角色（worker=false）不受影响：
+	// 它们仍走旧语义（空目录 = 回落默认目录）。
 	if wd := strings.TrimSpace(spec.WorkDir); wd != "" {
 		ctx = tool.WithWorkDir(ctx, wd)
+	} else if worker {
+		ctx = tool.WithNoWorkDir(ctx)
 	}
 	binding := &team.TaskBinding{
 		SessionID: spec.SessionID, PlanVersion: spec.PlanVersion,

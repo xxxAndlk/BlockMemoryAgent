@@ -284,8 +284,11 @@ func TestTicketToolsMatchRouterWhitelist(t *testing.T) {
 		implemented[tl.Name()] = true
 	}
 	for _, want := range RouterTools {
-		if want == "ask_user" || want == "send_message" {
+		switch want {
+		case "ask_user", "send_message":
 			continue // 这两个是既有工具，不由本包实现
+		case "create_worker":
+			continue // S1：由 WorkerTools 实现（worker_tool_test.go 对拍）
 		}
 		if !implemented[want] {
 			t.Errorf("RouterTools 声明了 %q，但 superagent 没有实现它", want)

@@ -25,15 +25,19 @@ import (
 // 两者的工具面与成本profile 完全不同。共用 ID 会让白名单互相污染。
 const RouterRoleID = "bot_router"
 
-// RouterTools Router 的工具白名单（13 个）。
+// RouterTools Router 的工具白名单（14 个，S1，2026-12-06）。
 //
-// 分四组，全部是"工单与消息"类，**没有一个能执行**：
+// 分五组，全部是"工单 / 名册 / 消息"类，**没有一个能执行**：
 //   - 开单：create_ticket / split_ticket / update_ticket
 //   - 派工：assign_ticket / reroll_ticket
+//   - 造人：create_worker（S1 新增：在专用区建 Worker + 目录）
 //   - 问答：ask_user / answer_ticket / forward_ticket / close_ticket
 //   - 查询：list_tickets / get_ticket / list_bots / send_message
 //
 // 刻意不含：WriteFile/EditFile/ReadFile/RunCommand/HTTPGet/浏览器/生图生视频。
+//
+// create_worker 为什么算"不干活"：它建的是**名册行与空目录**，不写业务文件、
+// 不起进程。真正干活的是被造出来的 Worker（它有独立的工具面与工单账本）。
 var RouterTools = []string{
 	"create_ticket",
 	"split_ticket",
@@ -44,6 +48,7 @@ var RouterTools = []string{
 	"answer_ticket",
 	"forward_ticket",
 	"close_ticket",
+	"create_worker",
 	"list_tickets",
 	"get_ticket",
 	"list_bots",

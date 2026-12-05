@@ -405,9 +405,13 @@ func ProjectKeyForDir(dir string) string {
 	if abs, err := filepath.Abs(d); err == nil {
 		d = abs
 	}
+	// .git 可以是目录（普通仓库），也可以是文件（worktree / submodule）。
+	// 旧实现只认目录，worktree 里的项目会一路爬到文件系统根，把整个盘当成
+	// 一个"项目"——同一块盘上所有项目共享一个记忆作用域，这正是用户报的
+	// "换项目还在引用上一个项目的经验"。文件形态一律按仓库根处理。
 	cur := d
 	for {
-		if st, err := os.Stat(filepath.Join(cur, ".git")); err == nil && st.IsDir() {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
 			return NormalizeProjectKey(cur)
 		}
 		parent := filepath.Dir(cur)

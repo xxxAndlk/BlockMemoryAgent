@@ -147,8 +147,12 @@ fixed_roles:
     description: 大群入口：把用户消息拆成工单、派给合适的 Bot，自己不执行任务
     keywords: ["总管", "路由", "派工", "superagent", "router", "拆任务"]
     skills: []
+    # create_worker（S1，2026-12-06）：花名册里确实没有合适的人时造一个
+    # （可选在专用区按 <bot_id>/<project_slug> 建工作目录）。它建的是名册行与空目录，
+    # 不写业务文件、不起进程——真正干活的是被造出来的 Worker。
     tools: [create_ticket, split_ticket, update_ticket, assign_ticket, reroll_ticket,
-            ask_user, answer_ticket, forward_ticket, close_ticket, list_tickets, get_ticket,
+            ask_user, answer_ticket, forward_ticket, close_ticket, create_worker,
+            list_tickets, get_ticket,
             list_bots, send_message]
     model_config:
       model_ref: doubao-seed-2.0-mini # 轻量档：只做拆分与转述，不产出长文本。连接参数见 config/models.json

@@ -808,6 +808,27 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 		}
 	}
 
+	// 无工作目录硬门（S1，2026-12-06）：任务被显式标成「没有工作目录」（典型：监听
+	// 某个微信群消息）时，一切需要目录的工具直接拒绝。
+	//
+	// **为什么必须挡在读侧而不只挡写侧**：WithWorkDir 对空串是 no-op，workDirOf 便
+	// 回落 Executor 默认目录（最终是进程 cwd）。若不挡，这个任务的 ReadFile("a.txt")
+	// 会去读**服务启动目录**的文件，WriteFile 会写进去——用户看到的“监听任务”悄悄
+	// 在程序目录里堆文件。"没有目录"必须是硬事实，不能是一句提示。
+	//
+	// 用**黑名单而不是白名单**：讨论模式要挡的是“所有副作用”（面太宽，只能白名单）；
+	// 这里的风险面很窄——只有“解析路径”与“起子进程”两类。黑名单不会误伤
+	// ask_user / send_message / 查询类工具 / 搜索类插件这些不需要目录的能力。
+	if NoWorkDirFromContext(ctx) {
+		if noWorkDirBlockedTools[name] {
+			log.Printf("[tool] no-workdir deny: tool=%s", name)
+			result := &Result{Tool: name, Category: ResultCategoryValidationRejected, Error: ErrNoWorkDir.Error()}
+			r.fillResult(ctx, result, args)
+			r.emitResult(ctx, result)
+			return result, nil
+		}
+	}
+
 	// GUI 确定性路由与执行上限：在真实副作用发生前拦截错误通道、重复导航和
 	// 人工接管期间的后续动作。拒绝作为普通工具结果回灌，模型可立即换正确工具。
 	if guiResult, guiErr := r.beforeGUI(ctx, name, args); guiResult != nil || guiErr != nil {

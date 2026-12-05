@@ -5,6 +5,7 @@ package tool
 // strings 用于字符串前缀判断与空白处理。
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -432,6 +433,35 @@ func WorkDirFromContext(ctx context.Context) string {
 	return ""
 }
 
+// noWorkDirKey 「本任务没有工作目录」标记的 context 键。
+//
+// 为什么需要它：WithWorkDir 对空串是 no-op，而 workDirOf 在 ctx 没注入时回落
+// Executor 的默认目录（最终是进程 cwd）。两者叠加的结果是——一个**明确没有
+// 工作目录**的任务（典型：监听某个微信群消息）向 WriteFile 传相对路径时，会
+// 悄悄写到服务启动目录里去。空串表达不了「没有」与「没设」的区别，所以单起
+// 一个标记。
+type noWorkDirKey struct{}
+
+// WithNoWorkDir 标记本任务没有工作目录（S1，2026-12-06）。
+//
+// 派工侧（subagent.dispatchBound）在工作目录为空时注入它，工具节点据此拒掉
+// 一切读写文件的调用，而不是回落 cwd。
+func WithNoWorkDir(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noWorkDirKey{}, true)
+}
+
+// NoWorkDirFromContext 本任务是否被显式标记为「无工作目录」。
+func NoWorkDirFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(noWorkDirKey{}).(bool)
+	return v
+}
+
+// ErrNoWorkDir 无工作目录任务尝试碰文件时返回的错误（可读、可判定）。
+//
+// 文案写清「该怎么办」而不只是「不许」：Worker 看到后能自己改用监听/查询类做法，
+// 而不是反复重试同一个写文件调用。
+var ErrNoWorkDir = errors.New("本任务没有工作目录，不能读写文件；如需落盘请让路由为它指定目录")
+
 // resolvePath 将路径解析为相对于会话工作目录（ctx 注入值优先，见 workDirOf）的绝对路径。
 // 如果传入的 path 已经是绝对路径，则原样返回。
 func (e *Executor) resolvePath(ctx context.Context, path string) string {
@@ -505,4 +535,27 @@ var discussReadOnlyTools = map[string]bool{
 	"ask_user": true, "send_message": true, "ShowArtifact": true, "widget_list": true,
 	// 工单只读
 	"get_ticket": true, "list_tickets": true, "list_bots": true, "list_models": true, "list_roles": true,
+}
+
+// noWorkDirBlockedTools 无工作目录任务**不能**用的工具（S1，2026-12-06）。
+//
+// 判据很窄：会解析相对路径（readPath/**resolvePath**）、或会起子进程（cmd.Dir）、
+// 或把根目录当成写出位置的工具。其余能力（提问、协作、查工单、记忆检索、
+// 不需要目录的插件）统统放行——监听微信群这类任务靠的就是它们。
+//
+// 这里用**黑名单**而不是白名单（与讨论模式相反），理由见 registry.Dispatch 处的注释：
+// 风险面只有“路径解析 + 子进程”两类，而白名单会误伤整个插件与查询面，
+// 那才是这个任务类型的主场。
+var noWorkDirBlockedTools = map[string]bool{
+	// 文件读写与遍历（readPath / resolvePath）
+	"ReadFile": true, "WriteFile": true, "EditFile": true, "ListDir": true,
+	"SearchInFiles": true, "ReadMedia": true, "RestoreFile": true,
+	// 起子进程（cmd.Dir = workDirOf）
+	"RunCommand": true, "CallExternalAgent": true,
+	// 工程产物与项目文档（都落在 workDir/.bma 下）
+	"WriteSpec": true, "RefreshProjectDoc": true,
+	"ShowArtifact": true, "widget_save": true, "widget_delete": true,
+	"widget_push_data": true, "widget_restore": true, "WriteSharedMemory": true,
+	// 代码版本控制（对内含仓库目录做操作）
+	"GitStatus": true, "GitDiff": true, "GitLog": true, "GitBlame": true,
 }

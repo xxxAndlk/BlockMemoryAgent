@@ -397,7 +397,14 @@ type AgentConfig struct {
 	// DefaultWorkDir 新会话未选工作目录时的默认目录：相对路径按安装目录（BMA_HOME）解析，
 	// 绝对路径原样；空=保持旧行为（回落进程 cwd，即服务从哪儿启动就用哪儿）。
 	// bootstrap 启动时 MkdirAll，见 resolveDefaultWorkDir。
-	DefaultWorkDir             string `yaml:"default_workdir"`
+	DefaultWorkDir string `yaml:"default_workdir"`
+	// WorkersRoot Worker 工作目录专用区（S1，2026-12-06）：任务需要落盘时，
+	// 在该区下按 <bot_id>/<project_slug> 给 Worker 建目录，与用户自己的目录隔离。
+	// 语义与 DefaultWorkDir 一致：相对路径按安装目录（BMA_HOME）解析，绝对路径原样；
+	// 空 = 回落 <BMA_HOME>/workers（**不回落进程 cwd** —— 专用区必须在安装目录下，
+	// 否则换台机器/换个启动目录就写飞了）。bootstrap 启动时 MkdirAll，见
+	// resolveWorkersRoot。
+	WorkersRoot                string `yaml:"workers_root"`
 	ContextWindow              int    `yaml:"context_window"`                 // Agent 上下文窗口（token 数），用于 Watchdog / 装配预算
 	ReadFileMaxChars           int    `yaml:"read_file_max_chars"`            // ReadFile / SearchInFiles 输出截断字符数
 	RunCommandMaxOutput        int    `yaml:"run_command_max_output"`         // RunCommand 输出截断字符数

@@ -327,6 +327,16 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	} else {
 		log.Printf("[bootstrap] default session workdir: %s (config agent.default_workdir=%s)", workDir, cfg.Agent.DefaultWorkDir)
 	}
+	// Worker 目录专用区（S1，2026-12-06）：无目录/需落盘的 Worker 在
+	// <workers_root>/<bot_id>/<project_slug> 下建目录。空配置回落 BMA_HOME/workers
+	// （**不回落 cwd**：专用区必须在安装目录下，否则换个启动目录就找不回目录）。
+	// 建不出属启动硬失败，与 default_workdir 同口径。
+	workersRoot, err := resolveWorkersRoot(cfg.Agent.WorkersRoot)
+	if err != nil {
+		closeStores(pgStore, redisStore)
+		return nil, err
+	}
+	log.Printf("[bootstrap] workers root: %s (config agent.workers_root=%q)", workersRoot, cfg.Agent.WorkersRoot)
 	var skillPool *skill.Pool
 	if paths.SkillPath == "" {
 		skillPool = skill.NewPool()
@@ -1671,7 +1681,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// **必须在 role_tool_gate 之前完成注册**（gate 的 resolver 是延迟取值，注册表
 	// 先于首次 Dispatch 齐备即可）；roles.yaml 里 bot_router 的白名单已含这些工具名，
 	// 注册晚一步 Router 首调就报"未知工具"。
-	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, botOwner)
+	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, botOwner, workersRoot)
 	if superWiring == nil {
 		log.Printf("[bootstrap] [WARN] SuperAgent 装配跳过（工单能力不可用，其余功能不受影响）")
 	} else if inject, reason := shouldInjectSupervisor(
@@ -2281,6 +2291,7 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"bots":                   store.EnsureBotsSchema,              // Bot 模式（migration 023）名册
 		"tickets":                store.EnsureTicketSchema,            // Bot 模式（migration 024）工单三表
 		"bot_groups":             store.EnsureBotGroupSchema,          // Bot 模式（migration 025）群两表
+		"worker_dirs":            store.EnsureWorkerDirsSchema,        // SuperAgent S1（migration 030）Worker 目录专用区
 		"outbox":                 store.EnsureOutboxSchema,            // Bot 模式（migration 029）群回执发件箱
 	} {
 		if err := fn(ctx, pgStore.DB()); err != nil {
