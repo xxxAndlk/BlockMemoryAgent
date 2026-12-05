@@ -405,6 +405,10 @@ type AgentConfig struct {
 	// 否则换台机器/换个启动目录就写飞了）。bootstrap 启动时 MkdirAll，见
 	// resolveWorkersRoot。
 	WorkersRoot                string `yaml:"workers_root"`
+	// WorkerHotResident 工单 Worker 走热驻槽（S3，2026-12-06）：true = 同一
+	// (bot_id, project_key) 复用同一实例、上下文跨任务累积；false = 一单一隔离（默认）。
+	// 依赖 domain_hot_resident_enabled 同时为 true（热驻池本身要先建起来）。
+	WorkerHotResident          bool   `yaml:"worker_hot_resident"`
 	ContextWindow              int    `yaml:"context_window"`                 // Agent 上下文窗口（token 数），用于 Watchdog / 装配预算
 	ReadFileMaxChars           int    `yaml:"read_file_max_chars"`            // ReadFile / SearchInFiles 输出截断字符数
 	RunCommandMaxOutput        int    `yaml:"run_command_max_output"`         // RunCommand 输出截断字符数

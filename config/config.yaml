@@ -165,6 +165,11 @@ agent:
   # 2026-12-05 起默认开：B4 回执 / B5 控制命令 / 启动对账已补齐，真库测试全绿；
   # 仍未做的是「真实模型实跑」（B0），失败时把这里改回 false 即恢复旧路径。
   bot_mode_enabled: true
+  # 工单 Worker 长驻（S3，2026-12-06）：true = 同一 (bot_id, project_key) 复用同一个
+  # Agent 实例，上下文跨任务累积（读过什么、试过什么、上一单结论都还在）；false =
+  # 一单一隔离（默认，旧行为）。要求 domain_hot_resident_enabled 同时为 true
+  #（热驻池要先建起来）；只开这个不开那个时启动会告警并退回一单一隔离。
+  worker_hot_resident: false
   # -- C-03 依赖就绪自动调度（默认关闭；计划任务需显式 role_id+task 才进入调度）--
   auto_dispatch_enabled: false       # 总开关；关闭时只保留通知式依赖门与人工派发
   auto_dispatch_rescan_sec: 5        # 兜底扫描间隔（秒）；零 LLM 调用

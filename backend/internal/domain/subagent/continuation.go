@@ -142,9 +142,18 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 	if worker && spec.WallClockMin > 0 {
 		wallClock = time.Duration(spec.WallClockMin) * time.Minute
 	}
+	// Worker 长驻槽键（S3）：执行器按 (bot_id, project_key) 算好放在 ctx 里。
+	//
+	// 与 reuse_agent_id 的区别很重要：那个是"唤醒一个**已存在**的槽"（槽不在就报
+	// not found），这里是"按这个键**新建或命中**槽"。Worker 第一次派活时槽压根
+	// 不存在，用 reuse 语义会直接被拒。所以另走 opts.slotKey。
+	slotKey := ""
+	if worker {
+		slotKey = tool.WorkerSlotKeyFromContext(ctx)
+	}
 	id, res := d.dispatchOne(ctx, roleID, spec.Domain, spec.Task, spec.Responsibility,
 		spec.Mode, spec.VerifyKind, spec.ToolsHint, spec.SkillsHint, nil, "", wallClock, "", "",
-		&dispatchOpts{binding: binding, worker: worker})
+		&dispatchOpts{binding: binding, worker: worker, slotKey: slotKey})
 	if res != nil {
 		return "", fmt.Errorf("%s", res.Error)
 	}

@@ -252,6 +252,28 @@ func (d *Dispatcher) WithDomainHotResident(cfg domainHotConfig) *Dispatcher {
 	return d
 }
 
+// WithWorkerHotResident 让工单 Worker 也走热驻槽（S3，2026-12-06）。
+//
+// 独立于 WithDomainHotResident：那个开关控制"LLM 编排者可以复用领域专家"，
+// 这个控制"同一个 Worker 接着干同一类活"。两者都要求热驻本身已启用
+//（hotEnabled），这里只决定**工单派发**要不要走那条路。
+//
+// 默认 false = 一单一隔离。开启后槽键是 (bot_id, project_key)：同一 Bot 在同一
+// 项目上复用同一个 Agent 实例，换项目就换槽（上下文不串）。
+func (d *Dispatcher) WithWorkerHotResident(enabled bool) *Dispatcher {
+	d.workerHotResident = enabled
+	return d
+}
+
+// WorkerHotResidentEnabled 工单 Worker 是否走热驻（S3）。
+//
+// 两个条件都要满足：开关开了 **且** 热驻池真的建起来了（domain_hot_resident_enabled）。
+// 只判开关会让"开了 worker 但没开 domain 热驻"的配置下算出一个永远命中不了的键，
+// 派发侧还得再判一次——不如在这里收口，调用方拿到的就是"能不能复用"。
+func (d *Dispatcher) WorkerHotResidentEnabled() bool {
+	return d != nil && d.workerHotResident && d.hotEnabled()
+}
+
 // hotEnabled 报告热驻是否开启。
 func (d *Dispatcher) hotEnabled() bool {
 	return d.hotCfg.Enabled && d.pool != nil
@@ -270,6 +292,20 @@ func (d *Dispatcher) slotPaused(sessionID, id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state == slotRunning && s.suspended
+}
+
+// slotByID 按槽 ID 全局查（不限会话）。Worker 长驻槽用（S3）：
+// Worker 槽键 (bot_id, project_key) 与"哪个会话派的活"无关，同一个后端工程师
+// 今天在这个群干、明天在那个群干，都是同一个人、同一个上下文。
+func (p *domainPool) slotByID(id string) *domainSlot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, m := range p.bySess {
+		if s, ok := m[id]; ok {
+			return s
+		}
+	}
+	return nil
 }
 
 // slot 按会话+ID 取热驻槽。
@@ -1612,6 +1648,21 @@ func (d *Dispatcher) DestroyAllIdle() {
 //     agent_messages 重建 dormant 槽，落入同一 idle 唤醒序列（惰性启动 supervisor）。
 //   - 槽不存在且不可冷恢复/已销毁：返回错误提示新建。
 //
+// dispatchToIdleSlotByKey Worker 长驻的投递入口（S3，2026-12-06）：按**槽键**找槽，不限会话。
+//
+// 与 dispatchToIdleSlot 的差别（其余复用同一条投递序列，避免两份语义分叉）：
+//  1. 查槽范围是全局：Worker 槽键 (bot_id, project_key) 本就不属于某个会话；
+//  2. 找不到时返回 ("", nil) 而不是 not found —— Worker 第一次派活时槽必然不存在，
+//     调用方据此用同一个键新建，后续同一个键都会命中它。
+//  3. 不做会话归属校验（同上：Worker 的槽跨会话复用是设计意图）。
+func (d *Dispatcher) dispatchToIdleSlotByKey(ctx context.Context, parentID, slotKey, task string, wallClock time.Duration, mode, verifyKind string) (string, *tool.Result) {
+	s := d.pool.slotByID(slotKey)
+	if s == nil {
+		return "", nil
+	}
+	return d.dispatchToFoundSlot(ctx, parentID, s, slotKey, task, wallClock, mode, verifyKind)
+}
+
 // 返回 subAgentID 与错误结果。
 func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgentID, task string, wallClock time.Duration, mode, verifyKind string) (string, *tool.Result) {
 	sessionID := sessionIDFromAgentID(parentID)
@@ -1632,10 +1683,21 @@ func (d *Dispatcher) dispatchToIdleSlot(ctx context.Context, parentID, reuseAgen
 	if s == nil {
 		return "", &tool.Result{Error: fmt.Sprintf("reuse_agent_id %s not found（已销毁或不存在），请用 role_id=domain 新建", reuseAgentID), Category: tool.ResultCategoryValidationRejected}
 	}
-	// 校验槽归属（跨会话误用防御）。
+	// 校验槽归属（跨会话误用防御）。Worker 路径不经过这里（dispatchToFoundSlot 直接收口）。
 	if tool.SessionIDFromContext(ctx) != "" && tool.SessionIDFromContext(ctx) != s.sessionID {
 		return "", &tool.Result{Error: fmt.Sprintf("reuse_agent_id %s belongs to another session", reuseAgentID), Category: tool.ResultCategoryValidationRejected}
 	}
+	return d.dispatchToFoundSlot(ctx, parentID, s, reuseAgentID, task, wallClock, mode, verifyKind)
+}
+
+// dispatchToFoundSlot 槽已定位之后的共用投递体（idle 唤醒 / 忙碌入队 / 暂停拦截）。
+//
+// 抽出来是为了让 reuse_agent_id（按会话+ID 找槽）与 Worker 槽键（按全局键找槽）
+// 共用同一份投递语义 —— 两份实现必然会在某个边界上分叉（队列满、销毁竞态、
+// 暂停拦截的顺序），那是 bug 的温床。
+func (d *Dispatcher) dispatchToFoundSlot(ctx context.Context, parentID string, s *domainSlot, refID, task string, wallClock time.Duration, mode, verifyKind string) (string, *tool.Result) {
+	reuseAgentID := refID
+	sessionID := s.sessionID
 
 	// stopCtx 刷新（TODO 第10④）：会话恢复后 stopCtx 已重建（旧值随上次 Stop 取消），
 	// 复用/入队前换绑本次 runCtx 携带的新基底，防新任务继承已取消 context 秒死。

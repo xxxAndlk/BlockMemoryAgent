@@ -1304,6 +1304,12 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		MaxPerSession:  cfg.Agent.DomainIdleMaxPerSession,
 		TaskQueueLen:   cfg.Agent.DomainIdleTaskQueueLen,
 	})
+	// 工单 Worker 热驻（S3，2026-12-06）：默认关。开启后同一 (bot_id, project_key)
+	// 复用同一 Worker 实例，上下文跨任务累积；关闭即回到一单一隔离。
+	subAgentDispatcher.WithWorkerHotResident(cfg.Agent.WorkerHotResident)
+	if cfg.Agent.WorkerHotResident && !cfg.Agent.DomainHotResidentEnabled {
+		log.Printf("[bootstrap] [WARN] agent.worker_hot_resident=true 但 domain_hot_resident_enabled=false：热驻池未建，Worker 仍按一单一隔离跑")
+	}
 	if cfg.Agent.DomainHotResidentEnabled && (cfg.Agent.DomainReuseRosterInject == nil || *cfg.Agent.DomainReuseRosterInject) {
 		// 空闲领域清单注入：MetaAgent 每轮见【空闲领域Agent】段，自主判定强相关复用 vs 弱相关新建。
 		agentSvc.SetIdleRosterProvider(subAgentDispatcher)

@@ -456,6 +456,32 @@ func NoWorkDirFromContext(ctx context.Context) bool {
 	return v
 }
 
+// workerSlotKeyKey Worker 长驻槽键（S3，2026-12-06）。
+//
+// 语义：同一个键复用同一个 Agent 实例。工单执行器按 (bot_id, project_key) 算出它，
+// 派发侧拿它当 reuse_agent_id 去命中热驻槽 —— 于是同一个 Worker 在同一个项目上
+// 接着干时，上下文（读过什么、试过什么、结论）跨任务累积。
+//
+// 为什么用 ctx 而不是给 AutoTaskSpec 加字段：这个键只在"要不要复用槽"这一处
+// 被读，加在 spec 上会让所有受控派发入口都多一个恒空字段。
+type workerSlotKeyKey struct{}
+
+// WithWorkerSlotKey 注入 Worker 长驻槽键。空串原样返回（一单一隔离）。
+func WithWorkerSlotKey(ctx context.Context, key string) context.Context {
+	if strings.TrimSpace(key) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, workerSlotKeyKey{}, key)
+}
+
+// WorkerSlotKeyFromContext 取 Worker 长驻槽键，未注入返回空串。
+func WorkerSlotKeyFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(workerSlotKeyKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // ErrNoWorkDir 无工作目录任务尝试碰文件时返回的错误（可读、可判定）。
 //
 // 文案写清「该怎么办」而不只是「不许」：Worker 看到后能自己改用监听/查询类做法，

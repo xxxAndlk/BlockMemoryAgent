@@ -233,6 +233,17 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		return err == nil && row != nil && row.Status == string(ticket.StatusDiscussing)
 	})
 
+	// Worker 长驻复用键（S3，2026-12-06）：(bot_id, project_key) 唯一。
+	//
+	// 无目录任务的 project_key 是空串 —— 那是一个**真实的键**（"这个人手上不带目录的
+	// 那摊活"），不是"没有键"：监听某群消息的 Worker 同样需要记得自己监听哪个群。
+	// 所以空 project_key 也编码进键里，用 ∅ 占位（不能用空串 —— 那会让
+	// WithWorkerSlotKey 当成"没设"而丢掉长驻）。
+	if r, ok := e.disp.(team.WorkerHotResidentReporter); ok && r.WorkerHotResidentEnabled() {
+		key := tk.BotID + "@" + projectKeyPart(tk.ProjectKey)
+		ctx = tool.WithWorkerSlotKey(ctx, key)
+	}
+
 	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
 		SessionID: tk.SessionID,
 		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
@@ -411,6 +422,15 @@ func attemptStatusFor(status string) string {
 	default:
 		return "failed"
 	}
+}
+
+// projectKeyPart 把 project_key 编码进复用键。空（无目录任务）用 ∅ 占位——
+// 它必须区别于"没设"（那是配置漏了），见调用处注释。
+func projectKeyPart(pk string) string {
+	if strings.TrimSpace(pk) == "" {
+		return "∅"
+	}
+	return pk
 }
 
 // buildSeedGoal 拼 Worker 的种子目标。

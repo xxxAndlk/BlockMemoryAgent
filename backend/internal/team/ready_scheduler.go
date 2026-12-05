@@ -71,6 +71,15 @@ type WorkerTaskDispatcher interface {
 	DispatchWorkerTask(ctx context.Context, spec AutoTaskSpec) (agentID string, err error)
 }
 
+// WorkerHotResidentReporter 报告工单 Worker 是否复用热驻槽（S3，2026-12-06）。
+//
+// 单独一个窄接口而不是塞进 WorkerTaskDispatcher：执行器只需要这一个布尔值来
+// 决定"要不要算复用键"，不该为此要求所有 WorkerTaskDispatcher 实现都实现它。
+// 用类型断言探测，未实现即当作 false（一单一隔离，旧行为）。
+type WorkerHotResidentReporter interface {
+	WorkerHotResidentEnabled() bool
+}
+
 // BoundTaskDispatcher 受控派发接口；subagent.Dispatcher 实现。
 type BoundTaskDispatcher interface {
 	DispatchBoundTask(ctx context.Context, spec AutoTaskSpec) (agentID string, err error)

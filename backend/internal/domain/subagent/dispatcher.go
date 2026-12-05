@@ -538,6 +538,14 @@ type Dispatcher struct {
 	hotCfg domainHotConfig
 	// pool 热驻 domain 槽池（hotCfg.Enabled 时由 WithDomainHotResident 初始化）。
 	pool *domainPool
+	// workerHotResident 工单 Worker 也走热驻槽（S3，2026-12-06）：开启后同一
+	// (bot_id, project_key) 复用同一个 Agent 实例，上下文跨任务累积。
+	//
+	// 默认 false = 一单一隔离（旧行为）。为什么做成独立开关而不是直接改 hotCfg：
+	// 两者的语义不同——domain 热驻是"LLM 编排者可以主动复用某个领域专家"，
+	// Worker 热驻是"同一个人接着干同一类活"，后者的隔离要求更弱、上下文要求更强。
+	// 分开关才能单独回退，也才能分别观察它们对基线的影响。
+	workerHotResident bool
 	// suspendStates 会话级挂起状态（sessionID -> *sessionSuspendState），
 	// 热驻模式下触限暂停波及全树：叶子与 domain 的 SuspendGate.Park 阻塞在 wake 上。
 	suspendStates sync.Map
@@ -3749,6 +3757,15 @@ type dispatchOpts struct {
 	// 「按 domain 类型生效」的编排续作——依赖门、同父同名活跃查重、热驻槽复用守卫、
 	// 热驻派发。理由见 DispatchWorkerTask。只有受控入口会置位；LLM 派发路径恒为 false。
 	worker bool
+	// slotKey 工单 Worker 的长驻槽键（S3，(bot_id, project_key) 编码）。
+	//
+	// 与 reuse_agent_id 的语义差别：reuse 是"唤醒一个**已存在**的槽"（槽不在就拒），
+	// slotKey 是"按这个键**新建或命中**槽"。Worker 第一次派活时槽还不存在，用 reuse
+	// 会被直接拒掉，所以两者必须分开。
+	//
+	// 槽 ID 就是键本身：同一个 (bot_id, project_key) 永远是同一个槽，于是同一个
+	// Worker 在同一个项目上接着干时，读过什么、试过什么、上一单的结论都还在上下文里。
+	slotKey string
 }
 
 // isWorker 是否为 Bot 模式工单派发。nil 接收者安全：dispatchOne 的 opts 可变参数允许不传。
@@ -4103,8 +4120,31 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 
 	// 热驻模式 domain 派发：走 supervisor 常驻 goroutine（idle_pool.go）。
 	// ctx 不带 deadline（墙钟由 slot timer 管理，挂起可停表）。
-	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) && !opt.isWorker() {
-		id, res := d.dispatchHotDomain(ctx, parentID, subAgentID, *roleDef, domain, task, responsibility, effectiveTimeout, taskBrief, started)
+	//
+	// S3（2026-12-06）：工单 Worker 在 workerHotResident 开启时也走这条路——
+	// 同一 (bot_id, project_key) 复用同一实例，上下文跨任务累积。
+	// **上面那道依赖门/同名查重仍然跳过**（`!opt.isWorker()` 没动）：那两条的拒绝
+	// 文案是写给 LLM 编排者的，工单执行器读到只会 failed。
+	workerHot := opt.isWorker() && d.workerHotResident
+	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) && (!opt.isWorker() || workerHot) {
+		// Worker 长驻：槽 ID 用稳定键（而非每次唯一的 subAgentID），于是后续派发
+		// 命中同一个槽。domain 热驻（非 worker）保持原样：它的 subAgentID 每次唯一，
+		// 复用靠 LLM 显式传 reuse_agent_id。
+		slotID := subAgentID
+		if opt != nil && strings.TrimSpace(opt.slotKey) != "" {
+			slotID = strings.TrimSpace(opt.slotKey)
+			// 槽已存在 → 当作复用（把新任务投进去，上下文接着用）。
+			// 不存在 → 下面用这个稳定 ID 新建，后续同一个键都会命中它。
+			//
+			// **跨会话命中是特性不是 bug**：Worker 槽键 (bot_id, project_key) 天生
+			// 与"哪个会话派的活"无关 —— 同一个后端工程师今天在这个群干、明天在那个
+			// 群干，都是同一个人。所以这里查槽要按池的全局索引查，不能用
+			// sessionIDFromAgentID(parentID)（那会把新会话的活永远派到新槽上）。
+			if id, res := d.dispatchToIdleSlotByKey(ctx, parentID, slotID, task, effectiveTimeout, mode, verifyKind); id != "" || res != nil {
+				return id, res
+			}
+		}
+		id, res := d.dispatchHotDomain(ctx, parentID, slotID, *roleDef, domain, task, responsibility, effectiveTimeout, taskBrief, started)
 		if res != nil {
 			return id, res
 		}
