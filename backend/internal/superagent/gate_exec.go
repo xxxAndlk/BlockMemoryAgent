@@ -11,7 +11,9 @@ package superagent
 //   - /return <id> 原因     pending_acceptance → ready（退回返工，attempt_no+1）
 //   - /cancel <id>          非终态 → cancelled
 //   - /status [id]          只读：列状态（不带 id 时列本群在办的几张）
-//   - /stop /pause /resume  尚未接线（对会话的控制属于批次 D/H，这里明确回复"未接线"，
+//   - /discuss /resume      讨论模式开关（D3）：discussing ↔ running。讨论中 Worker
+//     只能调只读/协作工具（tool.Registry 的硬门），说继续立刻恢复。
+//   - /stop /pause          尚未接线（对会话的控制属于批次 H，这里明确回复"未接线"，
 //     而不是假装处理了）
 //
 // 没有 id 时：`/accept` `/return` `/cancel` 作用在**本群唯一在办工单**上；
@@ -59,11 +61,16 @@ func (g *Gate) ExecuteCommand(ctx context.Context, core *Core, owner, groupID, t
 		return g.cmdReturn(ctx, core, owner, groupID, arg)
 	case "cancel":
 		return g.cmdTransition(ctx, core, owner, groupID, arg, name, ticket.StatusCancelled, "取消工单", "已取消")
+	case "discuss":
+		return g.cmdDiscuss(ctx, core, owner, groupID, arg, true)
+	case "resume":
+		return g.cmdDiscuss(ctx, core, owner, groupID, arg, false)
 	default:
-		// stop/pause/resume：对**会话**的控制还没接线（批次 D/H）。明确说明，
-		// 不要让用户以为命令生效了。
+		// stop/pause：对**会话**的控制还没接线（批次 H）。明确说明，不要让用户
+		// 以为命令生效了。
 		return CommandResult{Handled: true,
-			Reply: fmt.Sprintf("/%s 还没接线（会话控制属于后续批次）；工单操作可用：/accept /return /cancel /status", name)}
+			Reply: fmt.Sprintf("/%s 还没接线（会话级停止/暂停属于后续批次）；工单操作可用："+
+				"/accept /return /cancel /discuss /resume /status", name)}
 	}
 }
 
@@ -126,6 +133,68 @@ func (g *Gate) cmdReturn(ctx context.Context, core *Core, owner, groupID, arg st
 	return CommandResult{Handled: true, Reply: head + "，已重新派给 " + row.BotID + " 继续做"}
 }
 
+// cmdDiscuss 讨论模式开关（D3）：`/discuss` 进讨论、`/resume` 恢复执行。
+//
+// 为什么这个开关必须落状态机：讨论中禁止写文件是**硬门**（tool.Registry 查这张单
+// 的状态），只在提示词里说"先别动手"挡不住长循环里的写操作。状态一变，Worker
+// 下一次工具调用就被拒；说「继续」立刻放行。
+//
+// 同时给 Worker 投一句话（同一通道：运行中邮箱注入，终态复活）：它要知道
+// "现在是讨论、别动手"和"讨论结束、可以继续"，否则模型只能靠下一轮的系统提示猜。
+func (g *Gate) cmdDiscuss(ctx context.Context, core *Core, owner, groupID, arg string, entering bool) CommandResult {
+	name := "resume"
+	to, note := ticket.StatusRunning, "用户说继续，恢复执行"
+	hint := "已结束讨论：Worker 恢复执行，可以继续写文件与跑命令"
+	if entering {
+		name, to, note = "discuss", ticket.StatusDiscussing, "用户要求先讨论（只回应，别动手）"
+		hint = "已进入讨论模式：Worker 只会回应你的问题，不写文件、不跑命令；说 /resume 恢复执行"
+	}
+	fallback := []ticket.Status{ticket.StatusRunning}
+	if !entering {
+		fallback = []ticket.Status{ticket.StatusDiscussing}
+	}
+	// `/discuss 先别改文件，跟我说说打算怎么做`：这句**整句都是说明**，不是"第一 token
+	// 是工单引用"。所以先试着把第一 token 当引用；解析不出来就把整句当说明，作用在
+	// 唯一候选的那张单上（真跑实证：按 /return 的"引用+理由"切法会提示"没找到匹配的
+	// 工单"，而用户其实只是想对正在跑的那张说句话）。
+	ref, extra := splitRefNote(arg)
+	id, reply, rerr := resolveTicketRefIn(ctx, core, owner, groupID, ref, fallback)
+	if id == "" && arg != "" {
+		if sole := soleTicketIn(ctx, core, owner, groupID, fallback); sole != "" {
+			id, extra = sole, strings.TrimSpace(arg)
+		}
+	}
+	if id == "" {
+		return CommandResult{Handled: true, Reply: reply, Err: rerr}
+	}
+	if extra != "" {
+		note = note + "：" + extra
+	}
+	row, err := core.Transition(ctx, TransitionRequest{
+		TicketID: id, To: to, Actor: ticket.ActorHuman, ActorID: "human", Note: note,
+	})
+	if err != nil {
+		return CommandResult{Handled: true,
+			Reply: fmt.Sprintf("/%s %s 未执行：%v", name, shortTicketID(id), err), Err: err}
+	}
+	out := fmt.Sprintf("%s：%s（%s，当前 %s）", hint, ticketTitle(row), shortTicketID(row.ID),
+		ticket.Status(row.Status).Label())
+	if g.NotifyWorker != nil {
+		msg := "【讨论模式】用户要求先讨论：只回答问题，不要写文件、不要执行命令，等用户说继续。"
+		if !entering {
+			msg = "【讨论结束】用户说继续：恢复正常执行，可以写文件与跑命令。"
+		}
+		if extra != "" {
+			msg += "用户补充：" + extra
+		}
+		if nerr := g.NotifyWorker(ctx, row.ID, msg); nerr != nil {
+			// 投递失败不撤销状态（状态是事实），把原因说清楚让用户知道 Worker 没收到。
+			out += "；但通知 Worker 失败：" + nerr.Error()
+		}
+	}
+	return CommandResult{Handled: true, Reply: out}
+}
+
 // cmdStatus 只读状态查询。
 func (g *Gate) cmdStatus(ctx context.Context, core *Core, owner, groupID, arg string) CommandResult {
 	if strings.TrimSpace(arg) != "" {
@@ -171,6 +240,14 @@ func (g *Gate) cmdStatus(ctx context.Context, core *Core, owner, groupID, arg st
 // 接受：完整 id、短 id（`tk_xxxx` 前缀）、工单标题片段。不带参数时，本群只有
 // 一张"待人处理"的单就直接用它，否则列出候选（**不猜**）。
 func resolveTicketRef(ctx context.Context, core *Core, owner, groupID, arg string) (string, string, error) {
+	return resolveTicketRefIn(ctx, core, owner, groupID, arg, []ticket.Status{ticket.StatusPendingAcceptance})
+}
+
+// resolveTicketRefIn 与 resolveTicketRef 相同，但可指定"不带参数时"的候选状态集。
+//
+// `/discuss` `/resume` 的操作对象是**正在跑**的单，不是待验收的单——沿用同一个
+// 候选集会让人在群里说 `/discuss` 得到"本群没有待验收的工单"（真跑很容易踩）。
+func resolveTicketRefIn(ctx context.Context, core *Core, owner, groupID, arg string, fallback []ticket.Status) (string, string, error) {
 	arg = strings.TrimSpace(strings.TrimPrefix(arg, "#"))
 	if arg != "" {
 		// 1. 直接命中（完整 id）
@@ -205,25 +282,59 @@ func resolveTicketRef(ctx context.Context, core *Core, owner, groupID, arg strin
 	}
 
 	// 3. 没带参数：本群"等人工操作"的单唯一就用它
+	statuses := make([]string, 0, len(fallback))
+	for _, st := range fallback {
+		statuses = append(statuses, string(st))
+	}
 	rows, err := core.List(ctx, store.ListTicketsFilter{
-		Owner: owner, GroupID: groupID, Limit: 20,
-		Statuses: []string{string(ticket.StatusPendingAcceptance)},
+		Owner: owner, GroupID: groupID, Limit: 20, Statuses: statuses,
 	})
 	if err != nil {
 		return "", "读工单失败：" + err.Error(), err
 	}
 	switch len(rows) {
 	case 0:
-		return "", "本群没有待验收的工单（如果是别的状态，用 /status 看）", nil
+		return "", "本群没有符合条件的工单（" + joinStatusLabels(fallback) + "）；用 /status 看看现在有哪些", nil
 	case 1:
 		return rows[0].ID, "", nil
 	}
-	var ids []string
+	ids := make([]string, 0, len(rows))
 	for _, r := range rows {
 		ids = append(ids, shortTicketID(r.ID))
 	}
-	msg := fmt.Sprintf("本群有 %d 张待验收工单，请指定：/accept <id>（%s）", len(rows), strings.Join(ids, "、"))
+	msg := fmt.Sprintf("本群有 %d 张工单符合条件（%s），请指定：<id>（%s）",
+		len(rows), joinStatusLabels(fallback), strings.Join(ids, "、"))
 	return "", msg, fmt.Errorf("%s", msg)
+}
+
+// soleTicketIn 返回候选状态集里唯一的那张单（空 = 不是唯一，交给调用方提示）。
+//
+// 与 resolveTicketRefIn 的"不猜"原则不冲突：这里是**向用户的说明**（讨论/继续的
+// 补充意见）找归属，不是把操作作用到一张猜出来的单上——没找到唯一候选就不动。
+func soleTicketIn(ctx context.Context, core *Core, owner, groupID string, statuses []ticket.Status) string {
+	if len(statuses) == 0 {
+		return ""
+	}
+	list := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		list = append(list, string(st))
+	}
+	rows, err := core.List(ctx, store.ListTicketsFilter{
+		Owner: owner, GroupID: groupID, Limit: 2, Statuses: list,
+	})
+	if err != nil || len(rows) != 1 {
+		return ""
+	}
+	return rows[0].ID
+}
+
+// joinStatusLabels 把状态集渲染成「运行中/讨论中」（用于候选提示）。
+func joinStatusLabels(statuses []ticket.Status) string {
+	labels := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		labels = append(labels, st.Label())
+	}
+	return strings.Join(labels, "/")
 }
 
 func shortenIDs(ids []string) []string {

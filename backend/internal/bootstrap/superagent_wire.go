@@ -277,6 +277,12 @@ func wireSuperagentRuntime(
 		return queued, agentID, nil
 	}
 	svc.SetTicketThreadPoster(threadMessage)
+	// 讨论模式开关（D3）要能通知到 Worker：状态变更只是"门"的依据，Worker 还得知道
+	// 现在是讨论还是继续，否则它只能靠下一轮系统提示猜。
+	w.Gate.NotifyWorker = func(ctx context.Context, ticketID, text string) error {
+		_, _, err := threadMessage(ctx, ticketID, text)
+		return err
+	}
 
 	// 3.7) `@Bot` 寻址（D2）：群消息以 @ 开头时按群成员名解析 → 找它的在办单 →
 	//      投进那张单的线程。解析失败把候选名单回给用户（绝不猜人）。

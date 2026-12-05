@@ -58,8 +58,12 @@ const canCancel = computed(() =>
     ticket.value?.status || '',
   ),
 )
+// 讨论模式开关（D3）：running → discussing（Worker 只能只读+协作），discussing → running。
+// 硬门在 tool.Registry，页面按钮只是同一命令的入口（与群里 /discuss /resume 等价）。
+const canDiscuss = computed(() => ticket.value?.status === 'running')
+const canResume = computed(() => ticket.value?.status === 'discussing')
 
-async function act(command: 'accept' | 'return' | 'cancel') {
+async function act(command: 'accept' | 'return' | 'cancel' | 'discuss' | 'resume') {
   if (!ticket.value || acting.value) return
   let note = ''
   if (command === 'return') {
@@ -163,12 +167,14 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
       </div>
       <h3 class="text-lg font-semibold tracking-tight mt-2 break-words leading-snug">{{ ticket.title || '工单详情' }}</h3>
       <p v-if="statusMeta.hint" class="text-xs text-ink-2 mt-1">{{ statusMeta.hint }}</p>
-      <!-- 验收操作条：待验收时给"通过/退回"，其余非终态给"取消" -->
-      <div v-if="canAccept || canCancel" class="mt-3 flex items-center gap-2 flex-wrap">
+      <!-- 操作条：待验收给"通过/退回"，在跑给"先讨论"，讨论中给"继续"，其余非终态给"取消" -->
+      <div v-if="canAccept || canCancel || canDiscuss || canResume" class="mt-3 flex items-center gap-2 flex-wrap">
         <el-button v-if="canAccept" size="small" type="primary" :loading="acting" @click="act('accept')">验收通过</el-button>
         <el-button v-if="canAccept" size="small" :disabled="acting" @click="act('return')">退回返工</el-button>
+        <el-button v-if="canDiscuss" size="small" :disabled="acting" @click="act('discuss')">先讨论</el-button>
+        <el-button v-if="canResume" size="small" type="primary" :disabled="acting" @click="act('resume')">继续执行</el-button>
         <el-button v-if="canCancel" size="small" :disabled="acting" @click="act('cancel')">取消工单</el-button>
-        <span class="text-[11px] text-ink-3">等同于在群里发 /accept、/return、/cancel</span>
+        <span class="text-[11px] text-ink-3">等同于在群里发 /accept、/return、/discuss、/resume、/cancel</span>
       </div>
       <div v-if="warn" class="wb-note wb-note-warning mt-3">历史读取不完整：{{ warn }}</div>
 

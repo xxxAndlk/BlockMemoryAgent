@@ -3,7 +3,8 @@
 // 端面：
 //   - GET /api/tickets          — 列工单（?group=&bot=&session=&status=&waiting_on=&limit=）
 //   - GET /api/tickets/:id      — 读单张（附事件流与 attempt 历史）
-//   - POST /api/tickets/:id/command — 验收/退回/取消（**经 Gate 命令执行器**，见下）
+//   - POST /api/tickets/:id/command — 验收/退回/取消/讨论/继续（**经 Gate 命令执行器**，
+//     见下；discuss/resume 是 D3 的讨论模式开关，与群里 `/discuss` `/resume` 同一条路径）
 //   - POST /api/tickets/:id/thread  — 给这张单的执行 Bot 留言（D1 线程面；运行中走
 //     邮箱注入，终态走同 ID 复活重跑，全部由 agent.MessageAgent 决定）
 //
@@ -120,7 +121,7 @@ func (h *TicketHandler) List(c *gin.Context) {
 
 // CommandTicket POST /api/tickets/:id/command —— 验收/退回/取消。
 //
-// 请求体 `{"command":"accept|return|cancel","note":"退回原因（return 时可带）"}`。
+// 请求体 `{"command":"accept|return|cancel|discuss|resume","note":"退回原因（return 时可带）"}`。
 // 失败一律 400（状态机拒绝是用户可读的业务错误，不是服务端 500）。
 func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	if !h.guard(c) {
@@ -140,9 +141,9 @@ func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	}
 	cmd := strings.ToLower(strings.TrimSpace(req.Command))
 	switch cmd {
-	case "accept", "return", "cancel":
+	case "accept", "return", "cancel", "discuss", "resume":
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel / discuss / resume"})
 		return
 	}
 	reply, err := h.Command(c.Request.Context(), c.Param("id"), cmd, strings.TrimSpace(req.Note))

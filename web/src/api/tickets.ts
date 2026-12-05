@@ -108,7 +108,8 @@ export function listTickets(q: ListTicketsQuery = {}): Promise<{ tickets: Ticket
 /** 验收/退回/取消：走 Gate 控制命令（与群里 /accept 同一条写路径），HTTP 层不改库。 */
 export function commandTicket(
   id: string,
-  command: 'accept' | 'return' | 'cancel',
+  /** accept/return/cancel 是验收线；discuss/resume 是讨论模式开关（D3）。 */
+  command: 'accept' | 'return' | 'cancel' | 'discuss' | 'resume',
   note?: string,
 ): Promise<{ reply: string }> {
   return fetchJson(`/tickets/${id}/command`, { method: 'POST', body: JSON.stringify({ command, note: note || '' }) })

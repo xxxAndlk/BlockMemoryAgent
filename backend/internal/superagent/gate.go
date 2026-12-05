@@ -69,13 +69,14 @@ type RouteResult struct {
 // commands 支持的控制命令。**必须显式登记**——未知的 /xxx 不当命令处理，
 // 否则用户随手打个 "/path/to/file" 就被当成命令吞掉。
 var commands = map[string]string{
-	"stop":   "停止当前工单",
-	"cancel": "取消工单",
-	"accept": "验收通过",
-	"return": "退回返工",
-	"pause":  "暂停",
-	"resume": "继续",
-	"status": "查看状态",
+	"stop":    "停止当前工单",
+	"cancel":  "取消工单",
+	"accept":  "验收通过",
+	"return":  "退回返工",
+	"discuss": "先讨论（不写文件、不跑命令）",
+	"pause":   "暂停",
+	"resume":  "继续",
+	"status":  "查看状态",
 }
 
 // IsCommand 判断是否已登记的控制命令（供测试与文档用）。
@@ -129,6 +130,9 @@ type Gate struct {
 	// 接单 Bot 已经记在 tickets.bot_id 上，重派是确定性的续跑而不是路由决策，
 	// 所以由命令层直接派（等价于 assign_ticket 的第二步）。
 	Redispatch func(ctx context.Context, ticketID, seed string) error
+	// NotifyWorker 把一句话投给这张单的执行 Bot（讨论模式开关用，nil = 只改状态）。
+	// 走的是与线程发言同一条通道（运行中邮箱注入 / 终态复活），不是直接写消息表。
+	NotifyWorker func(ctx context.Context, ticketID, text string) error
 }
 
 // NewGate 构造闸门。

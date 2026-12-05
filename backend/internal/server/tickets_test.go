@@ -284,3 +284,30 @@ func TestTicketThreadEndpoint(t *testing.T) {
 		t.Errorf("响应应说明 queued 与目标 agent，got %+v", resp)
 	}
 }
+
+// 讨论模式开关也走 command 端点（D3）：与群里 /discuss /resume 同一条写路径。
+func TestTicketCommandEndpointDiscussResume(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &TicketHandler{DB: &sql.DB{}, Owner: "u1"}
+	h.RegisterRoutes(r.Group("/api"))
+
+	var gotCmd []string
+	h.Command = func(_ context.Context, _, command, _ string) (string, error) {
+		gotCmd = append(gotCmd, command)
+		return "ok", nil
+	}
+	for _, cmd := range []string{"discuss", "resume"} {
+		raw, _ := json.Marshal(map[string]any{"command": cmd})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/tickets/tk_1/command", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s code=%d，期望 200（%s）", cmd, w.Code, w.Body.String())
+		}
+	}
+	if len(gotCmd) != 2 || gotCmd[0] != "discuss" || gotCmd[1] != "resume" {
+		t.Errorf("命令未透传: %v", gotCmd)
+	}
+}

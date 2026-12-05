@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/blockmemory/agent/backend/internal/bot"
+	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/internal/ticket"
@@ -223,6 +224,14 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 			responsibility = d
 		}
 	}
+
+	// 讨论模式读取器（D3）：Worker 每次调工具前实时查这张单的状态。讨论中只许
+	// 只读+协作（硬门在 tool.Registry），说「继续」立刻恢复——不需要重启 Agent。
+	// 查询失败读作 false（查询抖一下不该把执行冻住）。
+	ctx = tool.WithDiscussGuard(ctx, func() bool {
+		row, err := store.GetTicket(context.WithoutCancel(ctx), e.core.db, tk.ID)
+		return err == nil && row != nil && row.Status == string(ticket.StatusDiscussing)
+	})
 
 	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
 		SessionID: tk.SessionID,

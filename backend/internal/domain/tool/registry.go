@@ -792,6 +792,22 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args map[string]an
 		}
 	}
 
+	// 讨论模式硬门（D3，2026-12-05）：工单被标成 discussing 时，Worker 只许只读 +
+	// 协作，写文件 / 起进程 / 调插件 / 派生执行者一律拒绝。放在执行之前（下面那些
+	// 门都是"执行前的校验"，副作用还没发生）。
+	// **为什么必须有硬门**：提示词说"先讨论别动手"只是软约束，模型在长循环里照样
+	// 会写文件；讨论中的写操作会覆盖用户正在评审的产物。
+	if InDiscussMode(ctx) {
+		if !discussReadOnlyTools[name] {
+			log.Printf("[tool] discuss-mode deny: tool=%s", name)
+			result := &Result{Tool: name, Category: ResultCategoryExecutionFailed,
+				Error: "当前这张工单在「讨论中」：只允许只读与协作类工具，写文件 / 执行命令 / 调用外部能力都被硬门挡住。请只回应用户的问题，等用户说继续。"}
+			r.fillResult(ctx, result, args)
+			r.emitResult(ctx, result)
+			return result, nil
+		}
+	}
+
 	// GUI 确定性路由与执行上限：在真实副作用发生前拦截错误通道、重复导航和
 	// 人工接管期间的后续动作。拒绝作为普通工具结果回灌，模型可立即换正确工具。
 	if guiResult, guiErr := r.beforeGUI(ctx, name, args); guiResult != nil || guiErr != nil {

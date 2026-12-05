@@ -454,3 +454,55 @@ func fallbackWorkDir() string {
 	// 获取失败，返回空字符串作为兜底。
 	return ""
 }
+
+// discussGuardKey 携带"当前是否处于讨论模式"的读取器（D3，2026-12-05）。
+//
+// 为什么用读取器而不是一次性的 bool：讨论状态是工单上的**可变事实**——用户在
+// Worker 跑到一半说「先讨论」，下一次工具调用就该被挡；说「继续」又该放行。
+// 闭包每次调用实时查询（带短缓存），不需要重建 ctx 或重启 Agent。
+type discussGuardKey struct{}
+
+// WithDiscussGuard 注入讨论模式读取器（fn 返回 true = 现在只许讨论、不许动手）。
+// nil 原样返回（缺省行为不变）。
+func WithDiscussGuard(ctx context.Context, fn func() bool) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, discussGuardKey{}, fn)
+}
+
+// DiscussGuardFrom 取出讨论模式读取器；未注入返回 nil。
+func DiscussGuardFrom(ctx context.Context) func() bool {
+	if fn, ok := ctx.Value(discussGuardKey{}).(func() bool); ok {
+		return fn
+	}
+	return nil
+}
+
+// InDiscussMode 查询当前是否处于讨论模式（未注入读作 false：缺省不限制）。
+func InDiscussMode(ctx context.Context) bool {
+	if fn := DiscussGuardFrom(ctx); fn != nil {
+		return fn()
+	}
+	return false
+}
+
+// discussReadOnlyTools 讨论模式下**唯一**允许的工具集：只读 + 协作（不改文件、
+// 不起进程、不发外部请求、不派生执行者）。
+//
+// 用白名单而不是黑名单：写类工具的形态在长（WriteFile/RunCommand/HTTPPost/
+// 插件/MCP/锻造工具/外部 Agent…），黑名单必然漏一个，漏的那个就是"讨论模式下
+// 悄悄改了文件"。白名单漏了只会让模型换个说法继续讨论（可接受）。
+var discussReadOnlyTools = map[string]bool{
+	// 读文件/目录/搜索
+	"ReadFile": true, "ListDir": true, "SearchInFiles": true, "ReadMedia": true,
+	"GitStatus": true, "GitDiff": true, "GitLog": true, "GitBlame": true,
+	// 记忆与知识（只读检索）
+	"search_block_memory": true, "search_knowledge": true, "ReadSharedMemory": true,
+	// 技能目录（列与取用，不写）
+	"list_skills": true, "load_skill": true, "tool_catalog": true,
+	// 协作与提问（不发外部请求、不派生执行者）
+	"ask_user": true, "send_message": true, "ShowArtifact": true, "widget_list": true,
+	// 工单只读
+	"get_ticket": true, "list_tickets": true, "list_bots": true, "list_models": true, "list_roles": true,
+}
