@@ -5,7 +5,7 @@
 > **⚠️ 路线推翻（2026-12-05）**：群聊架构作废。用户定版改为 SuperAgent 架构 —— 消息给路由 → 路由派给
 > **独立长驻 Worker**（每个是基于 pi 的 agent，有领域、有自己的上下文）→ Worker 完成后同时给路由与用户发
 > 完整报告 → **界面只显示路由的一句话 + 「前往详细报告」按钮**。群降级为「多 Worker 协作房间」，按需由路由拉。
-> 新口径见 [设计_SuperAgent架构](设计_SuperAgent架构.md)（架构定稿）+ [Figma提示词_SuperAgent界面](Figma提示词_SuperAgent界面.md)（六屏画法）；
+> 新口径见 [设计_SuperAgent架构](设计_SuperAgent架构.md)（架构定稿）+ [计划_SuperAgent实施计划](计划_SuperAgent实施计划.md)（S1–S7 逐步实施）+ [Figma提示词_SuperAgent界面](Figma提示词_SuperAgent界面.md)（六屏画法）；
 > 旧口径（群聊版设计 / 计划 / 详设 / Figma 包，共 5 份 3104 行）已删除；仍有效的部分摘入
 > [摘要_已实现的SuperAgent与Bot模式](摘要_已实现的SuperAgent与Bot模式.md)。
 >
