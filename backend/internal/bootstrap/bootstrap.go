@@ -1304,6 +1304,16 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		MaxPerSession:  cfg.Agent.DomainIdleMaxPerSession,
 		TaskQueueLen:   cfg.Agent.DomainIdleTaskQueueLen,
 	})
+	// 同群 Worker 互通（S5，2026-12-06）：Worker 之间没有父子关系，靠"在同一个
+	// 协作群"互相可见。查询失败按"没有同群"处理（保守，不放开越界发送）。
+	subAgentDispatcher.WithWorkerGroupPeers(func(ctx context.Context, agentID string) []string {
+		peers, err := store.SharedGroupAgentPeers(ctx, pgStore.DB(), agentID)
+		if err != nil {
+			log.Printf("[subagent] [WARN] 查同群 Worker 失败（按无同群处理）agent=%s: %v", agentID, err)
+			return nil
+		}
+		return peers
+	})
 	// 工单 Worker 热驻（S3，2026-12-06）：默认关。开启后同一 (bot_id, project_key)
 	// 复用同一 Worker 实例，上下文跨任务累积；关闭即回到一单一隔离。
 	subAgentDispatcher.WithWorkerHotResident(cfg.Agent.WorkerHotResident)

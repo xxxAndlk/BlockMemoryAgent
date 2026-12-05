@@ -887,3 +887,54 @@ func UpdateTicketFields(ctx context.Context, db *sql.DB, ticketID string, patch 
 	}
 	return nil
 }
+
+// SharedGroupAgentPeers 返回与 agentID **在同一个协作群**里的其他 agent 实例（S5）。
+//
+// 用途：Worker 之间没有父子关系（它们都是路由派出来的平级执行者），旧的层级
+// 可见性矩阵对它们拿不到任何目标——"两个 Worker 一起干活"这件事根本发生不了。
+//
+// 反查路径（agent → 群 → 群里其他 Worker → 它们各自的 agent）：
+//  1. ticket_attempts.agent_id → ticket_id
+//  2. tickets.group_id
+//  3. 同 group_id 的其他在办工单 → 它们最近一次 attempt 的 agent_id
+//
+// 只返回**在办**工单的 agent（终态的不算：那个人已经歇了，发消息过去没人看）。
+// 同一 agent 去重。查询失败返回空切片 + 错误，调用方按"没有同群"处理（保守）。
+func SharedGroupAgentPeers(ctx context.Context, db *sql.DB, agentID string) ([]string, error) {
+	if db == nil || strings.TrimSpace(agentID) == "" {
+		return nil, nil
+	}
+	const q = `
+		WITH mine AS (
+			SELECT t.group_id
+			  FROM ticket_attempts a
+			  JOIN tickets t ON t.id = a.ticket_id
+			 WHERE a.agent_id = $1
+			   AND t.group_id <> ''
+			   AND t.archived = FALSE
+			 ORDER BY a.started_at DESC NULLS LAST
+			 LIMIT 1
+		)
+		SELECT DISTINCT a2.agent_id
+		  FROM ticket_attempts a2
+		  JOIN tickets t2 ON t2.id = a2.ticket_id
+		 WHERE t2.group_id = (SELECT group_id FROM mine)
+		   AND t2.archived = FALSE
+		   AND t2.status IN ('assigned','running','discussing','awaiting_router','pending_acceptance')
+		   AND a2.agent_id <> ''
+		   AND a2.agent_id <> $1`
+	rows, err := db.QueryContext(ctx, q, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("shared-group peers for %s: %w", agentID, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan peer: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

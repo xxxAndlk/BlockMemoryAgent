@@ -59,12 +59,31 @@ var (
 	toolsBuild    = []string{"ReadFile", "ShowArtifact", "WriteFile", "EditFile", "RestoreFile", "ListDir", "RunCommand", "SearchInFiles", "HTTPGet", "HTTPPost", "GitDiff", "GitStatus", "GitLog", "GitBlame", "load_skill"}
 )
 
+// workerBaseTools 每个 Worker 都应该有的协作工具（S5，2026-12-06）。
+//
+// send_message 加回来的依据：以前去掉它是因为"一单一隔离，没有兄弟域与上级可发"。
+// Worker 长驻（S3）+ 协作群（S5）之后那个前提不成立了——同一个群里可能有几个
+// Worker 一起干一件事，它们需要互通进度、对齐接口、互相催。
+//
+// **可见性仍受硬约束**：能不能发给某个人由 visibleTargets 判定（同群 + 上级），
+// 不是"有这个工具就能发给任何人"。所以放开工具不等于放开权限。
+var workerBaseTools = []string{"send_message"}
+
 // withTools 在一组工具后追加，返回新切片（不动原切片）。
 func withTools(base []string, more ...string) []string {
 	out := make([]string, 0, len(base)+len(more))
 	out = append(out, base...)
 	out = append(out, more...)
 	return out
+}
+
+// workerTools 执行型 Worker 的工具面 = 通用构建工具 + 协作工具 + 岗位特有项。
+//
+// 单独一个函数而不是把两个切片展开进同一个调用：
+// Go 不允许 `withTools(a, b..., "x")` 这种混写。套两层 withTools 读起来也更清楚
+// ——"基础工具"、"每个 Worker 都有的协作工具"、"这个岗位特有的" 三层分明。
+func workerTools(extra ...string) []string {
+	return withTools(withTools(toolsBuild, workerBaseTools...), extra...)
 }
 
 // builtinBotDefs 8 个预置 Bot。
@@ -117,7 +136,7 @@ var builtinBotDefs = []builtinBotDef{
 		Description: "写实现的人：新增功能、改业务逻辑、重构、修 bug、写脚本。" +
 			"任务里带「实现/开发/加上/重构/修一下」时找他。会自己跑测试验证。",
 		Persona:     "改完要自己验证过再交付。",
-		Tools:       withTools(toolsBuild, "ask_user"),
+		Tools:       workerTools("ask_user"),
 		ModelID:     "ark-deepseek-v4-flash",
 		Thinking:    "medium",
 		Temperature: 0.4,
@@ -132,7 +151,7 @@ var builtinBotDefs = []builtinBotDef{
 		Description: "做界面的人：Vue/React 组件、页面布局、样式、交互、前端构建。" +
 			"涉及 .vue/.tsx/.css 或「长得不好看/排版/交互」时找他。",
 		Persona:     "先看现有组件与样式约定再动手。",
-		Tools:       withTools(toolsBuild, "ask_user"),
+		Tools:       workerTools("ask_user"),
 		ModelID:     "ark-deepseek-v4.1-flash",
 		Thinking:    "low",
 		Temperature: 0.7,
@@ -147,7 +166,7 @@ var builtinBotDefs = []builtinBotDef{
 		Description: "审提示词的人：检查系统提示词/角色设定/工具描述的清晰度、歧义、" +
 			"与工具面的匹配度。改 pkg/prompts 或角色人设前可以找他评。",
 		Persona:     "每条意见都指到具体那一句。",
-		Tools:       toolsBuild,
+		Tools:       workerTools(),
 		ModelID:     "ark-deepseek-v4-flash",
 		Thinking:    "low",
 		Temperature: 0.2,
@@ -178,7 +197,7 @@ var builtinBotDefs = []builtinBotDef{
 		Description: "写测试的人：补单元测试、集成测试、造 fixture、复现失败用例。" +
 			"任务里带「加测试/覆盖一下/复现/验证」时找他。",
 		Persona:     "先让测试红，再让它绿。",
-		Tools:       withTools(toolsBuild, "tool_catalog", "tool_mount", "ask_user"),
+		Tools:       workerTools("tool_catalog", "tool_mount", "ask_user"),
 		ModelID:     "ark-deepseek-v4-flash",
 		Thinking:    "medium",
 		Temperature: 0,
@@ -193,7 +212,7 @@ var builtinBotDefs = []builtinBotDef{
 		Description: "写文档的人：README、设计文档、注释、变更记录、使用说明。" +
 			"任务里带「写文档/说明一下/补注释/更新变更」时找他。",
 		Persona:     "沿用仓库既有文档的章节结构与语气。",
-		Tools:       withTools(toolsBuild, "ask_user"),
+		Tools:       workerTools("ask_user"),
 		ModelID:     "ark-deepseek-v4-flash",
 		Thinking:    "off",
 		Temperature: 0.5,

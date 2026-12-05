@@ -322,9 +322,13 @@ func TestBuiltinBotToolFace_NoDispatchTools(t *testing.T) {
 	dispatchTools := []string{
 		"call_sub_agent", "call_sub_agents", "map_sub_agents",
 		"WriteSpec", "WriteSharedMemory", // 派发的前置（spec 强制），Bot 也不该有
-		// 这三样在 Bot 的位置上没有对象：没有兄弟域与上级可发、用户没有邮箱、
+		// 这两样在 Bot 的位置上没有对象：用户没有邮箱（对用户说话要经路由）、
 		// 升档是会话顶层专用。带着只会让模型去调一个必然被拒的工具。
-		"send_message", "escalate_gear", "update_evolution_prompt",
+		//
+		// send_message **已从这条禁令移除**（S5，2026-12-06）：Worker 长驻 +
+		// 协作群之后，"没有兄弟域可发"的前提不成立了。能不能发给某个人仍由
+		// 可见性矩阵（同群 + 上级）硬判定 —— 放开工具不等于放开权限。
+		"escalate_gear", "update_evolution_prompt",
 	}
 	specs := bot.BuiltinSpecs()
 	if len(specs) != 8 {

@@ -265,6 +265,15 @@ func (d *Dispatcher) WithWorkerHotResident(enabled bool) *Dispatcher {
 	return d
 }
 
+// WithWorkerGroupPeers 注入「同群 Worker」查询（S5，2026-12-06）。
+//
+// 传 nil 即关闭（回到旧的层级可见性矩阵）。bootstrap 接 store.SharedGroupAgentPeers：
+// 反查路径是 agent → ticket_attempts → tickets.group_id → 同群其他在办工单的 agent。
+func (d *Dispatcher) WithWorkerGroupPeers(fn func(ctx context.Context, agentID string) []string) *Dispatcher {
+	d.workerGroupPeers = fn
+	return d
+}
+
 // WorkerHotResidentEnabled 工单 Worker 是否走热驻（S3）。
 //
 // 两个条件都要满足：开关开了 **且** 热驻池真的建起来了（domain_hot_resident_enabled）。

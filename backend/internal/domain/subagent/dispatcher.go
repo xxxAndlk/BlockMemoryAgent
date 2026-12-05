@@ -538,6 +538,15 @@ type Dispatcher struct {
 	hotCfg domainHotConfig
 	// pool 热驻 domain 槽池（hotCfg.Enabled 时由 WithDomainHotResident 初始化）。
 	pool *domainPool
+	// workerGroupPeers 同群 Worker 的互通名单（S5，2026-12-06）。
+	//
+	// 语义：给定一个 agent 实例 ID，返回与它**在同一个协作群**里的其他 agent。
+	// 为 nil 时不启用（回到旧的层级可见性矩阵，老路径零变化）。
+	//
+	// 为什么用函数注入而不是让 Dispatcher 查工单表：Dispatcher 是 domain 层，
+	// 不认识工单（依赖规则），而"谁和谁同群"的权威在 tickets + bot_group_members。
+	// 由 bootstrap 拼一个闭包注入，依赖方向仍然是单向的。
+	workerGroupPeers func(ctx context.Context, agentID string) []string
 	// workerHotResident 工单 Worker 也走热驻槽（S3，2026-12-06）：开启后同一
 	// (bot_id, project_key) 复用同一个 Agent 实例，上下文跨任务累积。
 	//
@@ -5162,6 +5171,40 @@ func nodeLabel(n orchestrator.Node) string {
 //   - domain：上级 + 同级 domain + 下级叶子；
 //   - 叶子：上级 domain + 同 domain 同级叶子。
 func (d *Dispatcher) visibleTargets(sid, fromID string) map[string]bool {
+	// 协作群内互通（S5，2026-12-06）：Worker 是路由派的平级，彼此之间**没有上下级**
+	// ——旧矩阵（上级 + 同级 roster + 下级）对它们拿不到任何目标，"两个 Worker
+	// 一起干活"这件事根本发生不了。
+	//
+	// 这里先并入同群名单，再走原有层级规则：两条来源取并集，所以
+	//   - Bot Worker：靠同群名单互相可见（它们没有父子关系）；
+	//   - 老的 domain/叶子编排：层级规则一字未动。
+	if d.workerGroupPeers != nil {
+		if peers := d.workerGroupPeers(context.WithoutCancel(context.Background()), fromID); len(peers) > 0 {
+			out := make(map[string]bool, len(peers)+2)
+			for _, p := range peers {
+				if p != "" && p != fromID {
+					out[p] = true
+				}
+			}
+			// 顶层（meta/路由）始终可发——Worker 要能回告它的派活方。
+			if parentID := parentIDOfAgentID(fromID); parentID != "" {
+				out[parentID] = true
+			} else {
+				// 没有父段（说明自己就是顶层）：不限。
+				return nil
+			}
+			// 再把原有的层级规则并进来（domain 的下级叶子等）。
+			for k := range d.hierarchyTargets(sid, fromID) {
+				out[k] = true
+			}
+			return out
+		}
+	}
+	return d.hierarchyTargets(sid, fromID)
+}
+
+// hierarchyTargets 原有的层级可见性（上级 + 同级 roster + domain 的下级）。
+func (d *Dispatcher) hierarchyTargets(sid, fromID string) map[string]bool {
 	parentID := parentIDOfAgentID(fromID)
 	if parentID == "" {
 		return nil // meta 顶层：不限

@@ -334,9 +334,14 @@ func TestBuiltinSpecs(t *testing.T) {
 			t.Errorf("%s 缺 model_id（预置行应自带跑过真实任务的模型）", s.ID)
 		}
 		for _, tool := range s.Tools {
-			// 这三样在 Bot 的位置上没有对象：没有兄弟域与上级可发、用户没有邮箱、
+			// 这两样在 Bot 的位置上没有对象：用户没有邮箱（Worker 对用户说话要经路由），
 			// 升档是会话顶层专用。带着只会让模型去调一个必然被拒的工具。
-			if tool == "send_message" || tool == "escalate_gear" || tool == "update_evolution_prompt" {
+			//
+			// send_message **已从这条禁令移除**（S5，2026-12-06）：Worker 长驻 +
+			// 协作群之后，"没有兄弟域可发"的前提不成立了——同一个群里可能有几个
+			// Worker 一起干一件事。能不能发给某个人仍由可见性矩阵（同群+上级）硬判定，
+			// 所以放开工具不等于放开权限。
+			if tool == "escalate_gear" || tool == "update_evolution_prompt" {
 				t.Errorf("%s 的工具面带着 %q", s.ID, tool)
 			}
 		}
