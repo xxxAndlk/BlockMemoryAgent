@@ -1,6 +1,6 @@
 package bootstrap
 
-// external_agents.go 接线外部 Agent 注册表（doc/计划_外部Agent调用.md §4.4）：
+// external_agents.go 接线外部 Agent 注册表（2026-10-21 外部 Agent 调用；原计划文档已删）：
 // 路径推导 + config 条目 → 工具侧注册条目转换。
 
 import (

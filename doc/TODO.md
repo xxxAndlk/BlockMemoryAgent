@@ -200,7 +200,7 @@
         2. **升格时机从完成时提前到里程碑**：现状子 agent 跑完才事实提取落库（saveBlockMemory），30 分钟的子 agent 第 5 分钟的关键事实兄弟与 meta 要等 25 分钟；启用 mailbox 里**预留未用的 MsgMilestone 类型**，子 agent 关键节点向黑板/共享记忆写中间事实——纯提示词纪律+钩子，侵入度低；
         3. **整合成本从 meta 轮次挪到后台轻模型**：N 个子回传 = meta 花 N 个 22-40s 轮次逐条消化；map_sub_agents aggregate=true 已证聚合回传可行——推广到异构：全部完成后先用轻量 LLM 把 N 份摘要预合并成一份"整合纪要"，meta 一轮看一份——集群档最实在的提速；
         4. **推送改拉取**：与其往每个子上下文塞共享内容（token 税），不如子 agent 轮间 drain 邮箱信号后按需拉取黑板切片——即 TODO#2"mailbox 降级为信号层"既有设计，两案合并实施。
-        依据文档：doc/计划_共享记忆一致性.md（实施前先读，勿重新发明）。
+        依据文档：原 `doc/计划_共享记忆一致性.md` 已删（机制已落地）；现行实现见 `doc/技术逻辑/05-工具系统.md` 与 `06-记忆与检索.md`。
       - **D. 两个近零成本优化点**：
         1. **模型随档分级**：快速档绑便宜快模型、集群档绑强模型；models.json 已有按角色绑定（model_ref），档位映射角色后基本纯配置——延迟成本双赢，P0-1 顺手做；
         2. **升档事件留痕**：每次 escalate/手动切档记一条 agent_events——选档器规则与"升档问一次"话术的调参数据源，没有它就是拍脑袋迭代。
@@ -404,7 +404,7 @@
     - **批三·文档保鲜（审计确认 doc drift 比代码冗余更重）**：
       1. `doc/项目说明.md` 加"历史快照（2026-09-08），现行实现以 doc/技术逻辑/ 为准"降级头（:527 现自称"权威实现说明"，实证 15+ 处脱节：已删包仍列架构、compressHistory 已删仍当活机制、退役字段当现役、MetaAgent 工具面过时一倍、HTTP 栈仍写 net/http 实已迁 Gin）；同步修正 设计文档_v3.md / 扩展设计_Agent工作流平台.md 头部的权威指针；
       2. doc 03:160（session_events "每轮全量 delete-then-insert"）/ doc 04（DeleteMessages 旧节与 4.33 新节同文件矛盾）/ doc 10:118,168 / doc 14 按 #20① append-only 语义回改；
-      3. `doc/计划_共享记忆一致性.md` 补"已实现"状态头 + 修"落地条目见 TODO 第 9 项"失效交叉引用（重编号后第 9 项已是别条）；
+      3. ~~`doc/计划_共享记忆一致性.md` 补"已实现"状态头 + 修失效交叉引用~~ —— **本条作废**：该文档已于 2026-12-05 删除；
       4. doc 00 行号政策强化为"行号仅供定位起点、以函数名为准"（实证当日更新的行号当日即漂移：TODO #23③ 自称 9-23 核实的 dispatcher.go:6006/5940 实际已偏至 :6103/:6037）；
       5. TODO #18 条内 "test/ 零 Go 文件"表述更新（实际已重建 37 个 _test.go，与 #1 矛盾）；
       6. doc 06 6.10 节坑清单编号 17-20 出现两遍的编辑事故；
@@ -415,11 +415,11 @@
     - **落地实录（2026-09-24，三批全做 + 顺手修两项）**：
       - **批一（8/8）**：MarshalResult / 死常量对 / Redis 五子存储（约 490 行）/ PG legacy 包装 / retriever dormant 路径（含 VectorDB/MetaStore 接口与 IncrementAccessCount、GetByType、Search 死路径；`NewGlobalKnowledgeRetriever` 签名收敛为 `(embedder)`）/ 块记忆死路径 / killStuckSubAgent 死打捞块 全部删；`injectRecalledMemory` 挪 `dispatcher_test.go` helper。**连带语义**：`IncrementAccessCount` 删除后 `global_knowledge.last_accessed` 仅由 INSERT（=created_at）与 `BumpReuse`（召回命中）刷新，`ArchiveStale` 对从未被复用的行等价按创建龄归档（已记 变更.md）。
       - **批二（10/10）**：① `verifyFileMtimes`≡`recMtimesMatch` 合一；② 失败收口——`failureStatusTri`+`hotResidentFailureNotice` 抽公共核心、修 idle_pool 双调 `formatSubAgentFailure`、热驻侧差异（retryable 恒 false/不附遗产清单与决策建议）显式记档并补测试 `failure_notice_test.go`；③ 装配链——`domainAgentDisplayName`+`domainResponsibilityHeader` 单源（runSubAgentOnce/buildDomainAgent）；④ `effectiveWallClock` 单源（派发/复活/分叉三路）；⑤ `resolveSpecKeyCandidates` 单源（hasFreshSpec/dispatchSpecFiles）；⑥ `panicNotifyParent` 单源（recoverDispatchPanic/recoverSlotPanic）；⑦ `textutil.RenderSkillFrontmatter` 单源（evolver/skill_consolidate/server 三处）；⑧ 截断五处收敛 `textutil.TruncateRunes/TruncateHeadTail`（pipeline 原 byte 截断改 rune 修中文切乱码）；⑨ 画像双注——砍 `memory_index.go` 索引侧画像条目（全量画像已单独注入）；⑩ salvage 双写收尾——**实测验证**：真实日志（`D:\data\bma\logs\backend`，09-07～09-24 + TUI/restart）slot 回退触发 **0 次**（既有 10 条 grep 命中均为 agent 读源码的 tool_result 回显）、黑板命中 1 次 → 删 slot 读写通道（常量保留为遗留值过滤），相关测试改写为黑板断言。
-      - **批三（8/8）**：① 项目说明.md 降级为 2026-09-08 历史快照 + v3/workflow 权威指针改指 `doc/技术逻辑/`；② doc 03/04/10/13/14 append-only 语义全部回改（session_events seq 幂等追加 / agent_messages 尾差量追加 / DeleteMessages→ArchiveMessages），另同步 Redis 子存储删除（doc 10 §10.1/10.3/坑 #10-11）；③ 计划_共享记忆一致性.md 补"已实现"状态头 + 修失效交叉引用；④ doc 00 行号政策（以函数名为准）；⑤ TODO #18 "test/ 零 Go 文件"更新 + **CLAUDE.md Tests 节同步**；⑥ doc 06 6.10 坑清单重号修复（17-23 两遍 → 顺延 21-27）；⑦ doc 10 owner 列缺口清单 / doc 11.4 工具面 22→32 回滚补记 / 编排对比落地建议标状态 / doc/test/测试demo.md 包清单与跑法修订；⑧ 代码注释旧 TODO 号改述（#27/#42/#56/#57/#60/#62/#72 全清 + 撞现役号的两组 #17 P1/#19）+ `legacy.go`→`handover.go`（含测试）。
+      - **批三（8/8）**：① 项目说明.md 降级为 2026-09-08 历史快照 + v3/workflow 权威指针改指 `doc/技术逻辑/`；② doc 03/04/10/13/14 append-only 语义全部回改（session_events seq 幂等追加 / agent_messages 尾差量追加 / DeleteMessages→ArchiveMessages），另同步 Redis 子存储删除（doc 10 §10.1/10.3/坑 #10-11）；③ 计划_共享记忆一致性.md 补"已实现"状态头 + 修失效交叉引用（该文档已于 2026-12-05 删除，本条作废）；④ doc 00 行号政策（以函数名为准）；⑤ TODO #18 "test/ 零 Go 文件"更新 + **CLAUDE.md Tests 节同步**；⑥ doc 06 6.10 坑清单重号修复（17-23 两遍 → 顺延 21-27）；⑦ doc 10 owner 列缺口清单 / doc 11.4 工具面 22→32 回滚补记 / 编排对比落地建议标状态 / doc/test/测试demo.md 包清单与跑法修订；⑧ 代码注释旧 TODO 号改述（#27/#42/#56/#57/#60/#62/#72 全清 + 撞现役号的两组 #17 P1/#19）+ `legacy.go`→`handover.go`（含测试）。
       - **顺手修**：① notify 双发竞态——`subAgentMeta.notifyOnce` + `notifyTerminal`（巡检杀/墙钟/失败/成功/软停/热驻五处终态通知去重）+ kill 标记槽 `childReported`（防 destroySlot 第二条"被强制销毁"矛盾消息与补偿递减）；② `resolveReviveMode` auto 档 Cancelled→prune（原 continue 会把 kill 消息当"上一轮结果"带进种子），补测试。
       - **验证**：`go build` + `go vet` + 全量 `go test ./...` 全绿（含新增 `failure_notice_test.go` 3 例）。**遗留**：批三⑧ 仅清理审计列举号段与撞现役号的两组，代码注释中其余历史号（#33/#37/#40/#43/#53 等）仍为历史标记（跨多轮重编号，映射不可考，维持原样）。
 
-25. **经验技能质量治理与"技能携带工具"改造**（2026-09-30 立项，**阶段 A/B/C 已于 2026-09-30 全部落地**，实录见 `doc/变更.md` 2026-09-30 条；此处留原设计与观察点。完整设计含调研出处见 `doc/计划_技能进化与工具携带.md`
+25. **经验技能质量治理与"技能携带工具"改造**（2026-09-30 立项，**阶段 A/B/C 已于 2026-09-30 全部落地**，实录见 `doc/变更.md` 2026-09-30 条；此处留原设计与观察点。完整设计含调研出处原见 `doc/计划_技能进化与工具携带.md`（已删；现行实现见 `doc/技术逻辑/05-工具系统.md`）
     - **根因核实（2026-09-30）**：① 双层序号 = `bootstrap/evolver.go` 渲染 steps 时无条件拼 `i+1.` 不剥模型自带编号（**已修**：`stripLeadingMarker` + 回归测试 `TestRenderLearnedSkillMDStripsLeadingMarkers`，整包测试全绿）；② 随意/过多 = 轻量模型产出门槛松（0-2 个/会话）+ 去重只靠 name 精确匹配与向量近邻，不同 name 语义近重复漏过（实证库里 "CLI工具验收验证" 两个名字不同变体并存）；③ 不能携带工具 = 技能模型仅 title/when_to_use/content 三段，无附件/脚本概念（PG 表、PUT API、前端编辑弹窗同限）。
     - **阶段 A：存量清洗 + 渲染防御（1 天）**
       - A1 双层序号渲染修复 ✅（2026-09-30 完成）。

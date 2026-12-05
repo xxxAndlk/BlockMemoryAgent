@@ -1,6 +1,6 @@
 package server
 
-// external_agents.go 实现外部 Agent 管理 API（doc/计划_外部Agent调用.md §4.5）：
+// external_agents.go 实现外部 Agent 管理 API（2026-10-21 外部 Agent 调用；原计划文档已删）：
 //   - GET  /api/external-agents         — 注册表清单（含 exec.LookPath 安装状态）
 //   - POST /api/external-agents/reload  — 重读 external_agents.yaml + SetExternalAgentDefs 热更新
 //

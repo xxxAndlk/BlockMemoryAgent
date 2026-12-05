@@ -249,7 +249,7 @@ func (s *ReactService) recordDecision(ctx context.Context, session *reactInterna
 //
 // axis 为空时按内容自动分类（classifyDecisionAxis）；显式传入用于审批门等无法从
 // 文本推断的场景（approval_anchor / approval_keyframe）。
-// 轴语义见 doc/计划_媒体动画与记忆质量修复.md §5.1：同轴互斥、跨轴同时有效。
+// 轴语义（2026-10-24 多轴账本，原计划文档已删）：同轴互斥、跨轴同时有效。
 func (s *ReactService) recordDecisionAxis(ctx context.Context, session *reactInternalSession, kind, axis, content, source string) {
 	if session == nil {
 		return

@@ -1,6 +1,6 @@
 package tool
 
-// external_agent.go 实现 CallExternalAgent 工具（doc/计划_外部Agent调用.md §4.3）：
+// external_agent.go 实现 CallExternalAgent 工具（2026-10-21 外部 Agent 调用；原计划文档已删）：
 // 把任务派发给本机已安装的外部 Agent CLI（claude code/codex 等），一次调用 = 一次短命
 // 子进程。任务文本经 {{task}} 占位符渲染为独立 argv 元素（exec.CommandContext 数组形式，
 // 不经 shell 解析，防注入）；超时整树终止（复用 runCommandWithTreeKill）；

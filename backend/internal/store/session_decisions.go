@@ -37,7 +37,7 @@ type SessionDecision struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// 决策轴枚举（2026-10-24 多轴账本，见 doc/计划_媒体动画与记忆质量修复.md §5.1）。
+// 决策轴枚举（2026-10-24 多轴账本；原计划文档已删）。
 // 同一轴内互斥；不同轴之间的约束同时有效。
 const (
 	AxisExecutionMode    = "execution_mode"    // execute | answer_only | discuss

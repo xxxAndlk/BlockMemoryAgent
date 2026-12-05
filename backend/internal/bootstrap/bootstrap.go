@@ -390,7 +390,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// （computer_use 全工具自标 destructive）不再推「需确认」，直接执行。仅关闭确认链，
 	// 命令黑名单与写路径沙箱不受影响（见 SafetyConfig.ToolApprovalDisabled 注释）。
 	toolRegistry.SetApprovalDisabled(cfg.Agent.ToolApprovalDisabled)
-	// --- Harness 根治装配（2026-11-18，doc/计划_Harness合同事务与语义编辑根治.md）---
+	// --- Harness 根治装配（2026-11-18，合同事务 + 语义编辑根治；原计划文档已删）---
 	//
 	// 两个独立组件，各自受配置开关控制、可独立回退：
 	//   logicalTaskMgr  逻辑任务合同（WP1）：默认 shadow（只观测不注入/不授权）；

@@ -57,4 +57,4 @@ node worker.mjs --once '{"request_id":"p","method":"ping"}'
 
 Go 侧配置（`config/config.yaml` 的 `agent.semantic_worker_path`）指向 `worker.mjs`；
 桌面版应把本目录的 `node_modules` 一并打进安装包，并用包内 Node 启动（不得在用户机器
-上 `npx` 下载依赖）。当前该接线尚未完成，见 `doc/Harness根治_实施记录.md` §5。
+上 `npx` 下载依赖）。当前该接线尚未完成。

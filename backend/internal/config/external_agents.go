@@ -1,6 +1,6 @@
 package config
 
-// external_agents.go 实现外部 Agent CLI 注册表配置（doc/计划_外部Agent调用.md §4.2）：
+// external_agents.go 实现外部 Agent CLI 注册表配置（2026-10-21 外部 Agent 调用；原计划文档已删）：
 //   - external_agents.yaml 与 config.yaml 同目录，缺文件返回空配置（零行为变化）；
 //   - ${VAR} / ${VAR:default} 环境变量插值复用 plugins.go 的 resolveEnvInValue；
 //   - 归一化：空 command 条目丢弃+日志、timeout_sec<=0 回落 1800、

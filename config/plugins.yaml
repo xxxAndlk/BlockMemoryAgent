@@ -202,7 +202,7 @@ plugins:
         # 配置源，仅排障用。桥内默认超时：图 600s / 视频 720s（< exec_timeout_sec 1200s）。
         # volcengine 视频模型的真实名须经 OD_MEDIA_MODEL_ALIASES（也在仓库根 .env）改写。
         #
-        # ---- 2026-10-24 媒体质量修复（计划_媒体动画与记忆质量修复 P0/P1）----
+        # ---- 2026-10-24 媒体质量修复 P0/P1（原计划文档已删）----
         # 工具面新增/变化：
         #   od_image_generate：operation(t2i|subject_reference|image_edit|inpaint)、
         #     input_fidelity / negative_prompt / seed（仅通道声明时允许）、stage(asset|anchor|

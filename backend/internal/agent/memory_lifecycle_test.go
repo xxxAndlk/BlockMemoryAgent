@@ -1,7 +1,7 @@
 package agent
 
 // memory_lifecycle_test.go 覆盖长期记忆撤回与污染修复的核心语义
-//（doc/计划_长期记忆撤回与污染修复.md §11.1，P0/P1 门槛）。
+//（2026-10-28 长期记忆撤回与污染修复的 P0/P1 门槛；原计划文档已删）。
 
 import (
 	"context"

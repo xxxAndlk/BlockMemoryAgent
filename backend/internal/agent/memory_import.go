@@ -1,6 +1,6 @@
 package agent
 
-// memory_import.go —— Markdown 长期记忆迁移（doc/计划_长期记忆撤回与污染修复.md §8）。
+// memory_import.go —— Markdown 长期记忆迁移（2026-10-28 长期记忆撤回与污染修复；原计划文档已删）。
 //
 // 目标：把 config/user_profile.md 与 .bma/project_preferences.md 里的自然语言行
 // **一次性导入**为有条目的 items（之后注入只读 items 的有效视图），并且：

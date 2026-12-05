@@ -323,7 +323,7 @@ type FeatureTogglesConfig struct {
 	//   enforce  required 超预算/未决/被 fork 丢弃时拒派。
 	ContextManifestMode string `yaml:"context_manifest_mode"`
 
-	// --- Harness 根治开关（doc/计划_Harness合同事务与语义编辑根治.md §5.4）---
+	// --- Harness 根治开关（2026-11-18 合同事务 + 语义编辑根治；原计划文档已删）---
 	//
 	// 四组开关各自独立、各自可回退；默认只观察，禁止直接把存量会话切 enforce。
 	// 非法值一律回落最保守档并告警（见 applyHarnessModeDefaults），测试同时锁默认值与非法值。
