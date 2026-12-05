@@ -346,3 +346,106 @@ func TestGroupAutoName(t *testing.T) {
 		t.Errorf("无种子 code=%d，期望 400（body=%v）", w.Code, out)
 	}
 }
+
+// ensure：按目录"确保有群"——总管直聊入口。
+//
+// 两个必须守住的语义：
+//  1. 该目录已有群 → **复用**（reused=true），一个字段都不改。同目录每说一句话
+//     就多一个群的话，工单与产物会被切散。
+//  2. 没有 → 建群并全量拉启用中的 Bot。拉人失败不回滚群（记 member_errors）。
+func TestEnsureGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	fs := newFakeGroupStore()
+	h := &GroupHandler{
+		Store: fs, Owner: "test-owner",
+		DefaultWorkDir: dir, DefaultRouterBotID: "bot_router",
+		EnabledBotIDs: func(context.Context) ([]string, error) { return []string{"bot_a", "bot_b"}, nil },
+	}
+	r := gin.New()
+	h.RegisterRoutes(r)
+
+	// 空体 → 用进程默认目录新建
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/groups/ensure", bytes.NewReader([]byte(`{}`))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("ensure code=%d body=%s", w.Code, w.Body.String())
+	}
+	var first struct {
+		Group  store.BotGroupRow `json:"group"`
+		Reused bool              `json:"reused"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &first)
+	if first.Reused {
+		t.Error("首次应为新建（reused=false）")
+	}
+	if first.Group.WorkDir != dir {
+		t.Errorf("应落在默认目录 %s，got %s", dir, first.Group.WorkDir)
+	}
+	if first.Group.Name != "未命名工作群" {
+		t.Errorf("应落占位名（之后由模型按语义改名），got %q", first.Group.Name)
+	}
+	if first.Group.RouterBotID != "bot_router" {
+		t.Errorf("应落默认总管 bot_router，got %q", first.Group.RouterBotID)
+	}
+	if got := fs.members[first.Group.ID]; len(got) != 2 {
+		t.Errorf("应把启用中的 Bot 全量拉进群，got %v", got)
+	}
+
+	// 目录不存在 → 400（不自动 mkdir）
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/groups/ensure",
+		bytes.NewReader([]byte(`{"work_dir":"`+filepath.ToSlash(filepath.Join(dir, "nope"))+`"}`))))
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("目录不存在应 400，got %d（body=%s）", w.Code, w.Body.String())
+	}
+	if len(fs.groups) != 1 {
+		t.Errorf("目录不存在时不该建群，现有 %d 个", len(fs.groups))
+	}
+
+	// 再调一次 → 复用同一个群，不新建
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/groups/ensure", bytes.NewReader([]byte(`{}`))))
+	var second struct {
+		Group  store.BotGroupRow `json:"group"`
+		Reused bool              `json:"reused"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &second)
+	if !second.Reused || second.Group.ID != first.Group.ID {
+		t.Errorf("同目录应复用 %s，got %s reused=%v", first.Group.ID, second.Group.ID, second.Reused)
+	}
+	if len(fs.groups) != 1 {
+		t.Errorf("同目录不该建第二个群，现有 %d 个", len(fs.groups))
+	}
+}
+
+// 显式目录的 ensure：与默认目录互不干扰（两个目录各一个群）。
+func TestEnsureGroupPerDirectory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dirA, dirB := t.TempDir(), t.TempDir()
+	fs := newFakeGroupStore()
+	h := &GroupHandler{Store: fs, Owner: "test-owner", DefaultWorkDir: dirA}
+	r := gin.New()
+	h.RegisterRoutes(r)
+
+	post := func(body string) string {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/groups/ensure", bytes.NewReader([]byte(body))))
+		if w.Code != http.StatusOK {
+			t.Fatalf("ensure code=%d body=%s", w.Code, w.Body.String())
+		}
+		var res struct {
+			Group store.BotGroupRow `json:"group"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return res.Group.ID
+	}
+	a := post(`{}`)
+	b := post(`{"work_dir":"` + filepath.ToSlash(dirB) + `"}`)
+	if a == b {
+		t.Error("不同目录应各有一个群")
+	}
+	if len(fs.groups) != 2 {
+		t.Errorf("应共 2 个群，got %d", len(fs.groups))
+	}
+}

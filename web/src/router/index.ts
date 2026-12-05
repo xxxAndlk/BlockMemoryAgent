@@ -5,7 +5,8 @@ const routes: Array<RouteRecordRaw> = [
   {
     path: '/',
     component: Layout,
-    redirect: '/dashboard',
+    // 落地即总管（2026-12-05 用户定版）：进页面直接对总管说话，别的入口都排在后面。
+    redirect: '/groups',
     children: [
       {
         path: 'dashboard',
@@ -28,6 +29,13 @@ const routes: Array<RouteRecordRaw> = [
       },
       // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
       // 群聊页（微信群式）：/groups 未选中、/groups/:id 选中，同一页面；选中态可分享/刷新恢复。
+      {
+        // 总管直聊入口：/supervisor 是 /groups 的别名（页面同一个），
+        // 让"我要找总管"这件事在地址栏里也说得出口。
+        path: 'supervisor',
+        name: 'Supervisor',
+        redirect: '/groups',
+      },
       {
         path: 'groups',
         name: 'Groups',

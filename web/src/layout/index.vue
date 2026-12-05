@@ -34,18 +34,20 @@ function activePath(p: string): boolean {
 // /projects、/session 路由仍可用（后者由目录树与首页的跳转进入）。
 const menuGroups = [
   {
-    // SuperAgent / Bot 模式（2026-12-04，批次 C）：群是项目边界，Bot 是群里的人，工单是执行单元。
+    // 群是项目边界，Bot 是群里的人，工单是执行单元。总管直聊已置顶，这里是它的
+    // 三个"后台"：有哪些群（历史项目）、群里有哪些人、派出去的单现在怎样。
     title: '协作',
     items: [
-      { path: '/groups', title: '群聊', icon: 'ChatDotRound' },
       { path: '/bots', title: '花名册', icon: 'Avatar' },
       { path: '/tickets', title: '工单', icon: 'Tickets' },
+      { path: '/groups', title: '全部群', icon: 'ChatLineRound' },
     ],
   },
   {
     // 「工作目录」页不只是目录清单：项目偏好、测试助手、目录增删都在这，侧栏树再方便也替代不了
     title: '资源库',
     items: [
+      { path: '/dashboard', title: '首页', icon: 'House' },
       { path: '/projects', title: '工作目录', icon: 'FolderOpened' },
       { path: '/skills', title: '技能库', icon: 'Connection' },
       { path: '/plugins', title: '插件', icon: 'MagicStick' },
@@ -131,16 +133,17 @@ const pageGroup = computed(() => {
         </button>
       </div>
 
-      <!-- 首页：置顶在会话树上方，与下方导航项同款 -->
+      <!-- 总管：唯一的主入口，置顶（2026-12-05 用户定版：进页面直接对总管说话）。
+           「首页」退到下面「资源库」里——它是仪表盘，不是做事的地方。 -->
       <nav class="shrink-0 px-2 pt-2">
         <router-link
-          to="/dashboard"
+          to="/groups"
           class="nav-item"
-          :class="route.path === '/dashboard' ? 'nav-item-on' : ''"
-          title="首页"
+          :class="activePath('/groups') ? 'nav-item-on' : ''"
+          title="总管：直接说需求，它自己找 Worker"
         >
-          <el-icon class="nav-icon"><House /></el-icon>
-          <span v-if="navOpen" class="truncate">首页</span>
+          <el-icon class="nav-icon"><ChatDotRound /></el-icon>
+          <span v-if="navOpen" class="truncate">总管</span>
         </router-link>
       </nav>
 

@@ -1,6 +1,11 @@
 <script setup lang="ts">
-// 群聊页（微信群式）：左列群列表（头像 / 名字 / 最后一条 / 时间），右侧当前群的聊天窗口，
+// 总管直聊页（微信群式）：左列群列表（头像 / 名字 / 最后一条 / 时间），右侧当前群的聊天窗口，
 // 右上角「···」展开群信息侧栏（成员 / 工单 / 总管 / 归档）。
+//
+// **落地即总管**（2026-12-05 用户定版）：进页面直接对总管说话——没有 :id 时按进程默认目录
+// 调 /api/groups/ensure 拿到"这个目录的群"（已有就复用、没有就建并拉全量 Bot），然后直接进
+// 聊天窗口。群只是底下的账本单位，用户不需要先知道它的存在：说需求 → 总管自己找 Worker
+// 或复用已有工单。左列群列表是"别的都排后面"的那部分（历史项目），不是入口门槛。
 //
 // 路由：/groups（未选中群）与 /groups/:id（选中）共用本页，选中态可分享、刷新可恢复。
 // 群会话（kind=superagent_home）是本群唯一的"聊天记录"：首次发言时自动建立，之后续发。
@@ -8,7 +13,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Session, SessionSummary } from '@/types'
 import { listSessions } from '@/api/session'
-import { listGroups, type BotGroup } from '@/api/groups'
+import { listGroups, ensureGroup, type BotGroup } from '@/api/groups'
 import { listBots, type BotSpec } from '@/api/bots'
 import { listTickets, type TicketRow } from '@/api/tickets'
 import { needsHuman } from '@/utils/ticket'
@@ -155,13 +160,36 @@ watch(group, async (g) => {
 
 watch(() => route.path, () => { loadSessions() })
 
+const landing = ref(false)
+const landingError = ref('')
+
+/**
+ * 落地即总管：按进程默认目录 ensure 一个群并直接进它的聊天窗口。
+ *
+ * 不用"列表里第一个群"——那是历史顺序，跟用户此刻想做的那件事无关。目录是唯一
+ * 稳定的锚点：同一个项目永远落在同一个群（ensure 会复用），工单与产物不会被切散。
+ */
+async function landOnSupervisor() {
+  landing.value = true
+  landingError.value = ''
+  try {
+    const res = await ensureGroup()
+    await loadGroups()
+    router.replace(`/groups/${res.group.id}`)
+  } catch (e) {
+    landingError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    landing.value = false
+  }
+}
+
 onMounted(async () => {
   await Promise.all([loadGroups(), loadBots()])
   await Promise.all([loadSessions(), loadTickets()])
   // 群头像需要成员：对列表里的群逐个补（量小，串行足够）
   for (const g of groups.value.slice(0, 30)) await loadMembersFor(g.id)
-  // 没有 :id 时默认选中第一个群（像微信一样进来就有聊天窗口）
-  if (!groupId.value && visibleGroups.value.length) router.replace(`/groups/${visibleGroups.value[0].id}`)
+  // 没有 :id 时按默认目录落到总管（不要求用户先建群/选群）
+  if (!groupId.value) await landOnSupervisor()
   scheduleTicketRefresh()
 })
 
@@ -177,7 +205,7 @@ function openTicket(id: string) {
     <aside class="w-[292px] shrink-0 wb-list-col border-r border-line">
       <div class="wb-list-col-head">
         <div class="flex items-center gap-2 mb-2">
-          <h2 class="text-sm font-semibold flex-1">群聊</h2>
+          <h2 class="text-sm font-semibold flex-1">总管</h2>
           <button type="button" class="wb-icon-btn" title="发起群聊" @click="createVisible = true">
             <el-icon class="text-sm"><Plus /></el-icon>
           </button>
@@ -265,14 +293,23 @@ function openTicket(id: string) {
       </aside>
     </main>
 
-    <!-- 未选中群 -->
+    <!-- 落地过渡 / ensure 失败：只在没选中群时出现（正常路径会立刻跳走） -->
     <main v-else class="flex-1 flex items-center justify-center bg-page">
-      <div class="wb-empty">
-        <el-icon class="wb-empty-icon"><ChatDotRound /></el-icon>
-        <div class="wb-empty-title">{{ groups.length ? '从左侧选一个群' : '还没有群' }}</div>
-        <div v-if="!groups.length" class="max-w-xs">
-          点左上角「+」发起群聊，拉 Bot 进来，然后对总管说要做什么
+      <div v-if="landingError" class="wb-empty">
+        <el-icon class="wb-empty-icon"><Warning /></el-icon>
+        <div class="wb-empty-title">没能进到总管</div>
+        <div class="max-w-sm text-xs leading-relaxed">{{ landingError }}</div>
+        <div class="mt-3 flex gap-2">
+          <el-button size="small" type="primary" @click="landOnSupervisor">重试</el-button>
+          <el-button v-if="groups.length" size="small" @click="router.replace(`/groups/${visibleGroups[0].id}`)">
+            从左侧选一个群
+          </el-button>
         </div>
+      </div>
+      <div v-else class="wb-empty">
+        <el-icon class="wb-empty-icon"><ChatDotRound /></el-icon>
+        <div class="wb-empty-title">{{ landing ? '正在找总管…' : '从左侧选一个群' }}</div>
+        <div v-if="landing" class="max-w-xs text-xs">按默认工作目录复用或新建群，稍等一下</div>
       </div>
     </main>
 

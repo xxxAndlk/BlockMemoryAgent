@@ -1625,6 +1625,21 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		groupHandler = &server.GroupHandler{
 			Store: &groupStoreAdapter{db: pgStore.DB()},
 			Owner: botOwner,
+			// 总管直聊入口（POST /api/groups/ensure）：没传目录就用进程默认目录，
+			// 群里没人就自动拉全量启用中的 Bot——"进来就能对总管说话"不该先逼用户
+			// 选目录、勾人。
+			DefaultWorkDir:     workDir,
+			DefaultRouterBotID: bot.RouterRoleID,
+		}
+		if botRoster != nil {
+			groupHandler.EnabledBotIDs = func(ctx context.Context) ([]string, error) {
+				specs := botRoster.Enabled()
+				ids := make([]string, 0, len(specs))
+				for _, sp := range specs {
+					ids = append(ids, sp.ID)
+				}
+				return ids, nil
+			}
 		}
 		if botStore != nil {
 			// 拉人进群前校验 Bot 存在（避免群成员指向不存在的 Bot）。

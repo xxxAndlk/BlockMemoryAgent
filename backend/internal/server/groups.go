@@ -3,6 +3,7 @@
 // 端面：
 //   - GET    /api/groups                    — 列群（?include_archived=1 含归档）
 //   - POST   /api/groups                    — 建群（自选工作目录与群名）
+//   - POST   /api/groups/ensure             — 按目录"确保有群"（总管直聊入口用，见 Ensure）
 //   - GET    /api/groups/:id                — 读群
 //   - PUT    /api/groups/:id                — 改名/改描述/换工作目录
 //   - DELETE /api/groups/:id                — 归档（软删除，群比会话长命）
@@ -50,10 +51,23 @@ type GroupStore interface {
 	SetGroupRouter(ctx context.Context, owner, groupID, botID string) error
 }
 
+// groupNamePlaceholder 建群留空时落的占位名（与 agent.groupNamePlaceholder 必须一致：
+// 自动命名只覆盖它）。放在这里是因为建群与 ensure 都要落它。
+const groupNamePlaceholder = "未命名工作群"
+
 // GroupHandler 群端点处理器。
 type GroupHandler struct {
 	Store GroupStore
 	Owner string
+	// DefaultWorkDir 进程默认工作目录（bootstrap 注入）。Ensure 没传目录时用它——
+	// 「进来就能对总管说话」不该先逼用户选目录。
+	DefaultWorkDir string
+	// DefaultRouterBotID 建群时落的总管（bootstrap 注入 bot_router）。仅用于展示与
+	// 群信息面板的回显；会话顶层角色由 agent 的 SupervisorRole 决定，与这列无关。
+	DefaultRouterBotID string
+	// EnabledBotIDs 列启用中的 Bot（ensure 自动建群时全量拉进群）。nil = 不自动拉人
+	// （测试路径 / 名册未接线）。
+	EnabledBotIDs func(ctx context.Context) ([]string, error)
 	// BotExists 校验 Bot 存在（拉人进群前），nil 时跳过校验（测试路径）。
 	BotExists func(ctx context.Context, botID string) (bool, error)
 	// AutoNameFn 让轻量模型按需求文本重新给群取名并落库（返回新名）。
@@ -65,6 +79,7 @@ type GroupHandler struct {
 func (h *GroupHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/groups", h.List)
 	rg.POST("/groups", h.Create)
+	rg.POST("/groups/ensure", h.Ensure)
 	rg.GET("/groups/:id", h.Get)
 	rg.PUT("/groups/:id", h.Update)
 	rg.DELETE("/groups/:id", h.Delete)
@@ -129,7 +144,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 	// 免得列表出现无名群（用户也可以一直不改，占位名同样可读）。
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = "未命名工作群"
+		name = groupNamePlaceholder
 	}
 
 	// 工作目录：显式给了就必须是已存在目录（**不自动 mkdir**）。
@@ -190,6 +205,103 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		resp["existing"] = existing
 		resp["hint"] = "该工作目录下已有群，可以复用也可以继续新建（同目录多群是允许的）"
 	}
+	if len(addErrs) > 0 {
+		resp["member_errors"] = addErrs
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// Ensure POST /api/groups/ensure —— 按工作目录"确保有一个群"（总管直聊入口）。
+//
+// **这是总管直聊的入口**（2026-12-05 用户反馈）：以前要跟总管说话必须先走
+// 群聊 → 建群（选目录、勾 Bot、选总管），入口太深。现在的口径是：
+// 进来直接对总管说话，总管自己按目录"复用或新建"一个群——用户不需要知道群的存在。
+//
+// 语义：
+//   - 请求体 `{"work_dir": "..."}` 可省略 → 用进程默认工作目录（DefaultWorkDir）。
+//   - 该目录下已有未归档的群 → **复用**（返回 reused=true），不动它一个字段。
+//   - 没有 → 建一个占位名的群，并**把启用中的 Bot 全量拉进来**（否则总管第一句话
+//     就是"群里没人"）。拉人失败的 Bot 只记 member_errors，群照常建。
+//
+// 与 Create 的区别是"是否替用户做主"：Create 是用户显式建群（同名同目录也允许再建
+// 一个，附 existing 提示）；Ensure 是程序替用户兜底，**必须复用**——否则每说一句话
+// 就多一个群，工单与产物会被切散。
+func (h *GroupHandler) Ensure(c *gin.Context) {
+	if !h.guard(c) {
+		return
+	}
+	var req struct {
+		WorkDir string `json:"work_dir"`
+		Name    string `json:"name"`
+	}
+	_ = c.ShouldBindJSON(&req) // 允许空体（用默认目录）
+
+	workDir := strings.TrimSpace(req.WorkDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(h.DefaultWorkDir)
+	}
+	if workDir == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "没有可用的工作目录",
+			"hint":  "请求里带 work_dir，或在 config.yaml 配置 agent.default_workdir",
+		})
+		return
+	}
+	abs, err := filepath.Abs(workDir)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "工作目录非法: " + err.Error()})
+		return
+	}
+	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "工作目录不存在或不是目录: " + abs,
+			"hint":  "请先创建该目录（系统不会替你建目录，避免建到错地方）",
+		})
+		return
+	}
+
+	ctx := c.Request.Context()
+	existing, err := h.Store.ListBotGroupsByWorkDir(ctx, h.Owner, abs)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if len(existing) > 0 {
+		// 同目录多群时取**最新**的（ORDER BY created_at DESC）——用户最近在用的那个。
+		c.JSON(http.StatusOK, gin.H{"group": existing[0], "reused": true})
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = groupNamePlaceholder // 第一句话之后由轻量模型按语义改名（只覆盖占位名）
+	}
+	g := store.BotGroupRow{
+		ID:          newGroupID(),
+		Owner:       h.Owner,
+		Name:        name,
+		WorkDir:     abs,
+		ProjectKey:  store.ProjectKeyForDir(abs),
+		RouterBotID: h.DefaultRouterBotID,
+	}
+	if err := h.Store.InsertBotGroup(ctx, g); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var addErrs []string
+	if h.EnabledBotIDs != nil {
+		ids, err := h.EnabledBotIDs(ctx)
+		if err != nil {
+			addErrs = append(addErrs, "列 Bot 失败: "+err.Error())
+		}
+		for _, bid := range ids {
+			if err := h.addMemberChecked(ctx, g.ID, bid); err != nil {
+				addErrs = append(addErrs, bid+": "+err.Error())
+			}
+		}
+	}
+	resp := gin.H{"group": g, "reused": false}
 	if len(addErrs) > 0 {
 		resp["member_errors"] = addErrs
 	}
