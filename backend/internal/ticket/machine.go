@@ -53,6 +53,17 @@ var transitions = []transition{
 	{StatusBlocked, StatusReady, []ActorType{ActorCore, ActorRouter, ActorSystem}, "依赖恢复"},
 	{StatusBacklog, StatusBlocked, []ActorType{ActorCore, ActorRouter}, "发现依赖缺失"},
 
+	// 常驻任务的停止与复活（S6，2026-12-06）。
+	//
+	// 常驻任务（ticket_kind=resident）不挂完成回调、不进 pending_acceptance——
+	// 它的"跑着"就是 running。停止必须是**显式动作**（不设超时自动停：否则
+	// "监听微信群"会在没人注意时悄悄死掉）。
+	//
+	// 复活走 stopped → running 而不是 stopped → ready：停止不是失败，不需要
+	// 重新派工，接着跑就行（attempt_no 不递增——它不是一个新尝试）。
+	{StatusRunning, StatusStopped, []ActorType{ActorHuman, ActorRouter}, "用户显式停止常驻任务"},
+	{StatusStopped, StatusRunning, []ActorType{ActorHuman, ActorRouter}, "重新启动常驻任务"},
+
 	// 失败后重摇（保留既有语义：failed 不是终止，可被重新排期）
 	{StatusFailed, StatusReady, []ActorType{ActorHuman, ActorRouter}, "重摇"},
 
@@ -67,6 +78,7 @@ var transitions = []transition{
 	{StatusPendingAcceptance, StatusCancelled, nil, "取消"},
 	{StatusFailed, StatusCancelled, nil, "取消"},
 	{StatusBlocked, StatusCancelled, nil, "取消"},
+	{StatusStopped, StatusCancelled, nil, "取消"},
 }
 
 // transitionIndex 预建索引，避免每次线性扫描。

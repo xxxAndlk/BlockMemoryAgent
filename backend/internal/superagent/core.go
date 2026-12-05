@@ -285,7 +285,8 @@ func (c *Core) CreateTicket(ctx context.Context, t ticket.Ticket) (*store.Ticket
 	row := store.TicketRow{
 		ID: t.ID, Owner: t.Owner, SessionID: t.SessionID, GroupID: t.GroupID,
 		Title: t.Title, Goal: t.Goal,
-		Acceptance: t.Acceptance, Status: string(t.Status), BotID: t.BotID,
+		Acceptance: t.Acceptance, Status: string(t.Status),
+		TicketKind: ticketKindOrOnce(t.Kind), BotID: t.BotID,
 		WorkDir: t.WorkDir, ProjectKey: t.ProjectKey, ParentID: t.ParentID, Depth: t.Depth,
 		AttemptNo: t.EffectiveAttemptNo(), AskCount: t.AskCount,
 		ThreadID: threadID, Origin: t.Origin, SourceRef: t.SourceRef,

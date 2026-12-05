@@ -15,13 +15,25 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"strings"
 
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/ticket"
 )
 
+// ticketKindOrOnce 空值按 once（存量行与老调用方零影响）。
+func ticketKindOrOnce(k string) string {
+	if strings.TrimSpace(k) == "" {
+		return string("once")
+	}
+	return k
+}
+
 // ReconcileResult 对账结果（供启动日志与自检展示）。
 type ReconcileResult struct {
+	// Resident 需要重新拉起的常驻任务（S6）：running 态 + ticket_kind=resident。
+	// 调用方拿它去 Run 一遍（幂等键 (ticket_id, attempt_no) 防重复起）。
+	Resident []string
 	// Scanned 扫到的在办工单数（assigned/running/discussing/awaiting_router）。
 	Scanned int
 	// Suspect 找到了 attempt 但没见收尾记录的工单数（已落审计）。
@@ -64,6 +76,15 @@ func ReconcileOpenTickets(ctx context.Context, db *sql.DB, owner string) Reconci
 		}
 		if !unfinished {
 			continue
+		}
+		// **常驻任务是这条规律的例外**（S6，2026-12-06）：一次性任务随进程中断
+		// 就是断了（重跑会覆盖产物，留给人工处置是对的），但常驻任务不该因为
+		// 重启就悄悄死掉——用户以为"它一直在监听"，实际早停了，这比报错更糟。
+		//
+		// 恢复动作由调用方注入（reconcile 不 import 派发层，依赖规则），这里只
+		// 把它标出来。幂等键是 (ticket_id, attempt_no)：重启重放不重复起。
+		if row.TicketKind == string(ticket.KindResident) && row.Status == string(ticket.StatusRunning) {
+			res.Resident = append(res.Resident, row.ID)
 		}
 		res.Suspect++
 		detail, _ := json.Marshal(map[string]any{

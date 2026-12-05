@@ -6,6 +6,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { commandTicket, getTicket, postTicketThread, type TicketRow, type TicketEventRow, type TicketAttemptRow, type TicketThread } from '@/api/tickets'
 import { ticketStatusMeta, formatTokens } from '@/utils/ticket'
 import BotAvatar from '@/components/BotAvatar.vue'
+import ResidentPanel from '@/components/ResidentPanel.vue'
 
 const props = defineProps<{
   ticketId: string
@@ -52,7 +53,9 @@ defineExpose({ reload: load })
 // 验收操作（B5）：accept/return/cancel 都走 /tickets/:id/command —— 与群里
 // /accept 同一条写路径（Gate → 状态机），所以页面上点"验收"和群里说话效果一致。
 const acting = ref(false)
-const canAccept = computed(() => ticket.value?.status === 'pending_acceptance')
+/** 常驻任务（S6）：展示状态面板而不是验收条——它没有"交付"这个动作。 */
+const isResident = computed(() => ticket.value?.ticket_kind === 'resident')
+const canAccept = computed(() => ticket.value?.status === 'pending_acceptance' && !isResident.value)
 const canCancel = computed(() =>
   ['backlog', 'ready', 'assigned', 'running', 'waiting_human', 'awaiting_router', 'pending_acceptance', 'failed', 'blocked', 'discussing'].includes(
     ticket.value?.status || '',
@@ -167,6 +170,12 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
       </div>
       <h3 class="text-lg font-semibold tracking-tight mt-2 break-words leading-snug">{{ ticket.title || '工单详情' }}</h3>
       <p v-if="statusMeta.hint" class="text-xs text-ink-2 mt-1">{{ statusMeta.hint }}</p>
+      <!-- 常驻任务：状态面板（在跑多久 / 捕获 / 上报 / 出错），不是验收条。
+           常驻任务没有"交付"这个动作，跑着就是它的正常状态。 -->
+      <div v-if="isResident" class="mt-3">
+        <ResidentPanel :ticket="ticket" @changed="load" />
+      </div>
+
       <!-- 操作条：待验收给"通过/退回"，在跑给"先讨论"，讨论中给"继续"，其余非终态给"取消" -->
       <div v-if="canAccept || canCancel || canDiscuss || canResume" class="mt-3 flex items-center gap-2 flex-wrap">
         <el-button v-if="canAccept" size="small" type="primary" :loading="acting" @click="act('accept')">验收通过</el-button>
@@ -174,7 +183,7 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
         <el-button v-if="canDiscuss" size="small" :disabled="acting" @click="act('discuss')">先讨论</el-button>
         <el-button v-if="canResume" size="small" type="primary" :disabled="acting" @click="act('resume')">继续执行</el-button>
         <el-button v-if="canCancel" size="small" :disabled="acting" @click="act('cancel')">取消工单</el-button>
-        <span class="text-[11px] text-ink-3">等同于在群里发 /accept、/return、/discuss、/resume、/cancel</span>
+        <span class="text-[11px] text-ink-3">等同于在群里发 /accept、/return、/discuss、/resume、/stop、/cancel</span>
       </div>
       <div v-if="warn" class="wb-note wb-note-warning mt-3">历史读取不完整：{{ warn }}</div>
 

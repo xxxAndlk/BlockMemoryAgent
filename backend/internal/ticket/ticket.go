@@ -40,6 +40,7 @@ const (
 	StatusDone              Status = "done"               // 验收通过（终态）
 	StatusFailed            Status = "failed"             // 不可重试失败 / 熔断
 	StatusBlocked           Status = "blocked"            // 依赖未就绪
+	StatusStopped           Status = "stopped"            // 常驻任务被显式停止（终态，S6）
 	StatusCancelled         Status = "cancelled"          // 取消（终态）
 )
 
@@ -49,7 +50,7 @@ func AllStatuses() []Status {
 		StatusBacklog, StatusReady, StatusAssigned, StatusRunning,
 		StatusDiscussing, StatusWaitingHuman, StatusAwaitingRouter,
 		StatusPendingAcceptance, StatusDone, StatusFailed,
-		StatusBlocked, StatusCancelled,
+		StatusBlocked, StatusStopped, StatusCancelled,
 	}
 }
 
@@ -63,13 +64,19 @@ func (s Status) Valid() bool {
 	return false
 }
 
-// IsTerminal 是否终态。done / cancelled 真正终止；failed 可被重摇复活
+// IsTerminal 是否终态。done / cancelled / stopped 真正终止；failed 可被重摇复活
 // （计划 §5.3「非终态 ─(cancel)→ cancelled」+ 返工语义），因此不算终止。
+//
+// stopped 是终态（S6，2026-12-06）：常驻任务的"停止"是**显式动作**，不是失败——
+// 它不该被自动重摇、也不该等验收。要复活走 stopped → running 这条显式迁移边。
 func (s Status) IsTerminal() bool {
-	return s == StatusDone || s == StatusCancelled
+	return s == StatusDone || s == StatusCancelled || s == StatusStopped
 }
 
 // IsActive 是否占用 Worker 槽位（用于并发上限与"Bot 是否忙"判定）。
+//
+// **stopped 不占槽**（S6，2026-12-06）：这个漏改的后果最隐蔽——停止的任务会一直
+// 占着 Bot 的 max_parallel 额度，那个 Bot 再也派不进新单，而且没有任何报错。
 func (s Status) IsActive() bool {
 	switch s {
 	case StatusAssigned, StatusRunning, StatusDiscussing, StatusAwaitingRouter:
@@ -98,6 +105,7 @@ var statusLabels = map[Status]string{
 	StatusDone:              "已完成",
 	StatusFailed:            "失败",
 	StatusBlocked:           "阻塞",
+	StatusStopped:           "已停止",
 	StatusCancelled:         "已取消",
 }
 
@@ -122,6 +130,13 @@ type Ticket struct {
 	Goal        string `json:"goal"`
 	Acceptance  string `json:"acceptance"`
 	Status      Status `json:"status"`
+	// Kind 任务形态（S6，2026-12-06）：once=一次性（默认，做完等验收）|
+	// resident=常驻（持续跑、周期上报、显式停止、重启自恢复）。
+	//
+	// 字段名用 TicketKind 而不是 Kind：TicketEventRow 已有 Kind（那是
+	// ticket_events.kind，如 status_changed），同名会让"这张单现在处于什么状态"
+	// 与"这条事件是什么类型"两件事在代码里长得一样。
+	Kind        string `json:"ticket_kind"`
 	BotID       string `json:"bot_id"`
 	WorkDir     string `json:"work_dir"`    // 写边界 + 活动范围
 	ProjectKey  string `json:"project_key"` // git 仓库根（记忆/决策作用域）
@@ -193,6 +208,19 @@ func (t Ticket) Validate() error {
 		return fmt.Errorf("ticket %s: ask_count must be >= 0", t.ID)
 	}
 	return nil
+}
+
+// TicketKind 取值（S6）。
+const (
+	// KindOnce 一次性任务：正常完成 → pending_acceptance → done。
+	KindOnce = "once"
+	// KindResident 常驻任务：持续运行、周期/异常上报、显式停止、重启自恢复。
+	KindResident = "resident"
+)
+
+// IsResident 是否常驻任务。空值按 once 处理（存量行零影响）。
+func (t Ticket) IsResident() bool {
+	return strings.TrimSpace(t.Kind) == KindResident
 }
 
 // EffectiveAttemptNo 尝试号，未设置时为 1（首次执行）。

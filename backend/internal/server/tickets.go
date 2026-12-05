@@ -121,7 +121,10 @@ func (h *TicketHandler) List(c *gin.Context) {
 
 // CommandTicket POST /api/tickets/:id/command —— 验收/退回/取消。
 //
-// 请求体 `{"command":"accept|return|cancel|discuss|resume","note":"退回原因（return 时可带）"}`。
+// 请求体 `{"command":"accept|return|cancel|discuss|resume|stop","note":"退回原因（return 时可带）"}`。
+//
+// stop 是常驻任务的显式停止（S6）：running → stopped，之后可再起（stopped → running）。
+// 与 cancel 的区别：cancel 是"这件事不做了"（终态），stop 是"先停一下"。
 // 失败一律 400（状态机拒绝是用户可读的业务错误，不是服务端 500）。
 func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	if !h.guard(c) {
@@ -141,9 +144,9 @@ func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	}
 	cmd := strings.ToLower(strings.TrimSpace(req.Command))
 	switch cmd {
-	case "accept", "return", "cancel", "discuss", "resume":
+	case "accept", "return", "cancel", "discuss", "resume", "stop":
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel / discuss / resume"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel / discuss / resume / stop"})
 		return
 	}
 	reply, err := h.Command(c.Request.Context(), c.Param("id"), cmd, strings.TrimSpace(req.Note))

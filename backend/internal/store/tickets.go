@@ -46,6 +46,7 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 			goal         TEXT NOT NULL,
 			acceptance   TEXT NOT NULL DEFAULT '',
 			status       TEXT NOT NULL,
+			ticket_kind  TEXT NOT NULL DEFAULT 'once',
 			bot_id       TEXT NOT NULL DEFAULT '',
 			work_dir     TEXT NOT NULL DEFAULT '',
 			project_key  TEXT NOT NULL DEFAULT '',
@@ -129,6 +130,10 @@ func EnsureTicketSchema(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ`,
 		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS mandate JSONB NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS contract_id TEXT NOT NULL DEFAULT ''`,
+		// S6（2026-12-06）：任务形态。新列叫 ticket_kind 而不是 kind ——
+		// ticket_events.kind 已占了这个名字，同名会让两件事在代码里长得一样。
+		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS ticket_kind TEXT NOT NULL DEFAULT 'once'`,
+		`CREATE INDEX IF NOT EXISTS idx_tickets_kind ON tickets (ticket_kind) WHERE archived = FALSE`,
 		`CREATE INDEX IF NOT EXISTS idx_tickets_thread ON tickets (thread_id) WHERE archived = FALSE AND thread_id <> ''`,
 		`CREATE INDEX IF NOT EXISTS idx_tickets_waiting ON tickets (waiting_on) WHERE archived = FALSE AND waiting_on <> ''`,
 	}
@@ -150,6 +155,10 @@ type TicketRow struct {
 	Goal        string `json:"goal"`
 	Acceptance  string `json:"acceptance"`
 	Status      string `json:"status"`
+	// TicketKind 任务形态（S6，2026-12-06）：once（默认）| resident。
+	// 与 TicketEventRow.Kind 是两件事：那个是**事件**类型，这个是这张**单的形态**。
+	// 字段名带 Ticket 前缀就是为了不让它们在看代码时长得一样。
+	TicketKind  string `json:"ticket_kind"`
 	BotID       string `json:"bot_id"`
 	WorkDir     string `json:"work_dir"`
 	ProjectKey  string `json:"project_key"`
@@ -215,7 +224,7 @@ type TicketEventRow struct {
 }
 
 const ticketSelectSQL = `SELECT id, owner, session_id, group_id, title, goal, acceptance, status,
-       bot_id, work_dir, project_key, parent_id, depth, attempt_no, ask_count,
+       ticket_kind, bot_id, work_dir, project_key, parent_id, depth, attempt_no, ask_count,
        spent_tokens, last_error, thread_id, origin, source_ref, waiting_on, risk,
        priority, budget_tokens, deadline_at, mandate, contract_id,
        created_at, updated_at, archived
@@ -224,7 +233,7 @@ FROM tickets`
 func scanTicketRow(s interface{ Scan(...any) error }) (*TicketRow, error) {
 	var r TicketRow
 	err := s.Scan(&r.ID, &r.Owner, &r.SessionID, &r.GroupID, &r.Title, &r.Goal, &r.Acceptance, &r.Status,
-		&r.BotID, &r.WorkDir, &r.ProjectKey, &r.ParentID, &r.Depth, &r.AttemptNo, &r.AskCount,
+		&r.TicketKind, &r.BotID, &r.WorkDir, &r.ProjectKey, &r.ParentID, &r.Depth, &r.AttemptNo, &r.AskCount,
 		&r.SpentTokens, &r.LastError, &r.ThreadID, &r.Origin, &r.SourceRef, &r.WaitingOn, &r.Risk,
 		&r.Priority, &r.BudgetTokens, &r.DeadlineAt, &r.Mandate, &r.ContractID,
 		&r.CreatedAt, &r.UpdatedAt, &r.Archived)
@@ -247,13 +256,15 @@ func InsertTicket(ctx context.Context, db *sql.DB, row TicketRow) error {
 		attemptNo = 1
 	}
 	_, err := db.ExecContext(ctx, `
-INSERT INTO tickets (id, owner, session_id, group_id, title, goal, acceptance, status, bot_id,
+INSERT INTO tickets (id, owner, session_id, group_id, title, goal, acceptance, status,
+                     ticket_kind, bot_id,
                      work_dir, project_key, parent_id, depth, attempt_no, ask_count,
                      spent_tokens, last_error, thread_id, origin, source_ref, waiting_on,
                      risk, priority, budget_tokens, deadline_at, mandate, contract_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
 		row.ID, row.Owner, row.SessionID, row.GroupID, row.Title, row.Goal, row.Acceptance, row.Status,
-		row.BotID, row.WorkDir, row.ProjectKey, row.ParentID, row.Depth, attemptNo,
+		ticketKindOrDefault(row.TicketKind), row.BotID,
+		row.WorkDir, row.ProjectKey, row.ParentID, row.Depth, attemptNo,
 		row.AskCount, row.SpentTokens, row.LastError,
 		row.ThreadID, row.Origin, row.SourceRef, row.WaitingOn,
 		riskOrDefault(row.Risk), row.Priority, row.BudgetTokens, row.DeadlineAt,
@@ -937,4 +948,12 @@ func SharedGroupAgentPeers(ctx context.Context, db *sql.DB, agentID string) ([]s
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// ticketKindOrDefault 空值按 once（存量行与老调用方零影响）。
+func ticketKindOrDefault(k string) string {
+	if strings.TrimSpace(k) == "" {
+		return "once"
+	}
+	return k
 }

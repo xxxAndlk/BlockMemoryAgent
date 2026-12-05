@@ -18,6 +18,11 @@ const STATUS_META: Record<string, TicketStatusMeta> = {
   pending_acceptance: { label: '待验收', type: 'warning', hint: '执行完成，等人审' },
   done: { label: '已完成', type: 'success', hint: '人审通过' },
   failed: { label: '失败', type: 'danger', hint: '执行失败，可重派或改单' },
+  discussing: { label: '讨论中', type: 'info', hint: '你说「先别动手」了，Worker 只讨论不执行' },
+  blocked: { label: '阻塞', type: 'warning', hint: '依赖没就绪，等上游完成' },
+  awaiting_router: { label: '等路由决策', type: 'warning', hint: 'Worker 触限，等路由定续跑或放弃' },
+  waiting_human: { label: '等你答复', type: 'warning', hint: 'Worker 在等你回答问题' },
+  stopped: { label: '已停止', type: 'info', hint: '常驻任务被显式停止，可以再启动' },
   cancelled: { label: '已取消', type: 'info', hint: '工单被取消' },
 }
 
@@ -27,7 +32,8 @@ export function ticketStatusMeta(status: string): TicketStatusMeta {
 
 /** 终态：不再占用并发位，也不会再自行变化。 */
 export function isTerminalTicket(status: string): boolean {
-  return status === 'done' || status === 'failed' || status === 'cancelled'
+  // stopped 也是终态（S6）：常驻任务被显式停止后不会再自行变化。
+  return status === 'done' || status === 'failed' || status === 'cancelled' || status === 'stopped'
 }
 
 /** 需要人处理的工单（工作台「等我处理」与群页置顶）。 */

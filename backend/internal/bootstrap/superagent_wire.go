@@ -334,7 +334,29 @@ func wireSuperagentRuntime(
 
 	// 启动对账（B5）：把"重启后仍在执行态"的工单记一笔审计。**不改状态**——
 	// 重置 ready 会重跑同一张单（覆盖产物、白烧 token），判 failed 又可能冤杀。
-	superagent.ReconcileOpenTickets(ctx, db, owner)
+	recon := superagent.ReconcileOpenTickets(ctx, db, owner)
+	// 常驻任务自恢复（S6，2026-12-06）：对账的**例外**。
+	//
+	// 一次性任务随进程中断就是断了（重跑会覆盖产物，重判 failed 又可能冤杀），
+	// 所以只记审计。但常驻任务不该因为重启就悄悄死掉——用户以为"它一直在监听"，
+	// 实际早停了，这比报错更糟。
+	//
+	// 幂等靠 (ticket_id, attempt_no)：Executor.Run 用 attempt_id 做主键，
+	// 重复插入会被 UNIQUE 拦住并返回 ErrTicketAttemptExists，这里视作"已经起过了"。
+	if len(recon.Resident) > 0 {
+		go func(ids []string) {
+			for _, id := range ids {
+				_, err := w.Executor.Run(context.WithoutCancel(ctx), superagent.RunRequest{
+					TicketID: id, SeedGoal: "【常驻任务恢复】服务重启，接着之前的监听/巡检继续。",
+				})
+				if err != nil && !errors.Is(err, store.ErrTicketAttemptExists) {
+					log.Printf("[bootstrap] [WARN] 常驻任务 %s 恢复失败: %v", id, err)
+					continue
+				}
+				log.Printf("[bootstrap] 常驻任务已恢复: %s", id)
+			}
+		}(recon.Resident)
+	}
 
 	// 3) 控制命令（B5）：群会话里的 /accept /return /cancel /status 直接落状态机。
 	//    /return 后自动重派同一 Bot：退回的那张单没有模型轮次接手（见 Gate.Redispatch）。

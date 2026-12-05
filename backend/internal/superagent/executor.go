@@ -381,6 +381,19 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 	if spent > 0 {
 		detail["spent_tokens"] = spent
 	}
+	// 常驻任务（S6，2026-12-06）：**不进待验收**。
+	//
+	// 它没有"交付"这个动作——跑着就是它的正常状态。LLM 轮次自然结束只说明
+	// "这一轮说完了"，下一轮由周期唤醒/事件驱动接着跑。把它推到 pending_acceptance
+	// 会让用户以为任务结束了，而它其实还在监听。
+	//
+	// 只有真正的失败才改变状态（failed 需要有人看）；done/cancelled 一律留在 running
+	// （cancelled 由显式停止走 /stop 的 running → stopped 边）。
+	if tk.TicketKind == string(ticket.KindResident) && (status == "done" || status == "unverified" || status == "cancelled") {
+		log.Printf("[superagent] executor: ticket=%s 常驻任务本轮结束（status=%s），保持 running 等待下一轮", ticketID, status)
+		return nil
+	}
+
 	notice := e.noticeFor(tk, status, summary, errText, attemptID)
 	switch status {
 	case "done", "unverified":

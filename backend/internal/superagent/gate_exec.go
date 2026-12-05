@@ -65,13 +65,49 @@ func (g *Gate) ExecuteCommand(ctx context.Context, core *Core, owner, groupID, t
 		return g.cmdDiscuss(ctx, core, owner, groupID, arg, true)
 	case "resume":
 		return g.cmdDiscuss(ctx, core, owner, groupID, arg, false)
+	case "stop":
+		// 常驻任务的显式停止（S6，2026-12-06）：running → stopped。
+		//
+		// **不设超时自动停**：常驻任务的语义是"一直在跑"，自动停会让"监听微信群"
+		// 在没人注意时悄悄死掉，而用户以为它还在。停止必须是人的动作。
+		//
+		// 与 /cancel 的区别：cancel 是"这件事不做了"，stop 是"先停一下，之后
+		// 可以再起"（stopped → running 有迁移边，cancel 是终态）。
+		return g.cmdTransitionStatusSet(ctx, core, owner, groupID, arg, name,
+			ticket.StatusStopped, []ticket.Status{ticket.StatusRunning}, "停止常驻任务", "已停止")
 	default:
-		// stop/pause：对**会话**的控制还没接线（批次 H）。明确说明，不要让用户
+		// pause：对**会话**的控制还没接线（批次 H）。明确说明，不要让用户
 		// 以为命令生效了。
 		return CommandResult{Handled: true,
-			Reply: fmt.Sprintf("/%s 还没接线（会话级停止/暂停属于后续批次）；工单操作可用："+
-				"/accept /return /cancel /discuss /resume /status", name)}
+			Reply: fmt.Sprintf("/%s 还没接线（会话级暂停属于后续批次）；工单操作可用："+
+				"/accept /return /cancel /discuss /resume /stop /status", name)}
 	}
+}
+
+// cmdTransitionStatusSet 与 cmdTransition 相同，但"不带参数时"的候选状态集可指定。
+//
+// /stop 只认 running（S6）：一张待验收的单不该被"停止"，那是 /accept 或 /return 的事。
+// 与 D3 的 /discuss /resume 同一规则——命令不猜目标，也只在它说得通的集合里找。
+func (g *Gate) cmdTransitionStatusSet(ctx context.Context, core *Core, owner, groupID, arg, name string,
+	to ticket.Status, fallback []ticket.Status, note, doneText string) CommandResult {
+	ref, extra := splitRefNote(arg)
+	id, reply, rerr := resolveTicketRefIn(ctx, core, owner, groupID, ref, fallback)
+	if id == "" {
+		return CommandResult{Handled: true, Reply: reply, Err: rerr}
+	}
+	if extra != "" {
+		note = note + "：" + extra
+	}
+	row, err := core.Transition(ctx, TransitionRequest{
+		TicketID: id, To: to, Actor: ticket.ActorHuman, ActorID: "human", Note: note,
+	})
+	if err != nil {
+		return CommandResult{Handled: true,
+			Reply: fmt.Sprintf("/%s %s 未执行：%v", name, shortTicketID(id), err), Err: err}
+	}
+	return CommandResult{Handled: true,
+		Reply: fmt.Sprintf("%s：%s（%s，当前 %s）", doneText, ticketTitle(row), shortTicketID(row.ID),
+			ticket.Status(row.Status).Label())}
 }
 
 // cmdTransition 解析目标工单并迁移状态。

@@ -9,6 +9,7 @@ export type TicketStatus =
   | 'pending_acceptance'
   | 'done'
   | 'failed'
+  | 'stopped'
   | 'cancelled'
 
 /** 工单（与后端 store.TicketRow 对齐）。 */
@@ -22,6 +23,8 @@ export interface TicketRow {
   goal: string
   acceptance: string
   status: TicketStatus | string
+  /** 任务形态（S6）：once（默认）| resident（常驻，持续跑、显式停止）。 */
+  ticket_kind?: string
   bot_id: string
   work_dir: string
   project_key: string
@@ -109,7 +112,7 @@ export function listTickets(q: ListTicketsQuery = {}): Promise<{ tickets: Ticket
 export function commandTicket(
   id: string,
   /** accept/return/cancel 是验收线；discuss/resume 是讨论模式开关（D3）。 */
-  command: 'accept' | 'return' | 'cancel' | 'discuss' | 'resume',
+  command: 'accept' | 'return' | 'cancel' | 'discuss' | 'resume' | 'stop',
   note?: string,
 ): Promise<{ reply: string }> {
   return fetchJson(`/tickets/${id}/command`, { method: 'POST', body: JSON.stringify({ command, note: note || '' }) })
