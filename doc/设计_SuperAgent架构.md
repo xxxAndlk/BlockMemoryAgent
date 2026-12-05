@@ -1,8 +1,9 @@
 # 设计：SuperAgent 架构 —— 路由 + 领域×项目 长驻 Worker
 
 > **状态**：架构定稿（2026-12-05）。**已拍板**：A1（Worker 是本仓库 Go Agent 改长驻，不是 pi 子进程）、Worker 上下文 = **领域 × 项目**、Worker 工作目录在安装目录下的专用区里**按需创建**（任务可以没有工作目录）。
-> **作废**：群聊架构（[设计_总管直聊入口](设计_总管直聊入口.md)）——它的"三个岔路口"提问已被本文的拍板取代。
-> **配套**：[Figma提示词_SuperAgent界面](Figma提示词_SuperAgent界面.md)（画图用）、[总计划](计划_SuperAgent与Bot模式重构.md)、[进展](进展_SuperAgent与Bot模式.md)、[变更](变更.md)。
+> **作废并已删除**：群聊架构（群=入口+项目边界）。其"三个岔路口"提问已被本文的拍板取代；
+> 已实现部分的现状摘要见 [摘要_已实现的SuperAgent与Bot模式](摘要_已实现的SuperAgent与Bot模式.md)。
+> **配套**：[Figma提示词_SuperAgent界面](Figma提示词_SuperAgent界面.md)（画图用）、[摘要_已实现的SuperAgent与Bot模式](摘要_已实现的SuperAgent与Bot模式.md)（已实现部分的现状）、[进展](进展_SuperAgent与Bot模式.md)、[变更](变更.md)。
 
 ---
 

@@ -4,7 +4,8 @@
 > **配套**：[设计_SuperAgent架构](设计_SuperAgent架构.md) §7（界面部分）。本包是它的可执行版。
 > **画板**：桌面 1440×900。每屏一个 Frame：`A-路由入口` / `B-派活后` / `C-完成` / `D-Worker详情` / `E-协作群` / `F-常驻任务`。
 > **顺序**：§0 变量集 → §1 组件 → §2–§7 六屏 → §8 深色。**不要跳步**（跳过变量集每屏手工填色必然漂）。
-> **与旧包的关系**：[Figma提示词_总管直聊UI](Figma提示词_总管直聊UI.md) 已作废（那是群聊架构）。本包**复用**它的变量集与 `Bubble` / `NavItem` / `InputBox` / `Chip` 组件，新增 `ReportCard` / `WorkerRow` / `ResidentPanel`。
+> **本包自包含**：变量集与 `Bubble` / `NavItem` / `InputBox` / `Chip` 已内联在 §0–§1.1
+> （原先沿用的群聊版旧包已删除），新增 `ReportCard` / `TaskLine` / `WorkerRow` / `ResidentPanel`。
 
 ---
 
@@ -51,9 +52,33 @@
 
 ## §1 组件
 
-### 1.1 `Bubble` / `NavItem` / `InputBox` / `Chip`（沿用旧包，不重画）
+### 1.1 `Bubble` / `NavItem` / `InputBox` / `Chip`（基础组件）
 
-沿用 [旧包](Figma提示词_总管直聊UI.md) §1.2–§1.3 的定义，一字不改。
+```
+Bubble 气泡，Auto Layout，最大宽 680（对话容器宽度），3 个变体（属性名 side）：
+- mine（我的）：右对齐，填充 color/primary，文字白色 body/13.5，内边距 8/12，
+  圆角 radius/md；右侧跟 32px 头像（灰色圆形占位，写「我」）
+- theirs（路由 / Worker）：左对齐，填充 color/card，描边 1px color/border，
+  文字 color/text，左侧 32px 圆形头像；气泡上方一行 caption/11.5 color/text-3
+  显示说话者名字
+- system（系统行）：居中，无头像无气泡，文字 caption/11.5 color/text-3，
+  底色 color/sunken，内边距 2/8，圆角 radius/sm
+气泡之间间距 12；回合之间 20。
+
+NavItem：高 34，圆角 radius/sm，Auto Layout 横向，间距 8，内边距 0/8。
+- default：图标 16px color/text-2 + 文字 13px color/text-2
+- active：底色 color/primary-soft，图标与文字 color/primary，文字 medium
+
+InputBox（输入区）：
+- 整块容器：圆角 radius/md，描边 1px color/border，填充 color/sunken，内边距 8/12；
+  focus 态描边换成 color/primary（1px）
+- 内部：多行文本区（占位文字 color/text-3，body/13.5）+
+  底行（左侧 caption/11.5 color/text-3 提示文字，右侧 32px 高 primary 按钮「发送」）
+
+Chip（选项芯片）：高 28，圆角 radius/pill，描边 1px color/border，填充 color/card，
+文字 12.5px color/text-2；hover 描边 color/border-strong；selected 描边 color/primary、
+填充 color/primary-soft、文字 color/primary。
+```
 
 ### 1.2 `ReportCard` 跳转卡（**本次核心组件**）
 

@@ -1,6 +1,6 @@
 # 12 TUI 终端界面（已退役）
 
-> **状态：本章只作历史留档。TUI 已于 2026-12-01 整体移除**（`backend/internal/tui`、`backend/cmd/tui`、`test/tui` 及三处构建脚本）。理由与后续替代形态见 [计划：SuperAgent 与 Bot 模式重构](../计划_SuperAgent与Bot模式重构.md)。当前交互入口只有 Web UI 与 Windows 桌面外壳。
+> **状态：本章只作历史留档。TUI 已于 2026-12-01 整体移除**（`backend/internal/tui`、`backend/cmd/tui`、`test/tui` 及三处构建脚本）。理由与后续替代形态见 [摘要：已实现的 SuperAgent 与 Bot 模式](../摘要_已实现的SuperAgent与Bot模式.md)。当前交互入口只有 Web UI 与 Windows 桌面外壳。
 >
 > 原稿（2026-09-16 快照）只从代码还原，代码为 `backend/internal/tui/`（13 个非测试文件）+ `backend/cmd/tui/main.go`；技术栈 bubbletea v1 单模型应用 + lipgloss 渲染 + bubbles/viewport。以下正文未改写，符号与路径已不存在，仅用于理解当时的终端实现。
 
