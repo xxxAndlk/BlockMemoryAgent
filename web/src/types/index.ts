@@ -87,7 +87,7 @@ export interface SessionSummary {
   pinned_plugins?: string[]
   /** 会话级指定技能名称列表（技能选择器）：选中 = 技能全文直接加载并优先使用；空/缺省 = 未指定。 */
   pinned_skills?: string[]
-  /** 会话用途（2026-12-04，批次 C2）：superagent_home = 群总管入口；空 = 普通会话。 */
+  /** 会话用途：router_home = 路由入口（S4，不要求群）；superagent_home = 存量别名；空 = 普通会话。 */
   kind?: string
   /** 会话所属群（群=项目边界）：群页凭它认领本群的群会话。 */
   group_id?: string

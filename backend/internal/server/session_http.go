@@ -144,14 +144,16 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		c.String(http.StatusBadRequest, "thinking 非法（want off|low|medium|high，或留空跟随角色默认）")
 		return
 	}
-	// 会话用途枚举（batch B1）：目前只认 superagent_home（总管入口）；未知 kind 直接 400，
-	// 否则拼错一个字母就得到一个“普通会话”却以为自己是总管。
-	if kind != "" && kind != agent.KindSuperagentHome {
-		c.String(http.StatusBadRequest, "kind 非法（仅支持 superagent_home，或留空）")
-		return
-	}
-	if kind == agent.KindSuperagentHome && strings.TrimSpace(groupID) == "" {
-		c.String(http.StatusBadRequest, "superagent_home 会话必须带 group_id（先建群）")
+	// 会话用途枚举（batch B1 → S4 改定）：认 router_home（路由入口）与存量
+	// superagent_home（读侧归一）；未知 kind 直接 400，否则拼错一个字母就得到一个
+	// "普通会话"却以为自己是路由。
+	//
+	// **不再要求 group_id**（S4，2026-12-06）：路由是默认入口，用户第一句话就该能
+	// 落地。群降级为协作房间之后，"先建群再说话"正是这次架构改造要消掉的那道门槛。
+	// 这层曾经是 S4 的漏网处：内核（CreateSession）已经放开，HTTP 层还在要求群，
+	// 于是前端提交永远 400 —— 只有真机跑一遍才看得见。
+	if kind != "" && kind != agent.KindSuperagentHome && kind != agent.KindRouterHome {
+		c.String(http.StatusBadRequest, "kind 非法（仅支持 router_home / superagent_home，或留空）")
 		return
 	}
 	// work_dir 校验：转绝对路径，不存在或非目录直接 400（在到达 agent 前拦截）。

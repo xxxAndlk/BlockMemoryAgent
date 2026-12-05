@@ -5,8 +5,10 @@ const routes: Array<RouteRecordRaw> = [
   {
     path: '/',
     component: Layout,
-    // 落地即总管（2026-12-05 用户定版）：进页面直接对总管说话，别的入口都排在后面。
-    redirect: '/groups',
+    // 落地即路由（S4，2026-12-06）：进页面直接说需求。
+    // 以前落地是 /groups（按默认目录 ensure 一个群再进去），群降级为协作房间后
+    // 那条路没了 —— 这里落到独立的空态页（设计图 A 屏）。
+    redirect: '/router',
     children: [
       {
         path: 'dashboard',
@@ -30,12 +32,20 @@ const routes: Array<RouteRecordRaw> = [
       // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
       // 群聊页（微信群式）：/groups 未选中、/groups/:id 选中，同一页面；选中态可分享/刷新恢复。
       {
+        // 路由入口页（S4，设计图 A 屏）：居中单栏 + 输入框，不要求先建群/选项目。
+        // 提交后建 kind=router_home 的会话并跳会话页。
+        path: 'router',
+        name: 'Router',
+        component: () => import('@/views/router/index.vue'),
+        meta: { title: '路由', icon: 'Compass' }
+      },
+      {
         // 存量地址别名（S7）：/supervisor 是群聊时代的总管入口名。
         // 现在「总管」改叫「路由」，这个路径只作书签兼容——保留重定向，
         // 不新增页面（删掉会让用户的老书签 404，代价比留一行大）。
         path: 'supervisor',
         name: 'Supervisor',
-        redirect: '/groups',
+        redirect: '/router',
       },
       {
         path: 'groups',

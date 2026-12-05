@@ -108,7 +108,8 @@ const pageTitle = computed(() => {
   if (activePath('/dashboard')) return '首页'
   if (activePath('/session')) return '会话'
   if (activePath('/workers')) return 'Worker'
-  if (activePath('/groups')) return '路由'
+  if (activePath('/router')) return '路由'
+  if (activePath('/groups')) return '协作群'
   return 'BlockMemoryAgent'
 })
 
@@ -157,9 +158,9 @@ const pageGroup = computed(() => {
            但名字与位置先对齐设计稿——用户先认识「路由」这个词。 -->
       <nav class="shrink-0 px-2 pt-2">
         <router-link
-          to="/groups"
+          to="/router"
           class="nav-item"
-          :class="activePath('/groups') ? 'nav-item-on' : ''"
+          :class="activePath('/router') ? 'nav-item-on' : ''"
           title="路由：说需求，它拆活、找人、盯做完，最后给你一句话结论"
         >
           <el-icon class="nav-icon"><Compass /></el-icon>
