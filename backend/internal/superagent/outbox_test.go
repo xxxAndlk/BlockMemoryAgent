@@ -107,7 +107,7 @@ func TestOutboxTickDeliverAndRetry(t *testing.T) {
 	}
 
 	var got []string
-	ob := NewOutbox(core.db, owner, func(_ context.Context, sessionID, text string) error {
+	ob := NewOutbox(core.db, owner, func(_ context.Context, sessionID, text, _ string) error {
 		got = append(got, sessionID+"|"+text)
 		return nil
 	})
@@ -128,7 +128,7 @@ func TestOutboxTickDeliverAndRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("入队: %v", err)
 	}
-	ob2 := NewOutbox(core.db, owner, func(context.Context, string, string) error {
+	ob2 := NewOutbox(core.db, owner, func(context.Context, string, string, string) error {
 		return errors.New("会话不在内存")
 	})
 	ob2.MaxAttempts = 2

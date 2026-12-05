@@ -55,6 +55,14 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: '花名册', icon: 'Avatar' }
       },
       {
+        // Worker 详情（S2，2026-12-06）：报告卡的「前往详细报告 ›」落点。
+        // ?bot=<id>&ticket=<id>，同页切项目（project_key）不换路由。
+        path: 'workers/detail',
+        name: 'WorkerDetail',
+        component: () => import('@/views/workers/detail.vue'),
+        meta: { title: 'Worker', icon: 'Avatar' }
+      },
+      {
         path: 'tickets',
         name: 'Tickets',
         component: () => import('@/views/tickets/index.vue'),

@@ -31,8 +31,12 @@ type Outbox struct {
 	db    *sql.DB
 	owner string
 	// Deliver 把一条回执投进会话（bootstrap 接 ReactService.AppendGroupNotice）。
+	//
+	// detailJSON 非空时随事件一起落库（S2，2026-12-06）：前端据此渲染报告卡
+	// （跳转目标 + 摘要 + 元信息），不必再去解析正文文案。正文仍是给人读的话，
+	// detail 是给界面用的结构 —— 两者分开，改文案不会改坏卡片。
 	// 返回 error 时本行保持 pending，下一轮重试。
-	Deliver func(ctx context.Context, sessionID, text string) error
+	Deliver func(ctx context.Context, sessionID, text, detailJSON string) error
 	// MaxAttempts 单行最多重试次数（达到后置 dead，留档可查）。
 	MaxAttempts int
 	// Interval 轮询间隔。
@@ -43,7 +47,7 @@ type Outbox struct {
 }
 
 // NewOutbox 构造投递器。Deliver 未接线时 Tick 直接报错而非静默吞掉。
-func NewOutbox(db *sql.DB, owner string, deliver func(ctx context.Context, sessionID, text string) error) *Outbox {
+func NewOutbox(db *sql.DB, owner string, deliver func(ctx context.Context, sessionID, text, detailJSON string) error) *Outbox {
 	return &Outbox{
 		db: db, owner: owner, Deliver: deliver,
 		MaxAttempts: 5, Interval: 3 * time.Second,
@@ -100,7 +104,7 @@ func (o *Outbox) Tick(ctx context.Context) int {
 			_ = store.MarkOutboxRetry(ctx, o.db, r.ID, "回执缺正文或目标会话", o.MaxAttempts)
 			continue
 		}
-		if err := o.Deliver(ctx, r.SessionID, text); err != nil {
+		if err := o.Deliver(ctx, r.SessionID, text, outboxDetail(r)); err != nil {
 			if merr := store.MarkOutboxRetry(ctx, o.db, r.ID, err.Error(), o.MaxAttempts); merr != nil {
 				log.Printf("[superagent] outbox: %s 记失败失败: %v", r.ID, merr)
 			}
@@ -112,6 +116,27 @@ func (o *Outbox) Tick(ctx context.Context) int {
 		sent++
 	}
 	return sent
+}
+
+// outboxDetail 从 payload 里取结构化详情（report_ref 等），给前端渲染用。
+// 空 = 调用方按纯文本处理（老行、或非报告类回执）。
+func outboxDetail(r store.OutboxRow) string {
+	if len(r.Payload) == 0 {
+		return ""
+	}
+	var probe map[string]any
+	if err := json.Unmarshal(r.Payload, &probe); err != nil {
+		return ""
+	}
+	detail, ok := probe["detail"]
+	if !ok || detail == nil {
+		return ""
+	}
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // outboxText 从 payload 里取回执正文。payload 形状由入队方约定：

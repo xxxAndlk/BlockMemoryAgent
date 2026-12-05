@@ -525,9 +525,24 @@ func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, atte
 		}
 		text += "\n重摇：/status " + tk.ID + " 查看，或让总管 reroll_ticket"
 	}
+	// detail 是给界面渲染报告卡的结构（S2，2026-12-06）：给它跳转目标与元信息，
+	// 不要让它去解析上面那段给人读的文案。brief = 报告首行（Worker 报告约定的
+	// 「结论：…」，缺失时退回标题），meta 从 summary 的固定行前缀里抽。
+	detail := map[string]any{
+		"ticket_id": tk.ID,
+		"bot_id":    tk.BotID,
+		"attempt_id": attemptID,
+		"status":    status,
+		"title":     title,
+		"brief":     reportBrief(summary, title),
+	}
+	if m := reportMeta(summary); len(m) > 0 {
+		detail["meta"] = m
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"text": text, "ticket_id": tk.ID, "title": title,
 		"status": status, "attempt_id": attemptID,
+		"detail": detail,
 	})
 	return &store.OutboxRow{
 		ID: outboxID(tk.ID, attemptID, status), Owner: tk.Owner,

@@ -32,15 +32,31 @@ function activePath(p: string): boolean {
 // 静态分组菜单（IA 定稿：4 组）。「会话 / 工作目录」并入上方目录树，
 // 「首页」上移到侧栏顶部，故均不再在此占位。
 // /projects、/session 路由仍可用（后者由目录树与首页的跳转进入）。
+// 侧栏重排（S2，2026-12-06，按设计图 A–J 屏）：
+//   「路由」置顶（唯一的用户入口）→「Worker」花名册 →「任务」全部任务
+//   →「协作」协作群 → 资源库 / 记忆 / 系统。
+// 群从"项目边界"降级为"协作房间"，「花名册」是 Worker 的目录页，
+// 详情在 /workers/detail（不在侧栏占位，经花名册或报告卡进入）。
 const menuGroups = [
   {
-    // 群是项目边界，Bot 是群里的人，工单是执行单元。总管直聊已置顶，这里是它的
-    // 三个"后台"：有哪些群（历史项目）、群里有哪些人、派出去的单现在怎样。
-    title: '协作',
+    // Worker = 干活的人。花名册是它的入口；详情页（报告/过程/对话/历史）由报告卡进入。
+    title: 'Worker',
     items: [
       { path: '/bots', title: '花名册', icon: 'Avatar' },
-      { path: '/tickets', title: '工单', icon: 'Tickets' },
-      { path: '/groups', title: '全部群', icon: 'ChatLineRound' },
+    ],
+  },
+  {
+    // 任务 = 派出去的单。工单页是"全部任务"视图（含筛选与验收）。
+    title: '任务',
+    items: [
+      { path: '/tickets', title: '全部任务', icon: 'Tickets' },
+    ],
+  },
+  {
+    // 协作群：多个 Worker 一起干一件事时才建，不再是项目边界。
+    title: '协作',
+    items: [
+      { path: '/groups', title: '协作群', icon: 'ChatLineRound' },
     ],
   },
   {
@@ -91,6 +107,8 @@ const pageTitle = computed(() => {
   }
   if (activePath('/dashboard')) return '首页'
   if (activePath('/session')) return '会话'
+  if (activePath('/workers')) return 'Worker'
+  if (activePath('/groups')) return '路由'
   return 'BlockMemoryAgent'
 })
 
@@ -133,17 +151,19 @@ const pageGroup = computed(() => {
         </button>
       </div>
 
-      <!-- 总管：唯一的主入口，置顶（2026-12-05 用户定版：进页面直接对总管说话）。
-           「首页」退到下面「资源库」里——它是仪表盘，不是做事的地方。 -->
+      <!-- 路由：唯一的主入口，置顶（SuperAgent 架构）。
+           用户在这说需求，它拆活、找 Worker、盯做完，最后给一句话结论。
+           S2 阶段落点仍是会话页（S4 才做独立的 router_home 空态页），
+           但名字与位置先对齐设计稿——用户先认识「路由」这个词。 -->
       <nav class="shrink-0 px-2 pt-2">
         <router-link
           to="/groups"
           class="nav-item"
           :class="activePath('/groups') ? 'nav-item-on' : ''"
-          title="总管：直接说需求，它自己找 Worker"
+          title="路由：说需求，它拆活、找人、盯做完，最后给你一句话结论"
         >
-          <el-icon class="nav-icon"><ChatDotRound /></el-icon>
-          <span v-if="navOpen" class="truncate">总管</span>
+          <el-icon class="nav-icon"><Compass /></el-icon>
+          <span v-if="navOpen" class="truncate">路由</span>
         </router-link>
       </nav>
 

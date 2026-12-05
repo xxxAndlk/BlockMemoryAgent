@@ -42,6 +42,20 @@ export interface SubAgentRef {
   ts: string
 }
 
+/** 工单报告卡的数据（S2）：从 ticket_result 事件的 detail_json 解析。
+ *  字段缺失时降级而不是报错——老回执（S2 之前）没有 detail，仍要能显示成一条普通消息。 */
+export interface TicketReport {
+  ticketId: string
+  botId?: string
+  botName?: string
+  brief: string
+  status?: string
+  meta?: { read?: number; changed?: number; tested?: boolean; minutes?: number }
+  artifacts?: ArtifactRef[]
+  /** 事件时间戳（列表 key）。 */
+  key: string
+}
+
 /** 回合内一个按时间顺序的步骤：一段思考 / 一段中间正文 / 一次工具调用 / 一次计划提交 */
 export interface TurnStep {
   kind: 'think' | 'narrate' | 'tool' | 'plan'
@@ -74,6 +88,11 @@ export interface Turn {
    *  子 Agent 结果摘要（llm_result）、Meta 中继文本（message）等。它们按**正文**展示（与最终
    *  答复同档），只有模型私有推理（think/intend）才进思考链盒（2026-09-13 用户实证）。 */
   narrations: SessionEvent[]
+  /** 工单报告卡（S2，2026-12-06）：Worker 干完后由发件箱投回的一条回执，带结构化 detail
+   *  （ticket_id / bot_id / 一句话 / 元信息）。主界面只显示路由的一句话 + 这张卡，
+   *  Worker 的完整报告在 Worker 页（点卡进）。刻意不进 narrations：那样会把
+   *  「结论 + 600 字摘要」整段铺在对话栏里，正是要消掉的噪声。 */
+  reports: TicketReport[]
   /** 提问前模型输出的正文快照（后端挂在提问事件 detail_json.report_text 上）：
    *  不落事件的话，待澄清态一切换就把上一段输出整段吞掉，只剩思考链（2026-09-12 实证）。 */
   clarifyReport?: string
@@ -194,6 +213,56 @@ export function classifyEvent(ev: SessionEvent): EventCategory {
   // 旧的兜底是把未知 kind 塞进思考链——结果是「交付结论」这类输出被当成思考
   // （2026-09-13 用户实证）；宁可在对话栏多显示，也不把内容藏进推理盒。
   return 'agent_message'
+}
+
+/**
+ * 从 ticket_result 事件解析报告卡数据（S2，2026-12-06）。
+ *
+ * 后端在回执的 detail_json 里放了结构化 detail（ticket_id / bot_id / brief / meta），
+ * 那是给界面用的；正文仍是给人读的话。解析失败返回 null —— 调用方据此回退成
+ * 普通正文（S2 之前的老回执没有 detail，不能因此消失）。
+ */
+function reportFromEvent(ev: SessionEvent): TicketReport | null {
+  const raw = ev.detail_json
+  if (!raw) return null
+  let parsed: any
+  try {
+    parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const ticketId = String(parsed.ticket_id || '')
+  if (!ticketId) return null
+
+  const meta = parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : undefined
+  const artifacts = artifactsFromDetail(raw)
+  return {
+    ticketId,
+    botId: parsed.bot_id ? String(parsed.bot_id) : undefined,
+    botName: parsed.bot_name ? String(parsed.bot_name) : (ev.tool || undefined),
+    brief: String(parsed.brief || '').trim() || splitFirstLine(ev.message || ''),
+    status: parsed.status ? String(parsed.status) : undefined,
+    meta: meta
+      ? {
+          read: Number(meta.read) || undefined,
+          changed: Number(meta.changed) || undefined,
+          tested: meta.tested === true || undefined,
+          minutes: Number(meta.minutes) || undefined,
+        }
+      : undefined,
+    artifacts: artifacts.length ? artifacts : undefined,
+    key: ev.timestamp || ticketId,
+  }
+}
+
+/** 取首行（过滤空行）。回执正文的第一行通常就是结论句。 */
+function splitFirstLine(text: string): string {
+  for (const line of text.split('\n')) {
+    const t = line.trim()
+    if (t) return t
+  }
+  return ''
 }
 
 /** 事件的判别标识：后端多数事件 kind 与 type 同名（prompt/system 只有 type），统一取 kind||type。 */
@@ -375,6 +444,7 @@ export function groupEventsToTurns(events: SessionEvent[], priorReplies?: Record
       errors: [],
       subAgents: [],
       clarifyDetails: [],
+      reports: [],
       narrations: [],
       status: 'running',
       startedAt: startedAt || ev?.timestamp || new Date().toISOString(),
@@ -477,6 +547,18 @@ export function groupEventsToTurns(events: SessionEvent[], priorReplies?: Record
 
     // Agent 发言（子 Agent 结果摘要 / Meta 中继文本 / 未知 kind）：与中间正文同一档展示——
     // 它们是"需要展示的东西"，不是模型的私有推理。
+    // 工单回执 → 报告卡（S2）：它仍属"说给用户的结果"，但**渲染成卡**而不是正文块。
+    // 之前整段「结论 + 600 字摘要 + /accept 命令」铺在对话栏里，正是要消掉的噪声。
+    // 没有 detail 的老回执退化成正文（不丢信息）。
+    if (eventKind(ev) === 'ticket_result') {
+      const rep = reportFromEvent(ev)
+      if (rep) {
+        current!.reports.push(rep)
+        continue
+      }
+      // 解析不出结构化字段：按普通发言展示（老回执兼容）。
+    }
+
     if (category === 'agent_message') {
       current!.narrations.push(ev)
       current!.steps.push({ kind: 'narrate', event: ev })

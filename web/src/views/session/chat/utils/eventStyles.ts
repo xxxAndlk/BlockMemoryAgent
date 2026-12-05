@@ -93,7 +93,7 @@ export function kindLabel(kind?: string, type?: string): string {
     continuation: '执行连续性',
     // SuperAgent 工单（2026-12-04）：新增 kind 必补映射，否则监控页会直接显示英文 id。
     ticket_status: '工单状态',
-    ticket_result: '工单回执',
+    ticket_result: 'Worker 报告',
     ticket_notice: '工单操作',
   }
   return map[k] || k

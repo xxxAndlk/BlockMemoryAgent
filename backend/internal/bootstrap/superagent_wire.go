@@ -231,8 +231,9 @@ func wireSuperagentRuntime(
 	})
 
 	// 2) 群回执发件箱（B4）：状态迁移与入队同事务（Executor 里做），这里只管投递。
-	//    Deliver 走 AppendGroupNotice：消息进会话 + 事件流（kind=ticket_result）。
-	outbox := superagent.NewOutbox(db, owner, svc.AppendGroupNotice)
+	//    Deliver 走 AppendGroupNoticeDetail：消息进会话 + 事件流（kind=ticket_result），
+	//    并把结构化 detail（报告卡的跳转目标与元信息）一并落库。
+	outbox := superagent.NewOutbox(db, owner, svc.AppendGroupNoticeDetail)
 	outbox.Start(ctx)
 	log.Printf("[bootstrap] superagent: outbox 已启动（群回执重放 + 轮询）")
 

@@ -28,6 +28,15 @@ func (s *ReactService) AppendGroupNotice(ctx context.Context, sessionID, text st
 	return s.appendGroupEvent(ctx, sessionID, text, "", eventkind.TicketResult, true)
 }
 
+// AppendGroupNoticeDetail 追加带结构化详情的工单回执（S2，2026-12-06）。
+//
+// detailJSON 是给界面渲染报告卡用的（跳转目标 + 一句话 + 元信息），
+// 与 text 分开：text 是给人读的话，detail 是给卡片用的结构。
+// 改文案不会改坏卡片，改卡片也不必动文案。
+func (s *ReactService) AppendGroupNoticeDetail(ctx context.Context, sessionID, text, detailJSON string) error {
+	return s.appendGroupEvent(ctx, sessionID, text, detailJSON, eventkind.TicketResult, true)
+}
+
 // AppendTicketStatusEvent 追加一条工单状态播报（C2 事件档，`kind=ticket_status`）。
 //
 // 与回执的区别：回执进 system 角色（总管下一轮要读到"这张单完成了"），状态播报

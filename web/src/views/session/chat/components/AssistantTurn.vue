@@ -15,6 +15,7 @@ import PlanCard from './PlanCard.vue'
 import MailBubble from './MailBubble.vue'
 import ArtifactCard from './ArtifactCard.vue'
 import SubAgentList from './SubAgentList.vue'
+import ReportCard from './ReportCard.vue'
 
 const props = defineProps<{
   turn: Turn
@@ -527,6 +528,21 @@ async function submitBatch() {
 
       <!-- 计划确认（submit_plan / review_plan）：单列成卡，不随工具活动折叠——提交计划是
            里程碑（阻塞等审批、决定后续要不要动手），折进「已执行 N 次工具」等于看不见 -->
+      <!-- 工单报告卡（S2）：Worker 干完的结论压成一张卡——一句话 + 元信息 + 「前往详细报告 ›」。
+           全文在 Worker 页，主界面不再铺 600 字摘要 + /accept 命令串（那是过程，不是结论）。 -->
+      <div v-for="r in turn.reports" :key="'report-' + r.key" class="mt-2">
+        <ReportCard
+          :ticket-id="r.ticketId"
+          :bot-id="r.botId"
+          :bot-name="r.botName || 'Worker'"
+          :summary="r.brief"
+          :status="r.status"
+          :meta="r.meta"
+          :artifacts="r.artifacts"
+          :session-id="sessionId"
+        />
+      </div>
+
       <PlanCard v-for="p in turn.plans" :key="'plan-' + p.id" :plan="p" />
 
       <!-- Agent 间邮件（mailbox 留痕，按时间归属本回合）：外发此前完全不可见——
