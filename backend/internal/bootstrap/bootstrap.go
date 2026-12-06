@@ -1560,6 +1560,9 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	sessionMgr.SetLogger(sessionLogger)
 	sessionMgr.SetPostgresStore(pgStore)
 	sessionMgr.SetModelFactory(modelFactory)
+	// 历史账本（/api/history/turns）：轮次投影是纯读 SQL，直接接 SessionStore，
+	// 不绕 Agent 门面（门面只认内存会话表，读不到已结束会话的轮次边界）。
+	sessionMgr.SetHistoryTurnStore(pgStore.Session)
 
 	// 定时任务定义文件化：定义唯一活源为 schedules/<id>.yaml（与配置同目录，
 	// 推导方式同上方 plugins.d），PG dag_jobs 退化为运行态载体；FileStore

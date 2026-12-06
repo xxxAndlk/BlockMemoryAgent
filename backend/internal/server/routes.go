@@ -11,6 +11,10 @@ import "github.com/gin-gonic/gin" // Gin Web 框架
 // 参数 rg：Gin 路由器（*gin.Engine 或 *gin.RouterGroup）；m：会话管理器（handler 绑定接收者）。
 func RegisterSessionRoutes(rg gin.IRouter, m *SessionManager) {
 	// 集合端点：GET 列出会话 / POST 创建会话 / POST 批量硬删除。
+	// 历史账本（按天的轮次投影，2026-12-06）：历史页「按天 → 按每次用户发送」的数据源。
+	// 不进 /sessions 子资源树，因为它是跨会话的读模型，不是某个会话的属性。
+	rg.GET("/history/turns", m.HandleHistoryTurns)
+
 	rg.GET("/sessions", m.HandleListSessions)
 	rg.POST("/sessions", m.HandleCreateSession)
 	rg.POST("/sessions/delete", m.HandleDeleteSessions) // 批量硬删除（body {"ids":[...]}）

@@ -1,0 +1,91 @@
+package server
+
+// history_http.go — 历史账本端点（2026-12-06）。
+//
+// GET /api/history/turns?days=30&limit=200&q=keyword
+//
+// 背景：路由是唯一入口，用户的历史天然全在路由会话里。历史页的读法是
+// 「按天 → 按每次用户发送（一轮）」，而不是「按会话」——一个会话能跨几十天、
+// 几十轮（实测单会话最多 31 条 user_message、跨 11 天），会话粒度列表既找不到事
+// 也没法按天归类。
+//
+// 轮次定义与前端 groupEventsToTurns 同源：一条 type='user_message' 开启一轮。
+// 本端点只做一轮一行的投影（用户原话 + 该轮回执摘要 + 状态/目录），
+// 点进去看完整对话走既有的 GET /api/sessions/:id（对话 + 监控）。
+//
+// 为什么不复用 GET /api/sessions：那是会话粒度。会话能给出"有哪些会话"，
+// 给不出"哪天我说了什么、路由回了什么"。
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/gin-gonic/gin"
+)
+
+// HistoryTurnStore 是 /api/history/turns 所需的最小存储契约。
+// 由 *store.SessionStore 实现（store 已提供同名方法）；测试可换假实现。
+// 单独抽接口是为了让 handler 可测，且明确"这个端点只读、不碰运行时"。
+type HistoryTurnStore interface {
+	ListHistoryTurns(ctx context.Context, days, limit int, keyword string) ([]store.HistoryTurn, error)
+	CountHistoryTurns(ctx context.Context, days int) (int, error)
+}
+
+const (
+	historyTurnsDefaultDays  = 30
+	historyTurnsMaxDays      = 3650 // 10 年：实质等于"不限"，但挡住恶意超大 interval
+	historyTurnsDefaultLimit = 200
+	historyTurnsMaxLimit     = 2000
+)
+
+// HandleHistoryTurns 处理 GET /api/history/turns。
+// 职责：按轮次倒序返回历史账本投影，供历史页按天分组渲染。
+//
+// 查询参数：
+//   - days：只取最近 N 天（默认 30，上限 3650）；
+//   - limit：最多返回多少轮（默认 200，上限 2000）；
+//   - q：对用户原话做关键词过滤（ILIKE，可空）。
+//
+// 响应：{"turns":[...], "total": N, "days": D, "limit": L}。
+// total 是窗口内轮次总数（不受 limit 影响），用于提示历史页"还有多少没显示"。
+func (m *SessionManager) HandleHistoryTurns(c *gin.Context) {
+	if m.historyStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "历史账本未接线（未配置 PostgreSQL 持久化）"})
+		return
+	}
+
+	days := historyTurnsDefaultDays
+	if q := c.Query("days"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			days = min(n, historyTurnsMaxDays)
+		}
+	}
+	limit := historyTurnsDefaultLimit
+	if q := c.Query("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = min(n, historyTurnsMaxLimit)
+		}
+	}
+	keyword := c.Query("q")
+
+	turns, err := m.historyStore.ListHistoryTurns(c.Request.Context(), days, limit, keyword)
+	if err != nil {
+		m.logError(c.Request.Context(), "list history turns", err)
+		c.String(http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	total, err := m.historyStore.CountHistoryTurns(c.Request.Context(), days)
+	if err != nil {
+		// 计数失败不该让主列表挂掉：降级为 len(turns)，前端只少一句"共 N 轮"。
+		total = len(turns)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"turns": turns,
+		"total": total,
+		"days":  days,
+		"limit": limit,
+	})
+}

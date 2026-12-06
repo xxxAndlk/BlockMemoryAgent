@@ -1,0 +1,139 @@
+package server
+
+// history_http_test.go — /api/history/turns 的契约测试（2026-12-06）。
+// 用假 store 覆盖：参数夹紧、未接线 503、计数失败降级、关键词透传。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/blockmemory/agent/backend/internal/store"
+	"github.com/gin-gonic/gin"
+)
+
+type fakeTurnStore struct {
+	turns     []store.HistoryTurn
+	total     int
+	listErr   error
+	countErr  error
+	gotDays   int
+	gotLimit  int
+	gotKeywrd string
+}
+
+func (f *fakeTurnStore) ListHistoryTurns(_ context.Context, days, limit int, keyword string) ([]store.HistoryTurn, error) {
+	f.gotDays, f.gotLimit, f.gotKeywrd = days, limit, keyword
+	return f.turns, f.listErr
+}
+
+func (f *fakeTurnStore) CountHistoryTurns(_ context.Context, days int) (int, error) {
+	return f.total, f.countErr
+}
+
+func newHistoryRouter(st HistoryTurnStore) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	m := &SessionManager{historyStore: st}
+	r.GET("/history/turns", m.HandleHistoryTurns)
+	return r
+}
+
+func getTurns(t *testing.T, r *gin.Engine, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/turns"+query, nil)
+	r.ServeHTTP(w, req)
+	return w
+}
+
+// 未接线（TUI 本地服务没有 PG）必须 503 而不是 500/panic：
+// 前端据此显示"无历史账本"而不是报错弹窗。
+func TestHistoryTurns_NotWired(t *testing.T) {
+	w := getTurns(t, newHistoryRouter(nil), "")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503, got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// 默认参数：days=30 / limit=200，且响应带 total。
+func TestHistoryTurns_Defaults(t *testing.T) {
+	st := &fakeTurnStore{turns: []store.HistoryTurn{{SessionID: "s1", EventSeq: 2, UserText: "hi"}}, total: 7}
+	w := getTurns(t, newHistoryRouter(st), "")
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", w.Code)
+	}
+	if st.gotDays != historyTurnsDefaultDays || st.gotLimit != historyTurnsDefaultLimit {
+		t.Fatalf("defaults not applied: days=%d limit=%d", st.gotDays, st.gotLimit)
+	}
+	var body struct {
+		Turns []store.HistoryTurn `json:"turns"`
+		Total int                 `json:"total"`
+		Days  int                 `json:"days"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v body=%s", err, w.Body.String())
+	}
+	if len(body.Turns) != 1 || body.Total != 7 || body.Days != historyTurnsDefaultDays {
+		t.Fatalf("unexpected body: %+v", body)
+	}
+}
+
+// 越界参数被夹紧（防止 days=99999999 让 interval 溢出、limit 打爆内存）。
+func TestHistoryTurns_ClampsParams(t *testing.T) {
+	st := &fakeTurnStore{}
+	getTurns(t, newHistoryRouter(st), "?days=999999&limit=999999")
+	if st.gotDays != historyTurnsMaxDays {
+		t.Fatalf("days not clamped: %d", st.gotDays)
+	}
+	if st.gotLimit != historyTurnsMaxLimit {
+		t.Fatalf("limit not clamped: %d", st.gotLimit)
+	}
+	// 非数字/负数回落默认值（不该 400——前端偶尔会传空串）
+	getTurns(t, newHistoryRouter(st), "?days=abc&limit=-5")
+	if st.gotDays != historyTurnsDefaultDays || st.gotLimit != historyTurnsDefaultLimit {
+		t.Fatalf("invalid params not defaulted: days=%d limit=%d", st.gotDays, st.gotLimit)
+	}
+}
+
+// 关键词原样透传给 store（过滤在 SQL 里做，handler 不该二次加工）。
+func TestHistoryTurns_KeywordPassthrough(t *testing.T) {
+	st := &fakeTurnStore{}
+	getTurns(t, newHistoryRouter(st), "?q=%E9%99%90%E6%B5%81")
+	if st.gotKeywrd != "限流" {
+		t.Fatalf("keyword not passed: %q", st.gotKeywrd)
+	}
+}
+
+// 计数失败降级：列表照常返回，total 退回 len(turns)，不 500。
+// 理由：用户要的是列表，"共 N 轮"只是补充信息。
+func TestHistoryTurns_CountErrorDegrades(t *testing.T) {
+	st := &fakeTurnStore{
+		turns:    []store.HistoryTurn{{SessionID: "a"}, {SessionID: "b"}},
+		countErr: errors.New("boom"),
+	}
+	w := getTurns(t, newHistoryRouter(st), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", w.Code)
+	}
+	var body struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if body.Total != 2 {
+		t.Fatalf("total not degraded to len(turns): %d", body.Total)
+	}
+}
+
+// 列表查询失败必须 500（不能把空列表当成功——用户会以为历史没了）。
+func TestHistoryTurns_ListError(t *testing.T) {
+	st := &fakeTurnStore{listErr: errors.New("db down")}
+	w := getTurns(t, newHistoryRouter(st), "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d", w.Code)
+	}
+}

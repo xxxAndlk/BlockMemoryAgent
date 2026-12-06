@@ -1,49 +1,147 @@
 <script setup lang="ts">
-// 路由页（设计图 A 屏，S4 的落点，2026-12-06）。
+// 路由入口页（设计图 A 屏，S4 落点，2026-12-06）。
 //
-// 这是用户唯一的入口：居中单栏 + 一句话 + 输入框。**不要求先建群、选项目、选人**
-// ——那三件事全部由路由在后台自己处理。
+// **这是用户唯一的入口**：说需求 → 路由拆活/找人 → 回一句话结论。
 //
-// 提交后走 createSession(kind=router_home) → 跳会话页。路由的后续动作（拆活、
-// 找 Worker、给结论）都在会话页里发生，这里有且只有一个动作：说需求。
-import { computed, nextTick, onMounted, ref } from 'vue'
+// 页面有两种形态（2026-12-06 用户定调）：
+//
+//   ① 空闲态 —— 只有路由徽标 + 输入框（设计稿 A 屏原样）。
+//      「不显示历史」：历史是账本，去 /history 按天翻，不摆在入口上。
+//
+//   ② 工作态 —— 一旦发过话，就在下面显示**最近 N 轮**（N 可在设置页配，跨天不重置）。
+//      每轮 = 我说的那句 + 路由的回执。回传完成后页面不动、不清空；
+//      再发一条新命令时，旧轮次被挤出视图（数据一条不删，历史页照样能翻到）。
+//
+// 为什么不是"实时全量对话"：那是 /session 的职责（含思考链/工具调用/监控）。
+// 路由页只留两端——路由是工作台，不是日志。
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { createSession } from '@/api/session'
-import { listSessions } from '@/api/session'
-import type { SessionSummary } from '@/types'
+import { createSession, streamSession, sendMessage } from '@/api/session'
+import type { Session, SessionEvent } from '@/types'
+import { useRouterTurns } from '@/composables/useRouterTurns'
+import RouterTurn from './RouterTurn.vue'
 
 const router = useRouter()
+const { recentTurns } = useRouterTurns()
+
 const text = ref('')
 const submitting = ref(false)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
 
-/** 最近几次路由会话：让用户能接着上次的说，而不是每次都从零开始。 */
-const recent = ref<SessionSummary[]>([])
+/** 当前会话（= 工作台绑定的那个会话，跨天沿用；只有用户显式开新会话才清）。 */
+const activeSessionId = ref('')
+const activeGoal = ref('')
+const events = ref<SessionEvent[]>([])
+const sessionStatus = ref('')
+const liveStreaming = ref('')
 
-const canSubmit = computed(() => text.value.trim() !== '' && !submitting.value)
+let closeStream: (() => void) | null = null
 
-async function loadRecent() {
-  try {
-    const res = await listSessions()
-    // listSessions 返回数组（不是 {sessions}）。只取路由入口的会话
-    // （kind=router_home，旧的 superagent_home 也算）。
-    recent.value = (res || [])
-      .filter((s) => s.kind === 'router_home' || s.kind === 'superagent_home')
-      .slice(0, 6)
-  } catch {
-    // 后端未起时不阻塞输入：用户照样能说需求（提交时才报错）
-  }
+/** 按 type=user_message 切分轮次（与对话页 groupEventsToTurns 同一口径：
+ *  一条用户消息开启一轮，直到下一条用户消息）。 */
+interface RawTurn {
+  /** 该轮在 events 数组里的起始下标（后端 Event 无 seq 字段，用下标当稳定键）。 */
+  startIndex: number
+  events: SessionEvent[]
 }
 
+const allTurns = computed<RawTurn[]>(() => {
+  const out: RawTurn[] = []
+  let cur: RawTurn | null = null
+  for (let i = 0; i < events.value.length; i++) {
+    const ev = events.value[i]
+    if (ev.type === 'user_message') {
+      cur = { startIndex: i, events: [ev] }
+      out.push(cur)
+      continue
+    }
+    if (cur) cur.events.push(ev)
+  }
+  return out
+})
+
+/** 最近 N 轮（N=0 表示不限）。跨天不重置——这是同一个会话的最后 N 轮。 */
+const visibleTurns = computed(() => {
+  const n = recentTurns.value
+  if (n <= 0) return allTurns.value
+  return allTurns.value.slice(-n)
+})
+
+/** 被挡在视图外的轮次数（提示"更早的 N 轮去历史页看"）。 */
+const hiddenCount = computed(() => Math.max(0, allTurns.value.length - visibleTurns.value.length))
+
+const hasWork = computed(() => allTurns.value.length > 0)
+const running = computed(() => sessionStatus.value === 'running' || sessionStatus.value === 'awaiting_clarify' || sessionStatus.value === 'awaiting_child')
+const canSubmit = computed(() => text.value.trim() !== '' && !submitting.value)
+
+/** 接上某个会话的事件流（工作态用；空闲态不需要）。 */
+function attachStream(sessionId: string) {
+  closeStream?.()
+  closeStream = streamSession(
+    sessionId,
+    (ev: SessionEvent) => {
+      if ((ev as unknown as Session)?.events) {
+        // 快照：整包替换（恢复历史会话时的事件全量）
+        const snap = ev as unknown as Session
+        events.value = snap.events || []
+        sessionStatus.value = snap.status || ''
+        if (snap.goal) activeGoal.value = snap.goal
+        return
+      }
+      events.value = mergeEvent(events.value, ev)
+      if (ev.type === 'agent_done') sessionStatus.value = 'completed'
+    },
+    (finalStatus) => { if (finalStatus) sessionStatus.value = finalStatus },
+    () => { /* 断线由 streamSession 内部重连；这里不做处理 */ },
+    (d) => { liveStreaming.value = d.streaming_text || '' },
+  )
+}
+
+/** 事件指纹：后端 Event 没有 seq，用 (type|timestamp|message) 三元组做幂等键。
+ *  SSE 断线重连会重放同一批事件，不去重会让同一句话出现两次。 */
+function eventKey(ev: SessionEvent): string {
+  return `${ev.type}|${ev.timestamp}|${ev.message}`
+}
+
+/** 事件合并：按指纹幂等（命中则原位替换，不追加）。 */
+function mergeEvent(list: SessionEvent[], ev: SessionEvent): SessionEvent[] {
+  const k = eventKey(ev)
+  const i = list.findIndex((e) => eventKey(e) === k)
+  if (i >= 0) {
+    const next = list.slice()
+    next[i] = ev
+    return next
+  }
+  return [...list, ev]
+}
+
+/** 发送：首次 → 建会话；已有会话 → 追加一条消息（同一会话内的下一轮）。 */
 async function submit() {
   const goal = text.value.trim()
   if (!goal || submitting.value) return
   submitting.value = true
   try {
-    const sess = await createSession(goal, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'router_home')
+    if (!activeSessionId.value) {
+      // 首次：建路由会话。建完**不跳转**——用户要求"回传完成后页面保持不动"。
+      const sess = await createSession(
+        goal, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, 'router_home',
+      )
+      activeSessionId.value = sess.id
+      activeGoal.value = goal
+      events.value = sess.events || []
+      sessionStatus.value = sess.status || 'running'
+      attachStream(sess.id)
+    } else {
+      // 后续：往同一会话追加消息 = 又一次派活（不是"换个话题重开"）
+      await sendMessage(activeSessionId.value, goal)
+      sessionStatus.value = 'running'
+    }
     text.value = ''
-    router.push(`/session?id=${sess.id}`)
+    await nextTick()
+    // 视图保持不动；滚动由模板里的 ref 处理
+    scrollToBottom()
   } catch (e) {
     // 失败保留草稿：用户不该因为一次网络抖动重打一遍。
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -51,6 +149,32 @@ async function submit() {
     submitting.value = false
   }
 }
+
+/** 显式开新会话：把工作台清空（旧会话仍在历史里，不删）。 */
+function startNew() {
+  closeStream?.()
+  closeStream = null
+  activeSessionId.value = ''
+  activeGoal.value = ''
+  events.value = []
+  sessionStatus.value = ''
+  liveStreaming.value = ''
+  void nextTick(() => inputRef.value?.focus())
+}
+
+/** 点「完整对话与监控」：去会话页（带 monitor 视图 + 锚点 seq）。 */
+function openFull(seq: number) {
+  const q: string[] = [`id=${encodeURIComponent(activeSessionId.value)}`, 'view=monitor']
+  if (seq > 0) q.push(`from=${seq}`)
+  void router.push(`/session?${q.join('&')}`)
+}
+
+const scrollRef = ref<HTMLElement | null>(null)
+function scrollToBottom() {
+  const el = scrollRef.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+watch(() => [allTurns.value.length, events.value.length], () => { void nextTick(scrollToBottom) })
 
 /** Enter 发送，Shift+Enter 换行（与对话栏一致，避免两处手感不同）。 */
 function onKeydown(e: KeyboardEvent) {
@@ -63,68 +187,245 @@ function onKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   await nextTick()
   inputRef.value?.focus()
-  await loadRecent()
 })
+
+onUnmounted(() => { closeStream?.() })
 </script>
 
 <template>
-  <div class="h-full flex flex-col items-center justify-center px-6">
-    <div class="w-full max-w-[720px] flex flex-col items-center">
-      <!-- 路由标识：一个圆形徽标 + 名字，让用户知道"我在跟谁说话" -->
-      <div class="w-14 h-14 rounded-full bg-primary-soft text-primary flex items-center justify-center mb-4">
-        <el-icon class="text-2xl"><Compass /></el-icon>
-      </div>
-      <div class="text-2xs text-ink-3 mb-3">路由</div>
+  <div class="h-full overflow-y-auto flex flex-col items-center px-6 py-3">
+    <div class="wb-stage wb-stage-a w-full flex-1 max-h-[876px] min-h-0 flex flex-col px-6">
+      <span class="wb-stage-top" />
+      <span class="wb-stage-grid" />
+      <span class="wb-stage-corner wb-stage-corner-tl" />
+      <span class="wb-stage-corner wb-stage-corner-tr" />
+      <span class="wb-stage-corner wb-stage-corner-bl" />
+      <span class="wb-stage-corner wb-stage-corner-br" />
+      <span class="wb-stage-rail-right" />
 
-      <h1 class="text-2xl font-semibold text-ink tracking-tight mb-2 text-center">
-        有什么要我做的？
-      </h1>
-      <p class="text-sm text-ink-2 mb-8 text-center">
-        我来拆活、找人、盯着做完；做完给你一句话结论，细节去找对应的 Worker 看。
-      </p>
-
-      <!-- 输入框：唯一的动作。不要求选项目/选人/建群。 -->
-      <div class="w-full rounded-card border border-line bg-card overflow-hidden focus-within:border-primary transition-colors">
-        <textarea
-          ref="inputRef"
-          v-model="text"
-          rows="4"
-          placeholder="说你要做什么…"
-          class="w-full px-4 pt-3.5 pb-2 text-sm text-ink bg-transparent resize-none outline-none placeholder:text-ink-3"
-          :disabled="submitting"
-          @keydown="onKeydown"
-        />
-        <div class="flex items-center gap-2 px-3.5 pb-3">
-          <span class="text-2xs text-ink-3">
-            不需要先建群或选项目 —— 没有现成的 Worker 我会自己建一个
-          </span>
-          <button
-            type="button"
-            class="ml-auto shrink-0 text-xs px-3.5 py-1.5 rounded bg-primary text-white hover:bg-primary-hover transition-colors disabled:opacity-50 flex items-center gap-1"
-            :disabled="!canSubmit"
-            @click="submit"
-          >
-            <el-icon class="text-2xs"><Promotion /></el-icon>
-            {{ submitting ? '正在安排…' : '发送' }}
-          </button>
+      <!-- ① 空闲态：路由徽标 + 标题（设计稿 A 屏） -->
+      <div v-if="!hasWork" class="flex-1 flex flex-col items-center justify-center">
+        <div class="w-full max-w-[720px] flex flex-col items-center">
+          <div class="router-mark">
+            <span class="ring-outer" />
+            <span class="ring-dash" />
+            <span class="sat sat-cyan" />
+            <span class="sat sat-pink" />
+            <span class="core">
+              <el-icon class="text-[17px]"><Compass /></el-icon>
+            </span>
+          </div>
+          <div class="text-sm font-semibold text-ink mt-3">路由</div>
+          <h1 class="hero-title text-2xl font-semibold tracking-tight mt-4 text-center leading-[1.3]">
+            有什么要我做的？
+          </h1>
+          <p class="text-[13.5px] text-ink-2 mt-3 text-center">
+            我来拆活、找人、盯着做完；做完给你一句话结论，细节去找对应的 Worker 看。
+          </p>
         </div>
       </div>
 
-      <!-- 最近的对话：接着上次说，不用每次从零开始 -->
-      <div v-if="recent.length" class="w-full mt-8">
-        <div class="text-2xs text-ink-3 mb-2">最近</div>
-        <button
-          v-for="s in recent"
-          :key="s.id"
-          type="button"
-          class="w-full flex items-center gap-2 px-3 py-2 rounded border border-transparent text-left hover:bg-hover hover:border-line transition-colors"
-          @click="router.push(`/session?id=${s.id}`)"
-        >
-          <el-icon class="text-ink-3 text-xs shrink-0"><ChatLineRound /></el-icon>
-          <span class="text-sm text-ink-2 truncate flex-1">{{ s.title || s.goal }}</span>
-          <span class="text-2xs text-ink-3 shrink-0">{{ (s.started_at || '').slice(5, 16) }}</span>
-        </button>
+      <!-- ② 工作态：最近 N 轮 -->
+      <div v-else class="flex-1 min-h-0 flex flex-col">
+        <!-- 顶行：当前在办的事 + 新会话 -->
+        <div class="shrink-0 flex items-center gap-2 py-2.5">
+          <span class="text-[11.5px] text-ink-3">当前</span>
+          <span class="text-[12.5px] text-ink-2 truncate flex-1" :title="activeGoal">{{ activeGoal }}</span>
+          <button type="button"
+                  class="text-[11.5px] text-ink-3 hover:text-primary shrink-0 transition-colors"
+                  @click="startNew">
+            ＋ 新会话
+          </button>
+        </div>
+
+        <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto pr-1">
+          <!-- 更早的轮次被折叠：告知去处而不是静默截断 -->
+          <div v-if="hiddenCount > 0" class="text-[11.5px] text-ink-3 mb-3 flex items-center gap-2">
+            <span>更早的 {{ hiddenCount }} 轮</span>
+            <button type="button" class="text-primary hover:text-primary-hover transition-colors"
+                    @click="router.push('/history')">
+              去历史记录看 ›
+            </button>
+          </div>
+
+          <RouterTurn v-for="t in visibleTurns" :key="t.startIndex" :turn="t.events" :start-index="t.startIndex" :session-id="activeSessionId"
+                      @open-session="openFull" />
+
+          <!-- 流式中的临时行（回执还没落库时让用户看见在动） -->
+          <div v-if="running && liveStreaming" class="mt-3 pl-9 text-[13px] text-ink-2 whitespace-pre-wrap">
+            {{ liveStreaming }}
+          </div>
+        </div>
+      </div>
+
+      <!-- 输入框（两种形态共用，固定在舞台底部） -->
+      <div class="w-full max-w-[720px] mx-auto shrink-0 pb-3"
+           :class="hasWork ? 'pt-3' : 'mt-8'">
+        <div class="input-wrap">
+          <div class="w-full rounded-card border border-primary bg-sunken overflow-hidden">
+            <textarea
+              ref="inputRef"
+              v-model="text"
+              :rows="hasWork ? 2 : 4"
+              placeholder="说你要做什么…"
+              class="w-full px-3.5 pt-3.5 pb-2 text-[13.5px] leading-[1.65] text-ink bg-transparent resize-none outline-none placeholder:text-ink-3"
+              :disabled="submitting"
+              @keydown="onKeydown"
+            />
+            <div class="flex items-center justify-end px-2.5 pb-2.5">
+              <button type="button" class="wb-btn-grad" :disabled="!canSubmit" @click="submit">
+                <el-icon class="text-xs"><Promotion /></el-icon>
+                {{ submitting ? '正在安排…' : '发送' }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div v-if="!hasWork" class="text-[11.5px] text-ink-3 mt-3 text-center">
+          不需要先建群或选项目 —— 没有现成的 Worker 我会自己建一个
+        </div>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 路由徽标：整体 108px 见方（外环 r54 → 直径 108），各层用 absolute 居中叠放 */
+.router-mark {
+  position: relative;
+  width: 108px;
+  height: 108px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+/* 外环：r54 → 108px，1px 强调色 0.3 透明 */
+.ring-outer {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--bma-primary) 30%, transparent);
+}
+/* 虚线环：r44 → 88px，渐变描边 dash 3/6。
+   border-image 不能做圆角虚线渐变，用 mask 画：padding 1px + 渐变 + mask-composite，
+   再用 repeating-conic-gradient 做 dash（conic 才能沿圆周均分）。 */
+/* 虚线环 r44：设计稿是 stroke-dasharray="3 6" 的 1px 渐变环。
+   两层 mask 求交要小心——Chrome 的 mask-composite 只在同层多个 mask
+   时生效，且默认 composite 是 add 不是 intersect。这里改成：
+   ① 用 border 画 1px 圆环并给它渐变（border-image 不支持圆角）；
+   ② 干脆退役 mask 方案，用 SVG 语义等价的 conic 破折 + 环形裁剪，
+      简化为「圆环 + 遮罩条」两层，只用一个 mask 保证跨浏览器一致。 */
+.ring-dash {
+  position: absolute;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  background: var(--bma-grad-edge);
+  /* 单个 mask = 环形（照旧），dash 用 repeating-conic 叠加在 mask 的渐变里
+     ——两层 mask 求交不可靠，改成 mask 里同时表达"环"和"虚线"：
+     环靠 radial 的透明区，虚线靠 conic 的重复透明度。 */
+  -webkit-mask-image:
+    radial-gradient(circle at 50% 50%, transparent 43px, #000 43.5px, #000 44px, transparent 44.5px),
+    repeating-conic-gradient(from 0deg, #000 0deg 1.4deg, transparent 1.4deg 5deg);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle at 50% 50%, transparent 43px, #000 43.5px, #000 44px, transparent 44.5px),
+    repeating-conic-gradient(from 0deg, #000 0deg 1.4deg, transparent 1.4deg 5deg);
+  mask-composite: intersect;
+  opacity: 0.6;
+}
+/* 卫星点：右青（r3 + 外圈光晕）、左粉（r2.5） */
+.sat {
+  position: absolute;
+  border-radius: 50%;
+}
+.sat-cyan {
+  width: 6px;
+  height: 6px;
+  right: 27px;
+  background: var(--bma-primary);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--bma-primary) 22%, transparent);
+}
+.sat-cyan::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--bma-primary) 22%, transparent);
+}
+.sat-pink {
+  width: 5px;
+  height: 5px;
+  left: 27px;
+  background: #FF4D9D;
+}
+/* 内核：r32 → 64px，淡紫底 + 渐变描边 */
+.core {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: var(--bma-primary-soft);
+  color: var(--bma-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--bma-primary) 14%, transparent);
+}
+.core::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  padding: 1px;
+  background: var(--bma-grad-edge);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0.75;
+}
+
+/* 标题渐变字（设计稿 gHero）：背景裁字。深浅色都走 primary → 邻近色的渐变 */
+.hero-title {
+  background: var(--bma-grad-hero);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* A 屏舞台比对话舞台宽一档（设计稿 752 vs 728），且不受 chat-max 约束 */
+.wb-stage-a {
+  max-width: 752px;
+}
+
+/* 输入框三层（设计稿 dark x=491/496/494 三个叠的 rect）：
+   ③ 最外 rx13 光晕：主色 .08（dark）/.04（light），向外扩 5px
+   ② 中间 1.5px 渐变环（gEdge .75），inset -2px
+   ① 本体 rx8，内层 1px 主色描边（.95）在模板的 border 上 */
+.input-wrap {
+  position: relative;
+  border-radius: calc(var(--bma-radius) + 5px);
+  box-shadow:
+    0 0 0 5px var(--bma-input-halo, rgba(34, 227, 255, .08)),
+    0 0 24px 6px var(--bma-glow-1);
+}
+html.light .input-wrap {
+  --bma-input-halo: rgba(109, 77, 255, .04);
+}
+.input-wrap::before {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: calc(var(--bma-radius) + 2px);
+  padding: 1.5px;
+  background: var(--bma-grad-edge);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0.75;
+  pointer-events: none;
+}
+</style>

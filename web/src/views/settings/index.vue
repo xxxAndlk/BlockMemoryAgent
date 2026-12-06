@@ -3,8 +3,15 @@ import { computed, onMounted, ref } from 'vue'
 import { getCapabilities, getHealth, getStatus, type CapabilitiesResponse, type HealthResponse, type StatusResponse } from '@/api/health'
 import { notificationPermission, requestNotificationPermission } from '@/utils/notifications'
 import { useTheme } from '@/composables/useTheme'
+import { useRouterTurns, ROUTER_TURNS_OPTIONS } from '@/composables/useRouterTurns'
 
 const { theme, toggleTheme } = useTheme()
+// 路由页「最近 N 轮」：路由是工作台，只留手头的活；历史页才是账本。
+const { recentTurns, setRecentTurns } = useRouterTurns()
+const routerTurnsModel = computed({
+  get: () => recentTurns.value,
+  set: (v: number) => setRecentTurns(v),
+})
 
 // 单选绑定：值变化才触发 toggle，避免初始化误切换
 const themeModel = computed<'light' | 'dark'>({
@@ -67,6 +74,20 @@ function dot(service?: { online?: boolean }) {
           <el-radio-button value="dark">深色</el-radio-button>
         </el-radio-group>
         <p class="text-xs text-ink-3 mt-2">主题偏好保存在本机浏览器（localStorage bma:theme）。</p>
+      </div>
+
+      <div class="bg-card border border-line rounded-card p-5">
+        <div class="font-bold text-sm mb-3">路由页显示范围</div>
+        <div class="flex items-center gap-3 flex-wrap">
+          <el-select v-model="routerTurnsModel" class="!w-56" size="default">
+            <el-option v-for="o in ROUTER_TURNS_OPTIONS" :key="o.value" :value="o.value" :label="o.label" />
+          </el-select>
+          <span class="text-xs text-ink-3">回传完成后页面不动；只在新发命令时把更早的轮次挤出视图。</span>
+        </div>
+        <p class="text-xs text-ink-3 mt-2">
+          跨天不重置（同一个会话的最后 N 轮）。这里只是**收起显示**，一条记录都不会删
+          ——完整账本在「记忆 › 会话历史」，按天翻得到。保存在本机浏览器（localStorage bma:router-recent-turns）。
+        </p>
       </div>
 
       <div class="bg-card border border-line rounded-card p-5">

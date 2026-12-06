@@ -99,6 +99,10 @@ type SessionEvent struct {
 type SessionManager struct {
 	agent agent.Agent    // Agent 门面接口
 	log   *logger.Logger // 结构化日志器，由 SetLogger 注入；nil 时回退标准库 log
+	// historyStore 仅历史账本（/api/history/turns）使用：轮次投影是纯 SQL 读模型，
+	// 不涉及 Agent 运行时，塞进 agent.Agent 门面只会污染那个接口。可空——未接线时
+	// 该端点返回 503，其余会话端点不受影响（TUI 本地服务就没有 PG）。
+	historyStore HistoryTurnStore
 }
 
 // NewSessionManager 创建一个委托给指定 Agent 门面的 HTTP 适配器。
@@ -127,6 +131,13 @@ func (m *SessionManager) logError(ctx context.Context, msg string, err error) {
 // 原因：持久化配置已迁移到 agent.Service，HTTP 层不再直接持有存储。
 // 参数 pg：PostgresStore 实例（被忽略）。
 func (m *SessionManager) SetPostgresStore(pg *store.PostgresStore) {}
+
+// SetHistoryTurnStore 注入历史账本的轮次查询实现（/api/history/turns 用）。
+// 与 SetPostgresStore 不同，这个方法是真的接线（不是兼容占位）：轮次投影是纯读 SQL，
+// 没必要绕 Agent 门面。未注入时该端点回 503，不影响会话主链路。
+func (m *SessionManager) SetHistoryTurnStore(st HistoryTurnStore) {
+	m.historyStore = st
+}
 
 // SetModelFactory 保留该方法以保持接口兼容，但实际为无操作（no-op）。
 // 原因：模型工厂已配置在 agent.Service 上，HTTP 层不再直接使用。

@@ -227,7 +227,7 @@ export function classifyEvent(ev: SessionEvent): EventCategory {
  * 那是给界面用的；正文仍是给人读的话。解析失败返回 null —— 调用方据此回退成
  * 普通正文（S2 之前的老回执没有 detail，不能因此消失）。
  */
-function reportFromEvent(ev: SessionEvent, opts: { routerReply?: boolean } = {}): TicketReport | null {
+export function reportFromEvent(ev: SessionEvent, opts: { routerReply?: boolean } = {}): TicketReport | null {
   const raw = ev.detail_json
   if (!raw) return null
   let parsed: any

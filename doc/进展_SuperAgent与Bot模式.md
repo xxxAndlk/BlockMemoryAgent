@@ -200,3 +200,26 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 **只记录、不修的既有问题**：`doc/变更.md` 的 `[SEP]` 缺陷；文档地图 4 条路径映射错；`knowledge_store.go` 等 gofmt 不合规；sqlfluff 的既有 DDL 告警；`internal/store` 层级倒置。
 
 **后续执行计划里过时的数字**：它的「现状基线」是 2026-12-02 的（43 个包通过，`superagent` 55 条，`bot` 14 条）。以本文为准。
+
+## 2026-12-06 路由页 / 历史页分工落地
+
+用户定调（经两轮确认）：
+
+| | 路由页 | 历史页 |
+|---|---|---|
+| 定位 | **工作台** | **账本** |
+| 内容 | 最近 N 轮（默认 3，可配，跨天不重置） | 按天 → 按每次用户发送（轮次） |
+| 空闲态 | **不显示任何历史**（设计稿 A 屏原样） | — |
+| 回传后 | 页面保持不动（不刷新不跳转） | — |
+| 新命令 | 更早的轮次挤出视图（**不删数据**） | 全部保留 |
+| 点击 | 「前往详细报告」→ Worker 页 /「完整对话与监控」→ `/session` | → `/session?id=&view=monitor` |
+
+关键实现决策：
+- 轮次的拆分单位是 `session_events` 的一条 `type='user_message'`，**不是 session**（实测单会话最多 31 轮、跨 11 天）。
+- 新增 `GET /api/history/turns?days=&limit=&q=`：一条 SQL 用 `LEAD()` 窗口函数做轮次投影，回执 `router_reply` 优先、`ticket_result` 次之。
+- 路由页不跳转：首次发送建会话后直接 attachStream，后续发送走 `sendMessage` 同一会话。
+- 配置在设置页「路由页显示范围」，存 `localStorage bma:router-recent-turns`。
+
+已修的两个坑：
+- `ticket_result` 落库 `type='system'`（不是 `message`），按 type 过滤会把回执全部查空 → 改成只按 `kind` 过滤。
+- `fetchJson` 内部已拼 `/api`，api 文件里传 `/api/xxx` 会变成 `/api/api/xxx` → 静默 404。
