@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>缩略核对</title>
+<style>
+body{margin:0;padding:20px;background:#DDE1E6;font:12px/1.4 Inter,sans-serif}
+.g{display:flex;flex-wrap:wrap;gap:16px}
+.s{background:#fff;box-shadow:0 1px 4px rgba(16,24,40,.16)}
+.s svg{display:block;width:680px;height:auto}
+.cap{padding:6px 10px;font-weight:600;color:#333}
+</style></head><body>
+<div class="g" id="g"></div>
+<script>
+var files = new URLSearchParams(location.search).get('f').split(',');
+var g = document.getElementById('g');
+files.forEach(function (f) {
+  fetch(f).then(function (r) { return r.text(); }).then(function (svg) {
+    var d = document.createElement('div');
+    d.className = 's';
+    d.innerHTML = '<div class="cap">' + f + '</div>' + svg;
+    g.appendChild(d);
+  });
+});
+</script>
+</body>
+</html>

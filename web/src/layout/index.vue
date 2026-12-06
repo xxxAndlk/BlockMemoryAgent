@@ -6,7 +6,6 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { getStatus } from '@/api/health'
 import { useTheme } from '@/composables/useTheme'
-import WorkDirTree from '@/components/WorkDirTree.vue'
 
 const route = useRoute()
 const { theme, toggleTheme } = useTheme()
@@ -29,9 +28,13 @@ function activePath(p: string): boolean {
   return route.path === p || route.path.startsWith(p + '/')
 }
 
-// 静态分组菜单（IA 定稿：4 组）。「会话 / 工作目录」并入上方目录树，
-// 「首页」上移到侧栏顶部，故均不再在此占位。
-// /projects、/session 路由仍可用（后者由目录树与首页的跳转进入）。
+// 静态分组菜单。**严格按 design/sa/out/final.svg 的侧栏结构**：
+//   路由（置顶，独立一项）→ Worker / 任务 / 协作 / 资源库 / 记忆 / 系统
+// 设计稿里**没有「会话」这一项**——会话是路由页发起的对话的载体，不是导航目的地。
+// 旧的侧栏会话目录树（WorkDirTree，按工作目录分组列会话）已移除：
+//   · 它把"会话"抬成一等公民，与"路由是唯一入口"的新架构冲突；
+//   · 历史会话在「记忆 › 会话历史」里照样找得到（路由页底部也列最近几条）。
+// /projects、/session、/history 路由仍可用（经首页/报告卡/会话历史跳转进入）。
 // 侧栏重排（S2，2026-12-06，按设计图 A–J 屏）：
 //   「路由」置顶（唯一的用户入口）→「Worker」花名册 →「任务」全部任务
 //   →「协作」协作群 → 资源库 / 记忆 / 系统。
@@ -106,7 +109,6 @@ const pageTitle = computed(() => {
     }
   }
   if (activePath('/dashboard')) return '首页'
-  if (activePath('/session')) return '会话'
   if (activePath('/workers')) return 'Worker'
   if (activePath('/router')) return '路由'
   if (activePath('/groups')) return '协作群'
@@ -118,7 +120,8 @@ const pageGroup = computed(() => {
   for (const g of menuGroups) {
     if (g.items.some((it) => activePath(it.path))) return g.title
   }
-  if (activePath('/dashboard') || activePath('/session')) return '工作台'
+  if (activePath('/session')) return '路由'
+  if (activePath('/dashboard')) return '资源库'
   return ''
 })
 </script>
@@ -152,10 +155,9 @@ const pageGroup = computed(() => {
         </button>
       </div>
 
-      <!-- 路由：唯一的主入口，置顶（SuperAgent 架构）。
+      <!-- 路由：唯一的主入口，置顶（SuperAgent 架构，设计稿 A 屏）。
            用户在这说需求，它拆活、找 Worker、盯做完，最后给一句话结论。
-           S2 阶段落点仍是会话页（S4 才做独立的 router_home 空态页），
-           但名字与位置先对齐设计稿——用户先认识「路由」这个词。 -->
+           独立于分组之上（不归任何一组）——它是入口，其余都是它派出去的东西。 -->
       <nav class="shrink-0 px-2 pt-2">
         <router-link
           to="/router"
@@ -167,12 +169,6 @@ const pageGroup = computed(() => {
           <span v-if="navOpen" class="truncate">路由</span>
         </router-link>
       </nav>
-
-      <!-- 会话目录树（Codex 式）：按工作目录分组会话。
-           自身按展开/收起决定是否 flex-1（收起时不吃剩余高度）。 -->
-      <div v-if="navOpen" class="min-h-0 flex flex-col">
-        <WorkDirTree class="min-h-0" />
-      </div>
 
       <!-- 分组导航 -->
       <nav class="flex-1 min-h-0 overflow-y-auto px-2 pb-2">
@@ -270,18 +266,21 @@ const pageGroup = computed(() => {
 </template>
 
 <style scoped>
-/* 导航项：32px 行高、6px 圆角、6px 图标列；选中用强调底 + 强调字 + 左侧 2px 指示条 */
+/* 导航项：34px 行高（设计稿）、6px 圆角、图标列定宽。
+   选中态按设计稿 A 屏：强调底 + 1px 描边 + 左侧 2.5px 竖条，
+   三重编码（颜色+描边+形状）——只靠底色在低对比屏上认不出来。 */
 .nav-item {
   position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
+  height: 34px;
   padding: 0 8px;
   border-radius: var(--bma-radius-sm);
+  border: 1px solid transparent;
   font-size: 13px;
   color: var(--bma-text-2);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .nav-item:hover {
   background: var(--bma-hover);
@@ -289,17 +288,18 @@ const pageGroup = computed(() => {
 }
 .nav-item-on,
 .nav-item-on:hover {
-  background: var(--bma-active);
+  background: var(--bma-primary-soft);
+  border-color: color-mix(in srgb, var(--bma-primary) 30%, transparent);
   color: var(--bma-primary);
   font-weight: 500;
 }
 .nav-item-on::before {
   content: "";
   position: absolute;
-  left: 0;
+  left: -1px;
   top: 7px;
   bottom: 7px;
-  width: 2px;
+  width: 2.5px;
   border-radius: 0 2px 2px 0;
   background: var(--bma-primary);
 }

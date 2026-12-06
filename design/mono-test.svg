@@ -1,0 +1,8 @@
+<svg id="mono-test" width="520" height="150" viewBox="0 0 520 150" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="520" height="150" fill="#FFFFFF"/>
+  <text x="20" y="34" font-family="JetBrains Mono, SF Mono, Consolas, monospace" font-size="13" fill="#16181D">A JetBrains Mono first</text>
+  <text x="20" y="62" font-family="Consolas, monospace" font-size="13" fill="#16181D">B Consolas first</text>
+  <text x="20" y="90" font-family="Inter, PingFang SC, sans-serif" font-size="13" fill="#16181D">C Inter first 中文</text>
+  <text x="20" y="118" font-family="Courier New, monospace" font-size="13" fill="#16181D">D Courier New first</text>
+  <text x="20" y="142" font-family="monospace" font-size="13" fill="#16181D">E generic monospace</text>
+</svg>

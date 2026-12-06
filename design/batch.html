@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>批量复制画板</title>
+<style>
+body{margin:0;padding:24px;background:#0B0C0E;color:#E8EAED;font:14px/1.5 "Microsoft YaHei",sans-serif}
+button{display:block;width:380px;margin:0 0 10px;padding:12px 16px;font:600 14px "Microsoft YaHei",sans-serif;
+  color:#04121E;background:linear-gradient(90deg,#19E6FF,#4D7CFF);border:0;border-radius:10px;cursor:pointer;text-align:left}
+button.done{background:linear-gradient(90deg,#4ADE80,#22E3FF)}
+#st{margin-top:14px;font-size:13px;color:#9BA1AB}
+</style></head><body>
+<button id="b0" onclick="cp(0)">① 规范 + 浅色六屏（A–F）</button>
+<button id="b1" onclick="cp(1)">② 深色六屏（A–F）</button>
+<button id="b2" onclick="cp(2)">③ 第二批浅色（G–V）</button>
+<button id="b3" onclick="cp(3)">④ 第二批深色（G–V）</button>
+<div id="st">待命</div>
+<script>
+var files = [
+  'sa/out/master-a.svg',
+  'sa/out/master-b.svg',
+  'sa/out/master-c.svg',
+  'sa/out/master-d.svg'
+];
+var st = document.getElementById('st');
+async function cp(i) {
+  st.textContent = '载入中…';
+  var txt = await (await fetch(files[i])).text();
+  try {
+    await navigator.clipboard.writeText(txt);
+    st.textContent = '已复制 ' + txt.length + ' 字符（' + files[i] + '）';
+    document.getElementById('b' + i).className = 'done';
+  } catch (e) {
+    st.textContent = '复制失败：' + e.message;
+  }
+}
+</script>
+</body></html>

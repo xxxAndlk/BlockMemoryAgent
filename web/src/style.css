@@ -3,47 +3,56 @@
 @tailwind utilities;
 
 /* ==========================================================================
-   BMA 设计 Token — 「现代工作台」风格
-   原则：中性灰阶承担 95% 的视觉，单一强调色只用于「当前 / 主操作 / 链接」；
-        用 1px 细边框而非阴影划分层级；8px 栅格；信息密度优先。
-   主题：浅色默认，html.dark 深色（localStorage bma:theme 持久化，见 useTheme）。
+   BMA 设计 Token — AI-Native + 极简瑞士
+   原则：中性阶承担 95% 的视觉，单一强调色只用于「当前 / 主操作 / 链接」；
+        1px 细边框而非阴影；8px 栅格；信息密度优先；状态色 + 文字 + 形状三重编码。
+
+   数值来源：design/sa/out/final.svg 第一屏的 bma-tokens（2026-12-06 定稿），
+   逐条对齐，不做"差不多"的近似——设计稿给的是 Dark / Light 成对色值。
+
+   **深色是默认主视图**（AI-Native 产品的常态：长时间盯屏、发光主色在暗底上更易
+   辨识）。浅色保留为可切换的对照主题（localStorage bma:theme，见 useTheme）。
+   实现方式：`:root` = 深色，`html.light` = 浅色（而非反过来），因为深色下的
+   primary 是青 #22E3FF、浅色下是蓝紫 #5B3DF5，两套主色不同色相，
+   用「深色为基、浅色覆写」才能保证不切主题时默认落在设计稿的主视图上。
+
    —— 变量名沿用 --bma-*，未改造的页面靠继承即可自动跟上新语言。
    ========================================================================== */
 
 :root {
-  /* 强调色：只给「当前选中 / 主操作 / 可点击链接」，不铺底、不做大面积 */
-  --bma-primary: #5B5BD6;
-  --bma-primary-hover: #4A4AC2;
-  --bma-primary-soft: #EEF0FF;
-  --bma-primary-soft-hover: #E3E6FF;
+  /* 强调色（Dark）：青。只给「当前选中 / 主操作 / 可点击链接」，不铺底 */
+  --bma-primary: #22E3FF;
+  --bma-primary-hover: #7DF0FF;
+  --bma-primary-soft: #0B2A38;
+  --bma-primary-soft-hover: #0E3444;
 
-  /* 中性阶：页面底 / 面板 / 凹陷 / 描边 */
-  --bma-page: #F7F8FA;
-  --bma-card: #FFFFFF;
-  --bma-sunken: #F2F3F5;
-  --bma-border: #E6E8EB;
-  --bma-border-strong: #D3D7DD;
+  /* 中性阶（Dark）：藏青底，不是纯黑——纯黑上青字会刺眼且显得脏 */
+  --bma-page: #06080F;
+  --bma-card: #0D1220;
+  --bma-sunken: #090D19;
+  --bma-border: #1C2540;
+  --bma-border-strong: #2B3A60;
 
-  /* 文字三级 */
-  --bma-text: #16181D;
-  --bma-text-2: #5F6672;
-  --bma-text-3: #9098A4;
+  /* 文字三级（Dark） */
+  --bma-text: #EAF3FF;
+  --bma-text-2: #9DB0D2;
+  --bma-text-3: #607399;
 
-  /* 交互态底色（列表 hover / 选中），与页面底区分开 */
-  --bma-hover: #F2F3F5;
-  --bma-active: #EEF0FF;
+  /* 交互态底色（列表 hover / 选中） */
+  --bma-hover: #131A2C;
+  --bma-active: #0B2A38;
 
-  /* 语义色：低饱和底 + 高对比字，成对使用 */
-  --bma-success: #16794B;
-  --bma-success-soft: #E7F5ED;
-  --bma-danger: #C4322B;
-  --bma-danger-soft: #FDECEB;
-  --bma-warning: #A65B00;
-  --bma-warning-soft: #FDF2E2;
-  --bma-info: #2B6CB0;
-  --bma-info-soft: #E8F1FA;
-  --bma-muted: #9098A4;
-  --bma-muted-soft: #F2F3F5;
+  /* 语义色（Dark）：高饱和字 + 深底，成对使用 */
+  --bma-success: #3DFFA2;
+  --bma-success-soft: #0A2B20;
+  --bma-danger: #FF4D6D;
+  --bma-danger-soft: #2E1220;
+  --bma-warning: #FFC857;
+  --bma-warning-soft: #2B2210;
+  --bma-info: #4DA3FF;
+  --bma-info-soft: #0F2240;
+  --bma-muted: #607399;
+  --bma-muted-soft: #131A2C;
 
   /* 圆角：统一 6 / 8 / 12 三档，克制 */
   --bma-radius-sm: 6px;
@@ -52,27 +61,30 @@
 
   /* 阴影：默认无（靠边框），只给浮层与悬停抬升 */
   --bma-card-shadow: none;
-  --bma-shadow-sm: 0 1px 2px rgba(16, 24, 40, .04);
-  --bma-shadow-pop: 0 8px 24px rgba(16, 24, 40, .10), 0 2px 6px rgba(16, 24, 40, .05);
+  --bma-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
+  --bma-shadow-pop: 0 10px 28px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
 
-  /* 尺寸基线 */
+  /* 尺寸基线（对齐 design token 的 size/*） */
   --bma-row-h: 34px;
   --bma-bar-h: 48px;
   --bma-header-h: 48px;
   --bma-sidebar-w: 232px;
+  --bma-drawer-w: 420px;
+  /* 对话栏正文限宽：超宽屏上不让一行文字横跨 1400px */
+  --bma-chat-max: 680px;
 
-  /* 字体：系统 UI 优先，中文落到 PingFang / 微软雅黑 */
-  --bma-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC",
+  /* 字体：Inter + PingFang SC（设计稿指定）；系统 UI 兜底 */
+  --bma-font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --bma-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
-    "Liberation Mono", monospace;
+  --bma-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+    Consolas, "Liberation Mono", monospace;
 
-  /* ===== Element Plus 浅色覆写 ===== */
+  /* ===== Element Plus 深色覆写（theme-chalk/dark 已给基底，这里对齐品牌与圆角） ===== */
   --el-color-primary: var(--bma-primary);
-  --el-color-primary-light-3: #8686E2;
-  --el-color-primary-light-5: #A5A5EA;
-  --el-color-primary-light-7: #C5C5F2;
-  --el-color-primary-light-8: #DADAEF;
+  --el-color-primary-light-3: #5FE9FF;
+  --el-color-primary-light-5: #9BF1FF;
+  --el-color-primary-light-7: #C6F8FF;
+  --el-color-primary-light-8: #DDFBFF;
   --el-color-primary-light-9: var(--bma-primary-soft);
   --el-color-primary-dark-2: var(--bma-primary-hover);
 
@@ -112,48 +124,57 @@
   --el-menu-active-color: var(--bma-primary);
 }
 
-html.dark {
-  --bma-primary: #7C7CF0;
-  --bma-primary-hover: #9494F5;
-  --bma-primary-soft: #1F2040;
-  --bma-primary-soft-hover: #272850;
+/* 浅色主题：设计稿的 Light 列。蓝紫主色 + 冷蓝灰中性阶（不是纯灰——
+   纯灰配蓝紫会发脏，冷蓝灰才是一套色）。 */
+html.light {
+  --bma-primary: #5B3DF5;
+  --bma-primary-hover: #4A2FE0;
+  --bma-primary-soft: #ECE8FF;
+  --bma-primary-soft-hover: #E0DBFF;
 
-  --bma-page: #0B0C0E;
-  --bma-card: #121316;
-  --bma-sunken: #18191D;
-  --bma-border: #232529;
-  --bma-border-strong: #33363C;
+  --bma-page: #F2F5FC;
+  --bma-card: #FFFFFF;
+  --bma-sunken: #E9EFFA;
+  --bma-border: #D6E0F2;
+  --bma-border-strong: #B7C7E3;
 
-  --bma-text: #E8EAED;
-  --bma-text-2: #9BA1AB;
-  --bma-text-3: #6B7280;
+  --bma-text: #0A1020;
+  --bma-text-2: #44546E;
+  --bma-text-3: #7F8FAC;
 
-  --bma-hover: #1A1C20;
-  --bma-active: #1F2040;
+  --bma-hover: #E9EFFA;
+  --bma-active: #ECE8FF;
 
-  --bma-success: #4ADE80;
-  --bma-success-soft: #12261B;
-  --bma-danger: #F87171;
-  --bma-danger-soft: #2A1615;
-  --bma-warning: #FBBF24;
-  --bma-warning-soft: #2A2112;
-  --bma-info: #60A5FA;
-  --bma-info-soft: #131F2E;
-  --bma-muted: #6B7280;
-  --bma-muted-soft: #1A1C20;
+  --bma-success: #0B9E63;
+  --bma-success-soft: #E3F6EE;
+  --bma-danger: #DE2B4E;
+  --bma-danger-soft: #FCE8EC;
+  --bma-warning: #B97000;
+  --bma-warning-soft: #FDF1DE;
+  --bma-info: #1A74F5;
+  --bma-info-soft: #E6F0FE;
+  --bma-muted: #7F8FAC;
+  --bma-muted-soft: #E9EFFA;
 
-  --bma-card-shadow: none;
-  --bma-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-  --bma-shadow-pop: 0 10px 28px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
+  --bma-shadow-sm: 0 1px 2px rgba(16, 24, 40, .04);
+  --bma-shadow-pop: 0 8px 24px rgba(16, 24, 40, .10), 0 2px 6px rgba(16, 24, 40, .05);
 
-  /* ===== Element Plus 深色覆写（theme-chalk/dark 已给基底，这里对齐品牌与圆角） ===== */
+  /* ===== Element Plus 浅色覆写 ===== */
   --el-color-primary: var(--bma-primary);
+  --el-color-primary-light-3: #7F69F8;
+  --el-color-primary-light-5: #A492FA;
+  --el-color-primary-light-7: #C9BCFC;
+  --el-color-primary-light-8: #DCD5FD;
+  --el-color-primary-light-9: var(--bma-primary-soft);
+  --el-color-primary-dark-2: var(--bma-primary-hover);
+
   --el-bg-color: var(--bma-card);
-  --el-bg-color-overlay: #1A1C20;
+  --el-bg-color-overlay: var(--bma-card);
   --el-bg-color-page: var(--bma-page);
   --el-text-color-primary: var(--bma-text);
   --el-text-color-regular: var(--bma-text-2);
   --el-text-color-secondary: var(--bma-text-3);
+  --el-text-color-placeholder: var(--bma-text-3);
   --el-border-color: var(--bma-border);
   --el-border-color-light: var(--bma-border);
   --el-border-color-lighter: var(--bma-border);
@@ -163,13 +184,10 @@ html.dark {
   --el-fill-color-lighter: var(--bma-sunken);
   --el-fill-color-extra-light: var(--bma-sunken);
 
-  --el-border-radius-base: var(--bma-radius-sm);
-  --el-border-radius-small: var(--bma-radius-sm);
-
   --el-menu-bg-color: transparent;
   --el-menu-hover-bg-color: var(--bma-hover);
   --el-menu-text-color: var(--bma-text-2);
-  --el-menu-active-color: var(--bma-text);
+  --el-menu-active-color: var(--bma-primary);
 }
 
 /* ==========================================================================
@@ -190,8 +208,9 @@ body {
   background-color: var(--bma-page);
   color: var(--bma-text);
   font-family: var(--bma-font);
-  font-size: 13px;
-  line-height: 1.5;
+  /* 设计稿 body/13.5：13.5px / lh 1.65。比 13px 更适合中文长文阅读 */
+  font-size: 13.5px;
+  line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;

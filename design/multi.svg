@@ -1,0 +1,10 @@
+<svg width="460" height="140" viewBox="0 0 460 140" xmlns="http://www.w3.org/2000/svg">
+  <svg id="A-test" x="0" y="0" width="200" height="120">
+    <rect x="0" y="0" width="200" height="120" rx="8" fill="#5B5BD6"/>
+    <text x="100" y="68" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#FFFFFF" text-anchor="middle">A</text>
+  </svg>
+  <svg id="B-test" x="260" y="0" width="200" height="120">
+    <rect x="0" y="0" width="200" height="120" rx="8" fill="#16794B"/>
+    <text x="100" y="68" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#FFFFFF" text-anchor="middle">B</text>
+  </svg>
+</svg>
