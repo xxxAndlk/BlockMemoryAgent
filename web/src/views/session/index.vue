@@ -764,14 +764,16 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
     <!-- 中栏：标题 + 视图切换 + 双视图（左列「会话列表」面板已删除——会话入口统一走
          全局侧栏目录树，见 2026-10-16 用户定调；原搜索/新建入口随之移除） -->
     <main class="flex-1 flex flex-col min-w-0 min-h-0">
-      <header class="h-header shrink-0 flex items-center px-5 gap-3 bg-card border-b border-line">
-        <span class="text-sm font-semibold tracking-tight text-ink truncate" :title="activeSession?.goal || ''">{{ activeSession?.title || activeSession?.goal || '新会话' }}</span>
-        <!-- 视图切换：分段器 -->
+      <!-- 视图切换（设计稿 B/C 屏没有这条标题栏）：ChatHeader 已经承担了「我在跟谁说话」，
+           这里只留一个贴在内容右上角的极简分段器，不再重复会话标题。
+           监控是排障入口，不是主流程的一部分，所以做成图标态的分段器。 -->
+      <div v-if="view === 'monitor'" class="h-header shrink-0 flex items-center px-5 gap-3 bg-card border-b border-line">
+        <span class="text-[13px] font-semibold text-ink">监控</span>
         <div class="wb-seg ml-auto shrink-0">
-          <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'chat' }" @click="view = 'chat'">对话</button>
-          <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'monitor' }" @click="view = 'monitor'">监控</button>
+          <button type="button" class="wb-seg-item" @click="view = 'chat'">对话</button>
+          <button type="button" class="wb-seg-item wb-seg-item-on" @click="view = 'monitor'">监控</button>
         </div>
-      </header>
+      </div>
 
       <ChatView
         v-if="view === 'chat'"
@@ -796,6 +798,7 @@ function handleUpdateClarifyDrafts(drafts: string[]) {
         :known-dirs="knownWorkDirs"
         @submit="handleSubmit"
         @stop="handleStop"
+        @open-monitor="view = 'monitor'"
         @new-session="handleNewSession"
         @clarify-submitted="handleClarifySubmitted"
         @update-clarify-drafts="handleUpdateClarifyDrafts"

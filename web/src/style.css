@@ -25,7 +25,6 @@
   --bma-primary-hover: #7DF0FF;
   --bma-primary-soft: #0B2A38;
   --bma-primary-soft-hover: #0E3444;
-
   /* 中性阶（Dark）：藏青底，不是纯黑——纯黑上青字会刺眼且显得脏 */
   --bma-page: #06080F;
   --bma-card: #0D1220;
@@ -79,6 +78,51 @@
   --bma-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
     Consolas, "Liberation Mono", monospace;
 
+  /* ===== 渐变（design/sa/out/A-路由入口.dark.svg 的 defs，逐条抄）=====
+     **暗色版是独立一套渐变，不是把浅色版反推出来的**——
+     按钮底是青→蓝（#19E6FF→#4D7CFF），描边是 青→紫 #8B5CFF→粉 #FF4D9D。
+     此前按「主色一致」自拟了描边（青→蓝→紫），色相偏了，看上去不发光。 */
+  --bma-grad-btn: linear-gradient(90deg, #19E6FF, #4D7CFF);
+  --bma-grad-edge: linear-gradient(100deg, #22E3FF, #8B5CFF 50%, #FF4D9D);
+  --bma-grad-sheen: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, 0));
+  /* 标题渐变（gHero）：正文色 → #8B5CFF 55% → 青 */
+  --bma-grad-hero: linear-gradient(90deg, #EAF3FF, #8B5CFF 55%, #22E3FF);
+
+  /* ===== 氛围背景层 —— 设计稿暗色版"看着高级"的真正来源 =====
+     6 层叠加，缺一层就塌：① 三个巨型径向光斑 ② 48px 网格 ③ 顶部主色晕
+     ④ 暗角 ⑤ 侧栏自身渐变 ⑥ 舞台内部网格/括线。
+     按 1440×900 的绝对坐标量出，用 %/vmax 换算成自适应。 */
+  /* ① 光斑（位置/半径直接写进渐变，避免 background-position 的平铺语义把圆心算错）
+       gBlob1 cx=74% cy=8%  rx=605 ry=468 紫 .34
+       gBlob2 cx=16% cy=90% rx=518 ry=414 青 .34
+       gBlob3 cx=98% cy=82% rx=346 ry=324 粉 .238 */
+  --bma-blob-1: radial-gradient(ellipse 605px 468px at 74% 8%, rgba(139, 92, 255, .34), rgba(139, 92, 255, 0) 100%);
+  --bma-blob-2: radial-gradient(ellipse 518px 414px at 16% 90%, rgba(34, 227, 255, .34), rgba(34, 227, 255, 0) 100%);
+  --bma-blob-3: radial-gradient(ellipse 346px 324px at 98% 82%, rgba(255, 77, 157, .238), rgba(255, 77, 157, 0) 100%);
+  /* ② 网格（#6E9BFF .06，48px 栅格） */
+  --bma-grid-line: rgba(110, 155, 255, .035);
+  /* ③ 顶部主色晕（gTop：青 .16 → 0） */
+  --bma-top-glow: linear-gradient(180deg, rgba(34, 227, 255, .16), rgba(34, 227, 255, 0));
+  /* ④ 暗角（gVig：边缘黑 .5） */
+  --bma-vignette: radial-gradient(ellipse 72% 72% at 50% 45%, rgba(0, 0, 0, 0) 60%, rgba(0, 0, 0, .5) 100%);
+  /* ⑤ 侧栏（gSide：#0D1220 → #090D19） */
+  --bma-side-grad: linear-gradient(180deg, #0D1220, #090D19);
+  --bma-side-sheen: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, 0));
+  /* ⑥ 舞台（gStage：#101A33 .78 → .2）+ 光束（gBeam 青 .17 居中） */
+  --bma-stage-bg: linear-gradient(180deg, rgba(16, 26, 51, .78), rgba(16, 26, 51, .2));
+  --bma-stage-beam: linear-gradient(90deg,
+    rgba(34, 227, 255, 0), rgba(34, 227, 255, .17) 50%, rgba(34, 227, 255, 0));
+  --bma-stage-grid: rgba(110, 155, 255, .09);
+  /* 舞台左右竖轨（gRail）：青→#8B5CFF，两端透明 */
+  --bma-rail: linear-gradient(180deg,
+    rgba(34, 227, 255, 0), rgba(34, 227, 255, .62) 20%,
+    rgba(139, 92, 255, .62) 80%, rgba(139, 92, 255, 0));
+  /* 光晕三层：外层 .028 / 中层 .05，用于气泡与卡片的外发光 */
+  --bma-glow-1: rgba(139, 92, 255, .028);
+  --bma-glow-2: rgba(139, 92, 255, .05);
+  /* 按钮主色上的文字（青底配深色，白字会糊） */
+  --bma-on-primary: #04121E;
+
   /* ===== Element Plus 深色覆写（theme-chalk/dark 已给基底，这里对齐品牌与圆角） ===== */
   --el-color-primary: var(--bma-primary);
   --el-color-primary-light-3: #5FE9FF;
@@ -131,6 +175,35 @@ html.light {
   --bma-primary-hover: #4A2FE0;
   --bma-primary-soft: #ECE8FF;
   --bma-primary-soft-hover: #E0DBFF;
+  --bma-on-primary: #FFFFFF;
+  /* 浅色版的渐变：设计稿原文（紫 → 品红 / 青 → 紫 → 粉） */
+  --bma-grad-btn: linear-gradient(90deg, #6D4DFF, #A63DFF);
+  --bma-grad-edge: linear-gradient(100deg, #22D3EE, #6D4DFF 50%, #FF4D9D);
+  --bma-grad-sheen: linear-gradient(180deg, rgba(255, 255, 255, .9), rgba(255, 255, 255, 0));
+  --bma-grad-hero: linear-gradient(90deg, #0A1020, #6D4DFF 55%, #22D3EE);
+  /* 氛围层浅色版：光斑强度减半（浅底上 .34 会糊成一片） */
+  --bma-blob-1: radial-gradient(ellipse 605px 468px at 74% 8%, rgba(109, 77, 255, .2), rgba(109, 77, 255, 0) 100%);
+  --bma-blob-2: radial-gradient(ellipse 518px 414px at 16% 90%, rgba(34, 211, 238, .2), rgba(34, 211, 238, 0) 100%);
+  --bma-blob-3: radial-gradient(ellipse 346px 324px at 98% 82%, rgba(255, 77, 157, .14), rgba(255, 77, 157, 0) 100%);
+  --bma-grid-line: rgba(185, 200, 228, .32);
+  --bma-top-glow: linear-gradient(180deg, rgba(109, 77, 255, .1), rgba(109, 77, 255, 0));
+  --bma-vignette: radial-gradient(ellipse 72% 72% at 50% 45%, rgba(27, 42, 74, 0) 60%, rgba(27, 42, 74, .07) 100%);
+  --bma-side-grad: linear-gradient(180deg, #FFFFFF, #E9EFFA);
+  --bma-side-sheen: linear-gradient(180deg, rgba(255, 255, 255, .9), rgba(255, 255, 255, 0));
+  --bma-stage-bg: linear-gradient(180deg, rgba(246, 249, 255, .86), rgba(246, 249, 255, .24));
+  --bma-stage-beam: linear-gradient(90deg, rgba(109, 77, 255, 0), rgba(109, 77, 255, .1) 50%, rgba(109, 77, 255, 0));
+  --bma-stage-grid: rgba(143, 166, 216, .106);
+  --bma-rail: linear-gradient(180deg, rgba(34, 211, 238, 0), rgba(34, 211, 238, .62) 20%, rgba(109, 77, 255, .62) 80%, rgba(109, 77, 255, 0));
+  --bma-glow-1: rgba(109, 77, 255, .028);
+  --bma-glow-2: rgba(109, 77, 255, .05);
+  --bma-stage-bg: linear-gradient(180deg, rgba(246, 249, 255, .86), rgba(246, 249, 255, .24));
+  --bma-stage-beam: linear-gradient(90deg,
+    rgba(109, 77, 255, 0), rgba(109, 77, 255, .10) 50%, rgba(109, 77, 255, 0));
+  --bma-rail: linear-gradient(180deg,
+    rgba(34, 211, 238, 0), rgba(34, 211, 238, .62) 20%,
+    rgba(109, 77, 255, .62) 80%, rgba(109, 77, 255, 0));
+  --bma-glow-1: rgba(109, 77, 255, .028);
+  --bma-glow-2: rgba(109, 77, 255, .05);
 
   --bma-page: #F2F5FC;
   --bma-card: #FFFFFF;
@@ -269,6 +342,386 @@ pre {
    ========================================================================== */
 
 @layer components {
+  /* ==========================================================================
+     氛围背景层（.wb-ambient）—— 设计稿暗色版最关键的视觉来源
+     设计稿 A 屏的 <rect> 顺序就是叠加顺序，逐层还原：
+       ① 底 #06080F
+       ② 三个巨型径向光斑（紫右上 / 青左下 / 粉右下）
+       ③ 48px 网格（#6E9BFF .06）
+       ④ 顶部主色晕（青 .16 → 0，压在内容区顶部 160px）
+       ⑤ 暗角（边缘黑 .5）
+     为什么必须做：纯色平铺的深色界面像"黑色表格"，加上这层才有空间感。
+     ========================================================================== */
+  .wb-ambient {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--bma-page);
+  }
+  .wb-ambient::before {
+    /* ② 光斑 x3 + ③ 网格 + ④ 顶部晕，一次画完（避免多层 DOM） */
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    /* 光斑位置按设计稿百分比换算：
+       blob1 cx=1066/1440=74% cy=72/900=8%  rx=605 ry=468
+       blob2 cx=230/1440=16%  cy=810/900=90% rx=518 ry=414
+       blob3 cx=1411/1440=98% cy=738/900=82% rx=346 ry=324 */
+    background-image:
+      var(--bma-blob-1),
+      var(--bma-blob-2),
+      var(--bma-blob-3),
+      linear-gradient(to right, var(--bma-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--bma-grid-line) 1px, transparent 1px);
+    background-size:
+      100% 100%,
+      100% 100%,
+      100% 100%,
+      48px 48px,
+      48px 48px;
+    background-position: 0 0, 0 0, 0 0, 0 0, 0 0;
+    background-repeat: no-repeat, no-repeat, no-repeat, repeat, repeat;
+  }
+  .wb-ambient::after {
+    /* ⑤ 暗角：压住四角，把注意力收到中间 */
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: var(--bma-vignette);
+    pointer-events: none;
+  }
+
+  /* 侧栏背景（设计稿 gSide + gSheen + 右侧渐变边 + 14px 主色光条）
+     独立成类，因为侧栏是 flex 子项、不在 .wb-ambient 里。 */
+  .wb-side {
+    position: relative;
+    background: var(--bma-side-grad);
+  }
+  /* 顶部 120px 高光（gSheen） */
+  .wb-side::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 120px;
+    background: var(--bma-side-sheen);
+    pointer-events: none;
+  }
+  /* 右侧 1px 渐变边（gEdge .55）+ 贴边的 14px 主色光条（.024）。
+     border-image 不支持渐变+透明端，用伪元素画。 */
+  .wb-side::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 14px;
+    background: var(--bma-grad-edge);
+    -webkit-mask: linear-gradient(to right, transparent 13px, #000 13px, #000 14px);
+    mask: linear-gradient(to right, transparent 13px, #000 13px, #000 14px);
+    opacity: 0.55;
+    pointer-events: none;
+  }
+
+  /* 舞台顶部主色晕（设计稿 gTop 的视觉结果：青 .16 → 0，高 160px，
+     压在舞台顶边让"舞台是发光的"）。它必须在舞台底色之上、内容之下，
+     所以给 z-index:0 而内容容器在正常流里（z 更高）。 */
+  .wb-stage-top {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 160px;
+    background: var(--bma-top-glow);
+    pointer-events: none;
+  }
+
+  /* 舞台内部网格（设计稿：水平线 48px 间距，从上往下透明度 .126 → .028 递减）
+     用 repeating-linear-gradient + mask 做递减，避免 24 个 DOM。 */
+  .wb-stage-grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image: linear-gradient(to bottom, var(--bma-stage-grid) 1px, transparent 1px);
+    background-size: 100% 48px;
+    /* 设计稿：接近顶部最亮（.126），到底部衰减到 .028 —— 用 0.22 起步的 mask 近似 */
+    -webkit-mask: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, .22) 100%);
+    mask: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, .22) 100%);
+  }
+
+  /* 舞台四角括线（设计稿 1.5px 青色 .75，每个角 10×10） */
+  .wb-stage-corner {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-color: var(--bma-primary);
+    border-style: solid;
+    border-width: 0;
+    opacity: 0.75;
+    pointer-events: none;
+  }
+  .wb-stage-corner-tl { top: 0; left: 0; border-top-width: 1.5px; border-left-width: 1.5px; border-top-left-radius: 12px; }
+  .wb-stage-corner-tr { top: 0; right: 0; border-top-width: 1.5px; border-right-width: 1.5px; border-top-right-radius: 12px; }
+  .wb-stage-corner-bl { bottom: 0; left: 0; border-bottom-width: 1.5px; border-left-width: 1.5px; border-bottom-left-radius: 12px; }
+  .wb-stage-corner-br { bottom: 0; right: 0; border-bottom-width: 1.5px; border-right-width: 1.5px; border-bottom-right-radius: 12px; }
+
+  /* ===== 设计稿的三层发光组件（design/sa/out/final.svg B/C 屏量出的规格）=====
+     规律：外层光晕（rx+4, 0.028）+ 中层光晕（rx+2, 0.05）+ 本体（rx, 白/卡底）
+           + 1px 渐变描边（opacity 0.6）+ 顶部 sheen。
+     气泡、报告卡、胶囊都是同一套——所以抽成通用类，页面不再各写一套。 */
+
+  /* 发光容器：子元素用 .wb-glow-inner 作为本体 */
+  .wb-glow {
+    position: relative;
+    border-radius: var(--bma-radius);
+    /* 外层光晕（设计稿 0.028）：向下扩散 4px */
+    box-shadow:
+      0 0 0 4px var(--bma-glow-1),
+      0 0 0 6px var(--bma-glow-1);
+  }
+
+  /* 发光本体：白/卡底 + 1px 渐变描边 */
+  .wb-glow-inner {
+    position: relative;
+    border-radius: var(--bma-radius);
+    background: var(--bma-card);
+    overflow: hidden;
+  }
+  /* 渐变描边：用 ::before 画 1px 环（padding-box 挖洞），不动 border */
+  .wb-glow-inner::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--bma-grad-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    opacity: 0.6;
+    pointer-events: none;
+  }
+  /* 顶部 sheen：设计稿只在卡片顶部一截渐变（高 56px），不是满高 */
+  .wb-glow-inner::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 56px;
+    background: var(--bma-grad-sheen);
+    pointer-events: none;
+  }
+
+  /* 渐变主按钮（设计稿 gBtn：90deg 紫 → 品红，8px 圆角，32px 高） */
+  .wb-btn-grad {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 14px;
+    border: none;
+    border-radius: var(--bma-radius);
+    background: var(--bma-grad-btn);
+    color: var(--bma-on-primary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.12s ease;
+  }
+  .wb-btn-grad:hover {
+    opacity: 0.92;
+  }
+  .wb-btn-grad:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  /* 次按钮（设计稿：透明底 + 1px border-strong，32px 高） */
+  .wb-btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 14px;
+    border: 1px solid var(--bma-border-strong);
+    border-radius: var(--bma-radius);
+    background: transparent;
+    color: var(--bma-text-2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.12s ease, color 0.12s ease, background-color 0.12s ease;
+  }
+  .wb-btn-ghost:hover {
+    border-color: var(--bma-primary);
+    color: var(--bma-text);
+    background: var(--bma-hover);
+  }
+
+  /* 路由头像（设计稿 B 屏 cx=532 cy=110 r=16）：渐变描边环 + 淡紫底 + 图标 */
+  .wb-avatar-router {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--bma-primary-soft);
+    color: var(--bma-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .wb-avatar-router::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    padding: 1px;
+    background: var(--bma-grad-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* 需求胶囊（设计稿 B 屏顶栏右侧：渐变底 + 白字，8px 圆角，高 30px） */
+  .wb-pill-goal {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--bma-radius);
+    background: var(--bma-grad-btn);
+    color: var(--bma-on-primary);
+    font-size: 13.5px;
+    font-weight: 400;
+    max-width: 420px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 用户头像（设计稿 B 屏：sunken 底 + 1px 描边圆，32px） */
+  .wb-avatar-me {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--bma-sunken);
+    border: 1px solid var(--bma-border);
+    color: var(--bma-text-2);
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* ===== 对话舞台（设计稿 B/C 屏）：
+     中间 728px 宽的圆角舞台 + 左右两条渐变竖轨（gRail）+ 极淡的中央光束（gBeam）。
+     它把对话内容“装”进一个可见的容器里，而不是铺满整个内容区——
+     宽屏下文字不会横跨 1400px，且视觉上分清了“每个会话是一个工作台面”。 */
+  .wb-stage {
+    position: relative;
+    max-width: 728px;
+    margin: 0 auto;
+    border-radius: var(--bma-radius-lg);
+    background: var(--bma-stage-bg);
+    overflow: hidden;
+  }
+  /* 中央光束（gBeam）：横向渐变，中间微微发亮 */
+  .wb-stage::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: var(--bma-stage-beam);
+    pointer-events: none;
+  }
+  /* 左右两条竖向渐变轨（gRail）：青→紫，两端透明。
+     用 border-image 做不了颜色渐变，所以用两个伪元素各自定位。 */
+  .wb-stage::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 1.5px;
+    background: var(--bma-rail);
+    pointer-events: none;
+  }
+  .wb-stage > .wb-stage-rail-right {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 1.5px;
+    background: var(--bma-rail);
+    pointer-events: none;
+  }
+
+  /* 对话气泡（设计稿 B 屏 x=556 y=90 w=248 h=38）：
+     白底 + 1px 渐变描边（0.6）+ 外层两层光晕（rx12 0.028 / rx10 0.05）。 */
+  .wb-bubble {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    padding: 6px 12px;
+    border-radius: var(--bma-radius);
+    background: var(--bma-card);
+    color: var(--bma-text);
+    font-size: 13.5px;
+    line-height: 1.65;
+    /* 两层光晕：向外扩散 2px / 4px */
+    box-shadow: 0 0 0 2px var(--bma-glow-2), 0 0 0 4px var(--bma-glow-1);
+  }
+  .wb-bubble::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--bma-grad-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    opacity: 0.6;
+    pointer-events: none;
+  }
+
+  /* 用户胶囊（设计稿 B 屏顶栏 x=903 y=24 w=209 h=30）：
+     渐变底 + 白字 + 外层两层光晕（rx13 0.035 / rx10 0.06）。 */
+  .wb-bubble-me {
+    display: inline-flex;
+    align-items: center;
+    max-width: 420px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--bma-radius);
+    background: var(--bma-grad-btn);
+    color: var(--bma-on-primary);
+    font-size: 13.5px;
+    box-shadow: 0 0 0 2px var(--bma-glow-2), 0 0 0 4px var(--bma-glow-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 任务行（设计稿 B 屏 y=152）：圆点 + 名称 + 右侧状态 */
+  .wb-task-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    padding: 0 4px;
+    font-size: 13px;
+    color: var(--bma-text-2);
+  }
+
   /* ---- 面板：1px 边框 + 无阴影 + 8px 圆角 ---- */
   .wb-panel {
     background: var(--bma-card);

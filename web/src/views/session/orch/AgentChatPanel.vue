@@ -387,7 +387,7 @@ const statusClass = computed(() => {
           <span>停止</span>
         </button>
         <button v-else class="px-3 py-2 rounded text-xs font-bold shrink-0 flex items-center gap-1"
-                :class="canSend && draft.trim() ? 'bg-primary text-white hover:opacity-90' : 'bg-page text-ink-3 cursor-not-allowed'"
+                :class="canSend && draft.trim() ? 'bg-primary text-on-primary hover:opacity-90' : 'bg-page text-ink-3 cursor-not-allowed'"
                 :disabled="!canSend || !draft.trim() || sending"
                 @click="handleSend">
           <el-icon v-if="sending" class="animate-spin"><Loading /></el-icon>

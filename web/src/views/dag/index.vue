@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listDags,
@@ -12,6 +13,7 @@ import {
 } from '@/api/dag'
 import { fmtDateTime } from '@/utils/date'
 
+const router = useRouter()
 const dags = ref<DagJob[]>([])
 const loading = ref(false)
 const mutating = ref<string | null>(null)
@@ -348,6 +350,10 @@ onMounted(load)
         <p class="text-xs text-ink-2 mt-1">按 cron 定时触发 DAG 任务流水线；任务节点按依赖关系串/并行派发为会话执行。</p>
       </div>
       <div class="flex gap-2">
+        <!-- 自动调度运行页（2026-12-06 从侧栏移入）：与定时任务同属"计划执行"， -->
+        <el-button plain class="!bg-transparent !border-line !text-ink" @click="router.push('/team')">
+          <el-icon class="mr-1"><Connection /></el-icon> 自动调度
+        </el-button>
         <el-button plain class="!bg-transparent !border-line !text-ink" @click="openRunning">
           <el-icon class="mr-1"><Monitor /></el-icon> 运行快照
         </el-button>

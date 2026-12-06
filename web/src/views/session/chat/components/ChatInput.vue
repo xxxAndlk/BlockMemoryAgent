@@ -1014,11 +1014,14 @@ function onKeydown(e: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="border-t border-line bg-card px-6 py-3">
-    <!-- Kimi 风格 composer：一张 bg-card + border-line + rounded-card 统一卡片，
-         内部分三层（目录条 / 输入框 / 工具条），层间统一间距；
+  <!-- 输入区（设计稿 B/C 屏 x=496 y=790 w=680 h=86）：
+       **不是**独立的通栏大卡，而是与上方对话共用同一条 728px 舞台宽度。
+       所以这里只给一条极淡的底色，让输入框看起来是舞台的底部区域。 -->
+  <div class="shrink-0 bg-page px-6 py-3">
+    <div class="max-w-[728px] mx-auto">
+    <!-- 内部三层（目录条 / 输入框 / 工具条）：sunken 底 + 1px 描边，
          focus-within 时边框转主色；待澄清时琥珀高亮（此刻发送=回答上方问题） -->
-    <div class="composer flex flex-col gap-2 p-3 rounded-card border bg-page transition-colors"
+    <div class="composer flex flex-col gap-2 p-3 rounded-card border bg-sunken transition-colors"
          :class="awaitingClarify ? 'border-warning dark:border-warning' : 'border-line focus-within:border-primary'"
          @dragover="onDragOver"
          @drop="onDrop">
@@ -1509,6 +1512,7 @@ function onKeydown(e: KeyboardEvent) {
         </el-button>
       </template>
     </el-dialog>
+    </div>
   </div>
 </template>
 

@@ -13,6 +13,9 @@ export default {
         'primary-hover': 'var(--bma-primary-hover)',
         'primary-soft': 'var(--bma-primary-soft)',
         'primary-soft-hover': 'var(--bma-primary-soft-hover)',
+        // 主色上的文字：随主题切换（深色青底配深字，浅色蓝紫底配白字）。
+        // 写死 white 会在深色下变成青底白字——对比度不足且发灰。
+        'on-primary': 'var(--bma-on-primary)',
 
         page: 'var(--bma-page)',
         card: 'var(--bma-card)',

@@ -35,6 +35,10 @@ function activePath(p: string): boolean {
 //   · 它把"会话"抬成一等公民，与"路由是唯一入口"的新架构冲突；
 //   · 历史会话在「记忆 › 会话历史」里照样找得到（路由页底部也列最近几条）。
 // /projects、/session、/history 路由仍可用（经首页/报告卡/会话历史跳转进入）。
+// 「外部 Agent」（/external-agents）与「自动调度」（/team）**从侧栏移出**：
+//   设计稿的侧栏里没有这两项（资源库 6 项 / 系统 4 项），加进去会把 900px 高的屏
+//   撑出滚动条、且它们本来就是低频配置面。路由仍可用——
+//   外部 Agent 配置并入「插件」页的入口，自动调度并入「定时任务」页的入口。
 // 侧栏重排（S2，2026-12-06，按设计图 A–J 屏）：
 //   「路由」置顶（唯一的用户入口）→「Worker」花名册 →「任务」全部任务
 //   →「协作」协作群 → 资源库 / 记忆 / 系统。
@@ -71,8 +75,6 @@ const menuGroups = [
       { path: '/skills', title: '技能库', icon: 'Connection' },
       { path: '/plugins', title: '插件', icon: 'MagicStick' },
       { path: '/widgets', title: '界面部件', icon: 'Grid' },
-      // 外部 Agent 管理页（CallExternalAgent 工具配置面，2026-10-21）
-      { path: '/external-agents', title: '外部 Agent', icon: 'Promotion' },
       { path: '/knowledge', title: '知识库', icon: 'Document' },
     ],
   },
@@ -92,8 +94,6 @@ const menuGroups = [
       // 工作流量产（2026-10-16）：原底部 Beta 占位项转正进菜单；详情页 /workflow/runs/:id
       // 经 activePath 前缀匹配保持高亮。
       { path: '/workflow', title: '工作流编排', icon: 'SetUp' },
-      // C-03 自动调度运行页：查看计划任务 attempt 与手动触发 reconcile。
-      { path: '/team', title: '自动调度', icon: 'Connection' },
       // 流程编排（2026-10-18）：节点图工作流编辑器（.bma/flows/*.json）；编辑页 /flow/edit 经 activePath 前缀匹配保持高亮。
       { path: '/flow', title: '流程编排', icon: 'Operation' },
       { path: '/settings', title: '系统设置', icon: 'Setting' },
@@ -127,10 +127,10 @@ const pageGroup = computed(() => {
 </script>
 
 <template>
-  <div class="flex h-screen w-full overflow-hidden bg-page text-ink">
+  <div class="wb-ambient flex h-screen w-full overflow-hidden text-ink">
     <!-- ============ 侧栏 ============ -->
     <aside
-      class="shrink-0 flex flex-col bg-card border-r border-line transition-[width] duration-150"
+      class="wb-side shrink-0 flex flex-col transition-[width] duration-150"
       :class="navOpen ? 'w-sidebar' : 'w-[52px]'"
     >
       <!-- 品牌行：与顶栏同高，底边对齐成一条通栏线 -->
@@ -140,7 +140,7 @@ const pageGroup = computed(() => {
           class="flex items-center gap-2 min-w-0 flex-1 rounded-sm py-1 px-1 hover:bg-hover transition-colors"
           title="BlockMemoryAgent"
         >
-          <span class="w-6 h-6 rounded-sm bg-primary text-white flex items-center justify-center shrink-0">
+          <span class="w-6 h-6 rounded-sm bg-primary text-on-primary flex items-center justify-center shrink-0">
             <el-icon class="text-sm"><Grid /></el-icon>
           </span>
           <span v-if="navOpen" class="text-sm font-semibold tracking-tight truncate">BlockMemory</span>
@@ -173,8 +173,11 @@ const pageGroup = computed(() => {
       <!-- 分组导航 -->
       <nav class="flex-1 min-h-0 overflow-y-auto px-2 pb-2">
         <template v-if="navOpen">
-          <div v-for="g in menuGroups" :key="g.title" class="mt-3">
-            <div class="px-2 pb-1 text-[11px] font-medium text-ink-3 select-none">{{ g.title }}</div>
+          <!-- 分组间距按设计稿 A 屏量出来的值：组标题 11px、标题到首项 28.6px、
+               项间 34px、组间 33.4px。26 项 + 6 组标题正好落在 900px 高的屏内，
+               不出滚动条——侧栏出滚动条等于把导航变成"需要翻找"的东西。 -->
+          <div v-for="g in menuGroups" :key="g.title" class="mt-[13px] first:mt-[9px]">
+            <div class="px-2 pb-[7px] text-[11px] leading-[1.7] font-medium text-ink-3 select-none">{{ g.title }}</div>
             <router-link
               v-for="item in g.items"
               :key="item.path"
@@ -229,7 +232,7 @@ const pageGroup = computed(() => {
 
     <!-- ============ 右侧：顶栏 + 内容 ============ -->
     <div class="flex-1 flex flex-col min-w-0 min-h-0">
-      <header class="h-header shrink-0 flex items-center gap-3 px-5 bg-card border-b border-line">
+      <header class="h-header shrink-0 flex items-center gap-3 px-5 border-b border-line/80">
         <div class="flex items-center gap-2 min-w-0 flex-1">
           <span v-if="pageGroup" class="text-xs text-ink-3 shrink-0">{{ pageGroup }}</span>
           <span v-if="pageGroup" class="text-ink-3 text-xs shrink-0">/</span>
@@ -254,7 +257,7 @@ const pageGroup = computed(() => {
 
       <!-- 内容区：默认给 20px 内边距并整体滚动（未改造的页面沿用这个口径）；
            要做「通栏双栏」的页面在根节点加 .wb-bleed 抵消内边距、自己管内滚。 -->
-      <main class="flex-1 min-h-0 min-w-0 overflow-y-auto bg-page p-5">
+      <main class="flex-1 min-h-0 min-w-0 overflow-y-auto p-5">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
             <component :is="Component" />

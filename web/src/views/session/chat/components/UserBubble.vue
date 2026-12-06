@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import type { SessionEvent } from '@/types'
 import { attachmentsFromDetail } from '@/types'
-import { fmtTime } from '../utils/eventStyles'
 import { renderMd } from '@/utils/markdown'
 import ArtifactCard from './ArtifactCard.vue'
 
@@ -32,15 +31,21 @@ const displayMessage = computed(() => {
 </script>
 
 <template>
+  <!-- 用户消息（设计稿 B/C 屏）：右上角渐变胶囊 + 「我」圆头像。
+       设计稿不给时间戳——时间在这里不是用户关心的信息，且会让右侧一行挤成三段。
+
+       **首条用户消息不在列表里渲染**（= 会话 goal，已经在顶栏胶囊里常驻）。
+       由 MessageList 判定并跳过，否则同一句话会出现两次。 -->
   <div class="flex justify-end mb-4">
-    <div class="max-w-[75%] flex flex-col items-end gap-1">
-      <div class="text-xs text-ink-3 flex items-center gap-2">
-        <span class="tabular-nums">{{ fmtTime(event.timestamp) }}</span>
-        <span class="wb-badge wb-badge-primary">
-          <el-icon class="text-[10px]"><UserFilled /></el-icon> 你
-        </span>
+    <div class="max-w-[75%] flex flex-col items-end gap-1.5">
+      <div class="flex items-center gap-2">
+        <span v-if="displayMessage" class="wb-bubble-me" :title="displayMessage">{{ displayMessage }}</span>
+        <span class="wb-avatar-me" title="我">我</span>
       </div>
-      <div v-if="displayMessage" class="user-bubble rounded px-3.5 py-2 text-sm leading-relaxed markdown-body" v-html="renderMd(displayMessage)"></div>
+      <!-- 正文超长时在胶囊下方补完整正文（胶囊本身单行省略，长文本读不全） -->
+      <div v-if="displayMessage && displayMessage.length > 40"
+           class="max-w-full rounded-card px-3 py-2 text-[13.5px] leading-[1.65] markdown-body bg-sunken border border-line"
+           v-html="renderMd(displayMessage)"></div>
       <!-- 文件附件卡片（用户粘贴/上传）：预览/下载/在文件夹中显示复用 ArtifactCard -->
       <div v-if="attachments.length" class="w-full flex flex-col gap-1.5">
         <ArtifactCard v-for="(a, i) in attachments" :key="i" :artifact="a" :session-id="sessionId || ''" />
@@ -50,20 +55,5 @@ const displayMessage = computed(() => {
 </template>
 
 <style scoped>
-/* 用户气泡：强调色实底（与群聊「我的」气泡同一语言），链接用反白下划线 */
-.user-bubble {
-  background: var(--bma-primary);
-  color: #fff;
-}
 .markdown-body :deep(p) { margin: 0; }
-.markdown-body :deep(pre) {
-  background: rgba(255, 255, 255, .14);
-  padding: 8px;
-  border-radius: var(--bma-radius-sm);
-  margin-top: 4px;
-  overflow-x: auto;
-  color: #fff;
-}
-.markdown-body :deep(code) { font-family: var(--bma-font-mono); }
-.markdown-body :deep(a) { color: #fff; text-decoration: underline; }
 </style>

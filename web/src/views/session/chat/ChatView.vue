@@ -50,6 +50,7 @@ const emit = defineEmits<{
   /** 会话级热设置（档位/思考/信任/模型）切换成功，回写会话快照（防组件重挂弹回旧值） */
   'session-updated': [patch: { gear?: SessionGear; thinking?: SessionThinking; trust_mode?: TrustMode; model?: string }]
   refresh: []
+  'open-monitor': []
 }>()
 
 /** 运行中（发送区按钮切换为「停止」）：软停止倒计时窗口内不算运行中（按钮回「发送」=续跑）。 */
@@ -75,14 +76,28 @@ watch(() => props.sending, (value, previous) => {
 </script>
 
 <template>
+  <!-- 对话页按设计稿 B/C 屏：内容装在居中的「舞台」卡片里（728px 宽 + 左右渐变轨），
+       而不是铺满整个内容区——宽屏下文字不横跨 1400px。 -->
   <div class="flex-1 flex flex-col bg-page overflow-hidden min-w-0 min-h-0">
-    <ChatHeader :session="session" :agents="agents" :clarify-active="!!clarify" />
+    <ChatHeader :session="session" :agents="agents" :clarify-active="!!clarify"
+                @open-monitor="emit('open-monitor')" />
     <!-- 选中非 meta Agent：消息区+输入框换成该 Agent 的对话面板（多人对话 + 三态发送框） -->
     <AgentChatPanel v-if="agent" class="flex-1 min-h-0"
                     :session-id="session?.id || ''" :agent="agent" :agents="agents"
                     @refresh="emit('refresh')" />
     <template v-else>
-      <MessageList ref="messageListRef" :events="events" :verbose="false" :clarify="clarify" :agents="agents"
+      <!-- 舞台外层负责滚动，内层是 728px 卡片 -->
+      <div class="chat-stage-scroll flex-1 min-h-0 overflow-y-auto">
+        <div class="wb-stage h-full flex flex-col">
+          <!-- 舞台的四层装饰（设计稿：内部 36px 水平网格从上往下渐隐 + 四角括线 +
+               左右竖轨 + 中央光束）。全部 pointer-events:none，不影响交互。 -->
+          <span class="wb-stage-grid" />
+          <span class="wb-stage-corner wb-stage-corner-tl" />
+          <span class="wb-stage-corner wb-stage-corner-tr" />
+          <span class="wb-stage-corner wb-stage-corner-bl" />
+          <span class="wb-stage-corner wb-stage-corner-br" />
+          <span class="wb-stage-rail-right" />
+          <MessageList ref="messageListRef" :events="events" :verbose="false" :clarify="clarify" :agents="agents"
                    :clarify-ack="clarifyAck" :clarify-drafts="clarifyDrafts"
                    :session-id="session?.id || ''"
                    :first-goal="session?.goal || ''"
@@ -91,10 +106,12 @@ watch(() => props.sending, (value, previous) => {
                    :prior-replies="priorReplies" :mails="mails"
                    @submit-clarify="emit('clarify-submitted')"
                    @update-clarify-drafts="(d: string[]) => emit('update-clarify-drafts', d)" />
-      <!-- 常驻最新状态行（T10）：运行中展示最近事件的人话短语 -->
-      <div v-if="showStatusLine"
-           class="px-6 py-1 text-xs text-ink-3 border-t border-line bg-card truncate shrink-0">
-        {{ latestStatus }}
+          <!-- 常驻最新状态行（T10）：运行中展示最近事件的人话短语 -->
+          <div v-if="showStatusLine"
+               class="px-5 py-1 text-xs text-ink-3 border-t border-line truncate shrink-0">
+            {{ latestStatus }}
+          </div>
+        </div>
       </div>
       <ChatInput :loading="sending"
                  :session="session"

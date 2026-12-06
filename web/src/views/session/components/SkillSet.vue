@@ -58,7 +58,7 @@
             <div class="text-xs text-ink-2 mb-4">Cost: {{ skill.cost }}</div>
 
             <div class="mt-auto">
-              <el-button type="primary" size="small" class="w-full !bg-primary-soft !text-primary !border-primary hover:!bg-primary hover:!text-white transition-colors">
+              <el-button type="primary" size="small" class="w-full !bg-primary-soft !text-primary !border-primary hover:!bg-primary hover:!text-on-primary transition-colors">
                 <el-icon class="mr-1"><Plus /></el-icon> 装配
               </el-button>
             </div>

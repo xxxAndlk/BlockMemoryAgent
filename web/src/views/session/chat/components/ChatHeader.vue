@@ -13,6 +13,19 @@ const props = defineProps<{
   clarifyActive?: boolean
 }>()
 
+const emit = defineEmits<{ (e: 'open-monitor'): void }>()
+
+// 设计稿 B/C 屏顶栏（y=0..60）只有左右两端的东西：
+//   左：路由头像 + 「路由」标签（跟在第一条消息上方，不在这里）
+//   右：需求胶囊（渐变底）+ 时间 + 「我」头像
+// **没有**大标题、没有状态 tag、没有「对话/监控」按钮。
+//
+// 这里保留一个极简的顶栏：左侧只放会话状态（失败/运行中）这一个必要信号，
+// 右侧是需求胶囊 + 「我」。其余（验收控制、Agent 链、指令徽标、软停止倒计时）
+// 收进右侧「⋯」菜单——它们是真功能，但不能按设计稿之前的密度堆在顶栏上。
+//
+// 2026-12-06 用户要求「全部复刻设计稿」，所以默认折叠；需要时点开。
+
 /** 用户主动"终止"的会话：后端落 error 态 + Result="cancelled by user"（见 service_react.cancel），
  *  但这是预期内的中止，不该和真失败共用红色"失败"——单列"已终止"。 */
 const userCancelled = computed(
@@ -32,6 +45,27 @@ const statusColor = computed(() => {
     default: return 'text-ink-2'
   }
 })
+
+const statusLabel = computed(() => {
+  if (!props.session) return '未连接'
+  if (userCancelled.value) return '已终止'
+  if (props.session.destroy_at) return '停止中'
+  switch (props.session.status) {
+    case 'running': return '运行中'
+    case 'completed': return '已完成'
+    case 'error': return '失败'
+    case 'paused_on_child': return '子 Agent 暂停'
+    // awaiting_clarify 双语义：有真实提问=待澄清；无（用户停止后的停放态）=已停止。
+    case 'awaiting_clarify': return props.clarifyActive ? '待澄清' : '已停止'
+    case 'awaiting_child': return '挂起等待子 Agent'
+    default: return props.session.status
+  }
+})
+
+/** 只在"值得说"的状态下显示徽标：已完成/运行中是常态，不必占位。 */
+const statusWorthShowing = computed(() =>
+  !!props.session && (props.session.status === 'error' || props.session.destroy_at || props.session.status === 'awaiting_clarify'),
+)
 
 // ---------------------------------------------------------------------------
 // 验收控制面（2026-11-24 WP0 §9.4）：跳过/恢复必须有一等 UI 入口，不能只能靠
@@ -86,22 +120,6 @@ async function toggleAcceptance() {
   }
 }
 
-const statusLabel = computed(() => {
-  if (!props.session) return '未连接'
-  if (userCancelled.value) return '已终止'
-  if (props.session.destroy_at) return '停止中'
-  switch (props.session.status) {
-    case 'running': return '运行中'
-    case 'completed': return '已完成'
-    case 'error': return '失败'
-    case 'paused_on_child': return '子 Agent 暂停'
-    // awaiting_clarify 双语义：有真实提问=待澄清；无（用户停止后的停放态）=已停止。
-    case 'awaiting_clarify': return props.clarifyActive ? '待澄清' : '已停止'
-    case 'awaiting_child': return '挂起等待子 Agent'
-    default: return props.session.status
-  }
-})
-
 // 销毁倒计时（任务 21 遗留同步）：软停止后 destroy_at 非空，
 // 每秒刷新"销毁 MM:SS"；续跑/到期后后端清空字段，倒计时消失。
 const nowTs = ref(Date.now())
@@ -148,9 +166,6 @@ const aliveCount = computed(
 const route = useRoute()
 const router = useRouter()
 const selectedId = computed(() => (route.query.agent as string) || '')
-const selectedAgent = computed(
-  () => chain.value.find((a) => a.inst_id === selectedId.value) || null,
-)
 const showAgentEntry = computed(() => aliveCount.value > 0 || !!selectedId.value)
 const agentListVisible = ref(false)
 
@@ -257,43 +272,66 @@ const directiveBadgeTitle = computed(() => {
   if (pendingReminders.value.length) t += `\n待触发回查 ${pendingReminders.value.length} 条`
   return t
 })
+
+/** 「⋯」菜单的展开态：验收控制、指令徽标、Agent 链都收在这里。 */
+const moreOpen = ref(false)
+// 「⋯」恒显示：监控面板入口在里面（设计稿的顶栏没有位置放它）。
+const hasMore = computed(() => true)
 </script>
 
 <template>
-  <!-- 单行布局：操作区 + 存活 Agent 列表弹窗入口（链条不再独立占行） -->
-  <div class="border-b border-line bg-card px-6 py-2 shrink-0">
-    <div class="flex items-center gap-2 min-w-0 flex-wrap">
-      <el-icon class="text-primary"><ChatLineRound /></el-icon>
-      <span class="font-semibold text-ink truncate" :title="session?.goal || ''">
-        {{ session?.title || session?.goal || '尚未选择会话' }}
-      </span>
-      <el-tag size="small" effect="plain"
-              class="!bg-transparent !border-line scale-90 shrink-0"
-              :class="statusColor">{{ statusLabel }}</el-tag>
-      <!-- 会话指令徽标：goal/loop 运行中展示进度，终态展示结果（stopped 不显示） -->
-      <el-tag v-if="directiveBadge" size="small" effect="plain" :type="directiveBadge.type"
-              class="!bg-transparent !border-line scale-90 shrink-0"
-              :title="directiveBadgeTitle">{{ directiveBadge.text }}</el-tag>
-      <span v-if="destroyCountdown" class="text-xs text-warning font-mono shrink-0 animate-pulse">
-        {{ destroyCountdown }}
-      </span>
-      <!-- 验收控制徽标（2026-11-24 WP0）：skip/运行中/已关闭，点击切换（skip ↔ resume）。 -->
-      <el-tag v-if="acceptanceBadge" size="small" effect="plain" :type="acceptanceBadge.type"
-              class="!bg-transparent !border-line scale-90 shrink-0 cursor-pointer"
-              :title="acceptanceBadge.title" @click="toggleAcceptance">{{ acceptanceBadge.text }}</el-tag>
-      <!-- 存活 Agent 列表入口（替代原顶部链条：只展示活着的，点开弹窗选择查看） -->
-      <el-popover v-if="showAgentEntry" v-model:visible="agentListVisible"
-                  placement="bottom-start" :width="320" trigger="click">
-        <template #reference>
-          <el-button size="small"
-                     class="!bg-transparent !border-line !text-ink-2 hover:!text-primary shrink-0"
-                     :class="selectedAgent ? '!text-primary !border-primary' : ''">
-            <el-icon class="mr-1"><Connection /></el-icon>
-            <span class="max-w-40 truncate">{{ selectedAgent ? selectedAgent.name : `Agent · ${aliveCount}` }}</span>
-          </el-button>
-        </template>
-        <div class="text-xs">
-          <div class="px-1 pb-1 text-ink-3">存活 Agent（{{ aliveCount }}）</div>
+  <!-- 设计稿 B/C 屏的顶栏（高 48，与侧栏品牌行对齐）：
+       左「路由」，右「需求胶囊 + 我」。
+       标题、状态 tag、Agent 链全部收进右侧「⋯」——默认只留设计稿有的东西。 -->
+  <div class="h-header shrink-0 flex items-center gap-3 px-5 border-b border-line bg-card">
+    <!-- 左：路由标识（与消息区的路由头像同一视觉语言） -->
+    <span class="wb-avatar-router !w-6 !h-6">
+      <el-icon class="text-xs"><Compass /></el-icon>
+    </span>
+    <span class="text-[13px] font-semibold text-ink">路由</span>
+
+    <!-- 状态徽标：只在异常/待澄清时出现（正常态不占位） -->
+    <el-tag v-if="statusWorthShowing" size="small" effect="plain"
+            class="!bg-transparent !border-line scale-90 shrink-0"
+            :class="statusColor">{{ statusLabel }}</el-tag>
+
+    <div class="flex-1" />
+
+    <!-- 右：需求胶囊（设计稿 x=903 y=24 w=209 h=30 渐变底）+ 时间 + 「我」头像 -->
+    <span v-if="session?.goal" class="wb-bubble-me hidden sm:inline-flex" :title="session.goal">
+      {{ session.title || session.goal }}
+    </span>
+    <span class="wb-avatar-me" title="我">我</span>
+
+    <!-- 「⋯」：验收控制 / 指令徽标 / Agent 链 / 软停止倒计时 -->
+    <el-popover v-if="hasMore" v-model:visible="moreOpen" placement="bottom-end" :width="300" trigger="click">
+      <template #reference>
+        <button type="button" class="wb-icon-btn shrink-0" title="更多">
+          <el-icon class="text-sm"><MoreFilled /></el-icon>
+        </button>
+      </template>
+      <div class="flex flex-col gap-2 text-xs">
+        <button type="button"
+                class="w-full flex items-center justify-between rounded px-2 py-1.5 text-left hover:bg-page"
+                @click="emit('open-monitor')">
+          <span class="text-ink-2">监控面板</span>
+          <span class="text-ink-3">事件流与日志 ›</span>
+        </button>
+        <div v-if="destroyCountdown" class="text-warning font-mono">{{ destroyCountdown }}</div>
+        <button v-if="directiveBadge" type="button"
+                class="w-full flex items-center justify-between rounded px-2 py-1.5 text-left hover:bg-page"
+                :title="directiveBadgeTitle">
+          <span class="text-ink-2">会话指令</span>
+          <span :class="statusColor">{{ directiveBadge.text }}</span>
+        </button>
+        <button v-if="acceptanceBadge" type="button"
+                class="w-full flex items-center justify-between rounded px-2 py-1.5 text-left hover:bg-page"
+                :title="acceptanceBadge.title" :disabled="acceptanceBusy" @click="toggleAcceptance">
+          <span class="text-ink-2">验收</span>
+          <span class="text-ink">{{ acceptanceBadge.text }}</span>
+        </button>
+        <div v-if="showAgentEntry">
+          <div class="px-2 pb-1 text-[11px] text-ink-3">存活 Agent（{{ aliveCount }}）</div>
           <div class="max-h-72 overflow-y-auto">
             <button v-for="a in aliveChain" :key="a.inst_id"
                     class="w-full flex items-center gap-1.5 rounded px-2 py-1.5 text-left transition-colors hover:bg-page"
@@ -309,9 +347,7 @@ const directiveBadgeTitle = computed(() => {
             </button>
           </div>
         </div>
-      </el-popover>
-      <!-- 停止统一走发送区按钮（运行中→红色「停止」；待澄清→发送区小「停止」逃生口）。
-           此处不再放任何停止/中断/终止按钮（2026-10-16 统一停止交互）。 -->
-    </div>
+      </div>
+    </el-popover>
   </div>
 </template>

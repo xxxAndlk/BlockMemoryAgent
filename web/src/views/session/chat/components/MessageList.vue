@@ -86,17 +86,21 @@ defineExpose({ scrollToBottom })
 </script>
 
 <template>
+  <!-- 消息区内边距对齐设计稿 B 屏：内容左边界 x=560（舞台左沿 472 + 88），
+       所以卡片内左右各 20px；首条消息距顶 90-12=78 中的一部分由这里给。 -->
   <div ref="containerRef"
-       class="chat-scroll flex-1 overflow-y-auto px-6 py-4 min-h-0"
+       class="chat-scroll flex-1 overflow-y-auto px-5 py-4 min-h-0"
        @scroll="onScroll">
     <div v-if="events.length === 0" ref="contentRef"
-         class="h-full flex flex-col items-center justify-center text-ink-2 text-sm gap-3">
-      <el-icon class="text-5xl text-ink-3"><ChatLineRound /></el-icon>
-      <div>选择一个会话开始查看，或在下方输入框直接下达新命令。</div>
+         class="h-full flex flex-col items-center justify-center text-ink-2 text-[13.5px] gap-3">
+      <el-icon class="text-4xl text-ink-3"><ChatLineRound /></el-icon>
+      <div>说点什么，我来安排。</div>
     </div>
     <div v-else ref="contentRef">
       <div v-for="(turn, ti) in turns" :key="turn.id">
-        <UserBubble v-if="turn.userMessage" :event="turn.userMessage" :session-id="sessionId" />
+        <!-- 首条用户消息 = 会话 goal，已常驻在顶栏胶囊里（设计稿 B/C 屏就是这个形态），
+             列表里再渲染一遍就是同一句话出现两次。ti===0 跳过。 -->
+        <UserBubble v-if="turn.userMessage && ti > 0" :event="turn.userMessage" :session-id="sessionId" />
         <AssistantTurn :turn="turn" :verbose="verbose" :clarify="clarify"
                        :clarify-drafts="clarifyDrafts" :session-id="sessionId" :agents="agents"
                        :mail-self-id="sessionId"

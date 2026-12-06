@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listPlugins, enablePlugin, disablePlugin, reloadPlugins,
@@ -7,6 +8,7 @@ import {
   type PluginInfo, type DockerReport,
 } from '@/api/plugins'
 
+const router = useRouter()
 const plugins = ref<PluginInfo[]>([])
 const loading = ref(false)
 const mutating = ref<string | null>(null)
@@ -209,6 +211,11 @@ async function handleStartDocker() {
         <p class="text-xs text-ink-2 mt-1">热插拔 MCP / bundle 插件；启用/停用下一轮对话生效，无需重启服务。</p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
+        <!-- 外部 Agent 配置面（2026-12-06 从侧栏移入）：它与插件同属"给 Agent 装能力"，
+             低频配置，单独占一个侧栏项会把 900px 屏撑出滚动条。 -->
+        <el-button plain class="!bg-transparent !border-line !text-ink" @click="router.push('/external-agents')">
+          <el-icon class="mr-1"><Promotion /></el-icon> 外部 Agent
+        </el-button>
         <el-button plain class="!bg-transparent !border-line !text-ink" :loading="cleaning" @click="handleCleanup">
           <el-icon class="mr-1"><Delete /></el-icon> 清理 Docker 残留
         </el-button>
