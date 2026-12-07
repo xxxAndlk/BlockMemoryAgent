@@ -161,6 +161,15 @@ Key rules: `pkg/*` must not import `internal/*`; infrastructure must not import 
 - **前端「还在跑」的默认分支必须有退出条件**：`RouterTurn.vue` 的 `failed`（会话 `error` 且本轮无 `router_reply`/`ticket_result`/`clarify`）**必须排在 `inFlight` 之前**——失败的任务一定有过 `tool_call`，否则 `inFlight` 恒 true、失败卡永不显示，用户看到的就是「正在安排…」永不结束。路由页另有 5s 状态兜底轮询（SSE 被强退时可能不带 `finalStatus`）。
 - 相关测试：`TestAssignTicket_PreflightDoesNotDirtyTicket`、`TestDispatchFailResult_UnknownRoleIsNotRetryable`；逐项复盘见 `doc/变更.md` 2026-12-07（五）。
 
+## 异步回执与能力缺口（2026-12-07，`eb1120c` / `d0c1173`）
+
+- **回执的判据是「该告诉谁」，不是「有没有群」**：`Executor.noticeFor` 曾要求 `tk.GroupID != ""`，而单 Worker 任务不建群 → 完成回执**从未送达路由**，页面永远停在「已派 X 了，它正在做」。现在只要 `tk.SessionID` 非空就投，群只是回执的一种场景。
+- **投递 ≠ 有人处理**：回执写进会话只是「躺在那里的事实」，路由那一轮早已 `completed`，没人读也不会说话。`bootstrap/superagent_wire.go` 的 `Outbox.Deliver` 包装里 `svc.WakeSuspended` 唤醒（它只翻 `AwaitingChild` 与 `Completed&&isRouterSession`，对 `running`/`awaiting_clarify` 返回 false，不打断在跑的一轮）。
+- **能力缺口必须往上送，不能由 Worker 自己下结论**：`send_message` 是 Worker 的必备工具（`defaultTools` + `create_worker` 强制注入 `ensureTool`）；碰到了就 `escalate` 给 `bot_router`，路由按缺口分流（调教 / 换人或造人 / 问用户 / 告知代价）。涉及用户自身信息或取舍的才 `ask_user`，纯执行策略的自己定。
+- **`completed` 会话要可恢复**：设计稿 C 屏的完成轮里有报告卡 + 验收按钮，`restoreSession` 若把 completed 排除，刷新一下刚交付的成果就消失，那张单永远进不了验收流程。
+- **卡片是摘要不是搬运**：`reportBody` 剥结论行/元信息行/代码围栏/节标题，再剥行内 Markdown，封顶 4 行 × 70 字；`reportBrief` 出口同样过 `stripInlineMarkdown`（气泡是纯文本）。
+- 路由提示词【输出】是**硬要求**：派完当轮就 `report_to_user` 说「派给『X』了，它正在做」，不能等回执。
+
 ## Agent 编排页
 
 会话页第三个主视图 `?view=orch`（选中态 `?agent=<inst_id>`，可分享/刷新恢复）：左树图（自绘 SVG tidy 布局，零图库）+ 右单 Agent 对话面板。设计/计划：`docs/superpowers/specs/2026-09-11-agent-orch-board-design.md` + `docs/superpowers/plans/2026-09-11-agent-orch-board.md`。
