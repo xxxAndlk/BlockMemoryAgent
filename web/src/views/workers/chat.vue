@@ -330,7 +330,10 @@ onMounted(async () => {
 
             <!-- 我（右侧） -->
             <div v-if="m.role === 'user'" data-msg class="flex items-start gap-2.5 justify-end my-2.5">
-              <div class="wb-bubble wb-bubble-me max-w-[76%]">
+              <!-- 只用 .wb-bubble-me：叠上 .wb-bubble 会同时拿到 inline-block
+                   与 inline-flex 两种 display，且 wb-bubble 的 padding 与 me 版的
+                   水平 padding 打架（2026-12-07）。 -->
+              <div class="wb-bubble-me !max-w-full">
                 <div class="whitespace-pre-wrap break-words text-sm">{{ displayContent(m) }}</div>
               </div>
               <div class="wb-avatar-me shrink-0">我</div>

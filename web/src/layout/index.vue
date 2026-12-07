@@ -8,6 +8,18 @@ import { getStatus } from '@/api/health'
 import { useTheme } from '@/composables/useTheme'
 
 const route = useRoute()
+
+/** 全屏页：根节点带 .wb-bleed 的那几个（会话 / 花名册 / 工单 / 群聊 / Worker 对话 / 工作目录）。
+ *
+ * 这类页面自己内部有 `flex-1 overflow-y-auto` 的滚动区，外层 <main> 不能再滚，
+ * 也不能给内边距——否则两层滚动并存，内层算不出可用高度（实测气泡跑到 top:-1309），
+ * 顶部内容会被头部遮住（2026-12-07 用户截图）。
+ *
+ * 用路径判断而不是 route.meta：meta 自定义字段需要扩展 RouteMeta 类型，
+ * 这点收益不值得为此加一份类型声明。 */
+const bleedPage = computed(() =>
+  /^\/(session|bots|tickets|groups|projects|workers\/chat)/.test(route.path),
+)
 const { theme, toggleTheme } = useTheme()
 
 const soulName = ref('default')
@@ -256,8 +268,17 @@ const pageGroup = computed(() => {
       </header>
 
       <!-- 内容区：默认给 20px 内边距并整体滚动（未改造的页面沿用这个口径）；
-           要做「通栏双栏」的页面在根节点加 .wb-bleed 抵消内边距、自己管内滚。 -->
-      <main class="flex-1 min-h-0 min-w-0 overflow-y-auto p-5">
+           要做「通栏双栏」的页面在根节点加 .wb-bleed 抵消内边距、自己管内滚。
+
+           全屏页（bleedPage）**外层不许滚**：.wb-bleed 用负 margin 抵消 p-5，
+           它是 `height: calc(100% + 40px)`，若 main 仍可滚，就同时存在两层滚动，
+           内层那个 `flex-1 overflow-y-auto` 会算出 clientHeight≈scrollHeight（滚不动），
+           而内容早就溢出到容器上方了——2026-12-07 用户截图里顶部消息被头部切掉，
+           就是这个。全屏页自己管内滚，外层只负责给高度。 -->
+      <main
+        class="flex-1 min-h-0 min-w-0"
+        :class="bleedPage ? 'overflow-hidden' : 'overflow-y-auto p-5'"
+      >
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
             <component :is="Component" />

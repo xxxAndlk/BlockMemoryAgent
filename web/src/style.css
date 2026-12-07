@@ -694,21 +694,30 @@ pre {
   }
 
   /* 用户胶囊（设计稿 B 屏顶栏 x=903 y=24 w=209 h=30）：
-     渐变底 + 白字 + 外层两层光晕（rx13 0.035 / rx10 0.06）。 */
+     渐变底 + 白字 + 外层两层光晕（rx13 0.035 / rx10 0.06）。
+
+     **高度必须随内容自适应（2026-12-07 修）**：设计稿画的是「统计 plato 是谁」
+     这种短标签，固定 height:30px + nowrap + overflow:hidden 对短句没问题；
+     但聊天流的第一条是 Worker 收到的**任务书**（实测 120+ 字，必然换行），
+     固定高度 + 裁切会把文字挤出气泡外——截图里那团紫色块就是这么来的。
+     改成 min-height：单行仍是 30px（4+22.3+4≈30），多行自然拔高。 */
   .wb-bubble-me {
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
+    /* 不用 inline-flex + align-items:center：多行内容时子元素会被居中并
+       可能被压扁（实测内层 div 的高度不参与父级计算）→ 文字溢出气泡。
+       inline-block + 垂直 padding 让高度自然由内容决定。 */
     max-width: 420px;
-    height: 30px;
-    padding: 0 12px;
+    padding: 4px 12px;
     border-radius: var(--bma-radius);
     background: var(--bma-grad-btn);
     color: var(--bma-on-primary);
     font-size: 13.5px;
+    line-height: 1.65;
+    vertical-align: middle;
     box-shadow: 0 0 0 2px var(--bma-glow-2), 0 0 0 4px var(--bma-glow-1);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    /* 不再 nowrap / 裁切：任务书要看全，截断反而丢信息 */
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* 任务行（设计稿 B 屏 y=152）：圆点 + 名称 + 右侧状态 */
@@ -1083,9 +1092,12 @@ pre {
   }
 
   /* ---- 出血：抵消外壳 main 的 20px 内边距，供「通栏双栏」页面自己管内滚 ---- */
+  /* 全屏页根节点：自己管内滚，不要再靠负 margin 抵内边距。
+     外层 <main> 由 layout/index.vue 的 bleedPage 判断去掉 p-5 与滚动
+     （两层滚动并存时内层算不出可用高度，顶部内容会被头部遮住）。 */
   .wb-bleed {
-    height: calc(100% + 40px);
-    margin: -20px;
+    height: 100%;
+    min-height: 0;
   }
 
   /* ---- 章节：详情页里的小标题 + 内容 ---- */

@@ -21,13 +21,13 @@ const routes: Array<RouteRecordRaw> = [
         path: 'session',
         name: 'Session',
         component: () => import('@/views/session/index.vue'),
-        meta: { title: '会话', icon: 'ChatDotRound' }
+        meta: { title: '会话', icon: 'ChatDotRound', bleed: true }
       },
       {
         path: 'projects',
         name: 'Projects',
         component: () => import('@/views/projects/index.vue'),
-        meta: { title: '工作目录', icon: 'FolderOpened' }
+        meta: { title: '工作目录', icon: 'FolderOpened', bleed: true }
       },
       // SuperAgent / Bot 模式（2026-12-04，批次 C）：群 / 花名册 / 工单。
       // 群聊页（微信群式）：/groups 未选中、/groups/:id 选中，同一页面；选中态可分享/刷新恢复。
@@ -51,7 +51,7 @@ const routes: Array<RouteRecordRaw> = [
         path: 'groups',
         name: 'Groups',
         component: () => import('@/views/groups/index.vue'),
-        meta: { title: '群聊', icon: 'ChatDotRound' }
+        meta: { title: '群聊', icon: 'ChatDotRound', bleed: true }
       },
       {
         path: 'groups/:id',
@@ -63,7 +63,7 @@ const routes: Array<RouteRecordRaw> = [
         path: 'bots',
         name: 'Bots',
         component: () => import('@/views/bots/index.vue'),
-        meta: { title: '花名册', icon: 'Avatar' }
+        meta: { title: '花名册', icon: 'Avatar', bleed: true }
       },
       {
         // Worker 对话页（2026-12-07）：用户「进单个 Bot 就像正常对话」的落点。
@@ -73,7 +73,7 @@ const routes: Array<RouteRecordRaw> = [
         path: 'workers/chat',
         name: 'WorkerChat',
         component: () => import('@/views/workers/chat.vue'),
-        meta: { title: 'Worker', icon: 'Avatar' }
+        meta: { title: 'Worker', icon: 'Avatar', bleed: true }
       },
       {
         // Worker 详情（S2，2026-12-06）：报告卡的「前往详细报告 ›」落点。
@@ -87,7 +87,7 @@ const routes: Array<RouteRecordRaw> = [
         path: 'tickets',
         name: 'Tickets',
         component: () => import('@/views/tickets/index.vue'),
-        meta: { title: '工单', icon: 'Tickets' }
+        meta: { title: '工单', icon: 'Tickets', bleed: true }
       },
       {
         path: 'skills',
