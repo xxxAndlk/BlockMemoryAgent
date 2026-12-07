@@ -64,6 +64,44 @@ const sessionInterrupted = ref(false)
 
 let closeStream: (() => void) | null = null
 
+/**
+ * 状态兜底轮询（2026-12-07）。
+ *
+ * 事故：任务被 loop guard 强退成 error，但 SSE 那条连接已经关了、也没带回
+ * finalStatus，前端 sessionStatus 一直停在 running → 页面永远显示「正在安排…」，
+ * 十几分钟不动，用户以为卡死。
+ *
+ * 这里在「本地认为还在跑」时每 5 秒核一次真实状态。拿到终态就更新并停表。
+ * 不是替代 SSE：SSE 正常时它只是冗余确认（一次轻量 GET）。
+ */
+let statusTimer: ReturnType<typeof setInterval> | null = null
+function startStatusPoll(sessionId: string) {
+  stopStatusPoll()
+  statusTimer = setInterval(async () => {
+    if (!running.value || !sessionId) { stopStatusPoll(); return }
+    try {
+      const sess = await getSession(sessionId)
+      const st = sess.status || ''
+      if (st && st !== sessionStatus.value) {
+        sessionStatus.value = st
+        // 终态：顺带把事件补齐（失败退出的事件只在底账里，内存可能不全）
+        if (!running.value) {
+          stopStatusPoll()
+          try {
+            const bak = await listSessionEvents(sessionId)
+            if (bak.events.length > events.value.length) {
+              events.value = bak.events.map(toSessionEvent)
+            }
+          } catch { /* 底账不可达就保持现有事件 */ }
+        }
+      }
+    } catch { /* 查询失败：下个周期再试 */ }
+  }, 5000)
+}
+function stopStatusPoll() {
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null }
+}
+
 /** 按 type=user_message 切分轮次（与对话页 groupEventsToTurns 同一口径：
  *  一条用户消息开启一轮，直到下一条用户消息）。 */
 interface RawTurn {
@@ -104,6 +142,7 @@ const canSubmit = computed(() => text.value.trim() !== '' && !submitting.value)
 /** 接上某个会话的事件流（工作态用；空闲态不需要）。 */
 function attachStream(sessionId: string) {
   closeStream?.()
+  startStatusPoll(sessionId)
   closeStream = streamSession(
     sessionId,
     (ev: SessionEvent) => {
@@ -221,13 +260,20 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 /** 从一堆会话里挑最该被看见的那个：running > awaiting_child > awaiting_clarify。
- *  正在干活的最该被看见；只是"可能在等答"的排后面。 */
-function pickFreshest(list: { id: string; kind?: string; status?: string }[]): string {
+ *  正在干活的最该被看见；只是"可能在等答"的排后面。
+ *
+ *  fallbackError=true 时（全部会话都已收口/失败、找不到活跃的）：
+ *  改为挑最近的 error 会话。理由：用户上一轮就是跑失败了，刷新回来
+ *  直接给一个空白页像“我的东西没了”；接上那个失败会话、把失败原因
+ *  和过程展示出来，他才知道发生了什么、该怎么重来。 */
+function pickFreshest(list: { id: string; kind?: string; status?: string }[], fallbackError = false): string {
   const rank: Record<string, number> = { running: 0, awaiting_child: 1, awaiting_clarify: 2 }
   const cand = list
     .filter((s) => (s.kind || '') === 'router_home' && rank[s.status || ''] !== undefined)
     .sort((a, b) => (rank[a.status || ''] ?? 9) - (rank[b.status || ''] ?? 9))[0]
-  return cand?.id || ''
+  if (cand) return cand.id
+  if (!fallbackError) return ''
+  return list.find((s) => (s.kind || '') === 'router_home' && s.status === 'error')?.id || ''
 }
 
 /** 接上一个会话：拉全量 + 底账兜底 + 挂事件流。返回是否成功。 */
@@ -297,12 +343,12 @@ onMounted(async () => {
   // 找一个最近仍在跑的 router_home 会话接上。不这么做的话，用户"发了任务
   // 但页面什么都没"就无解了——他得自己去历史页翻。
   try {
-    const freshest = pickFreshest(await listSessions(20))
+    const freshest = pickFreshest(await listSessions(20), true)
     if (freshest) await restoreSession(freshest)
   } catch { /* 列表不可达：保持空闲态 */ }
 })
 
-onUnmounted(() => { closeStream?.() })
+onUnmounted(() => { closeStream?.(); stopStatusPoll() })
 </script>
 
 <template>
@@ -363,6 +409,7 @@ onUnmounted(() => { closeStream?.() })
 
           <RouterTurn v-for="t in visibleTurns" :key="t.startIndex" :turn="t.events" :start-index="t.startIndex" :session-id="activeSessionId"
                       :interrupted="sessionInterrupted"
+                      :session-status="sessionStatus"
                       @open-session="openFull" @clarify-sent="onClarifySent" />
 
           <!-- 流式中的临时行（回执还没落库时让用户看见在动） -->

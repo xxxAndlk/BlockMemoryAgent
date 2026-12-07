@@ -23,6 +23,11 @@ const props = defineProps<{
   sessionId?: string
   /** 会话因进程重启中断：提问通道已失效，问答卡改成只读提示。 */
   interrupted?: boolean
+  /** 会话当前状态（running / awaiting_clarify / error / completed…）。
+   *  失败退出时事件流里没有任何「回执」类事件，只靠事件判断会让页面永远停在
+   *  「正在安排…」（2026-12-07 用户实证：排了十几分钟一直是这句话，其实任务
+   *  早在 loop guard 那里被强退成 error 了）。 */
+  sessionStatus?: string
 }>()
 
 const emit = defineEmits<{
@@ -59,6 +64,41 @@ const report = computed<TicketReport | null>(() => {
 
 /** 仍在处理的迹象：有 assistant_text / tool_call 但还没有回执。 */
 const inFlight = computed(() => !report.value && props.turn.some((e) => e.kind === 'tool_call' || e.kind === 'assistant_text'))
+
+/**
+ * 这一轮已经失败退出了（2026-12-07 修）。
+ *
+ * 失败退出时事件流里**一条回执类事件都没有**（没有 router_reply / ticket_result /
+ * clarify），于是 `report` 和 `clarifyQuestion` 都是空，模板落到「正在安排…」。
+ * 用户看到的就是"排了十几分钟还是这句话"——其实任务早已被 loop guard 强退。
+ *
+ * 判据：会话状态是 error / failed / cancelled，且这一轮没有回执。
+ * 错误正文从最后一条带 tool_error 或 system 的事件里取（loop guard 会把
+ * 「已连续 N 次被校验拒绝…」写在那儿）。
+ */
+const failed = computed(() => {
+  if (report.value || clarifyQuestion.value) return false
+  const st = (props.sessionStatus || '').toLowerCase()
+  if (!['error', 'failed', 'cancelled', 'aborted'].includes(st)) return false
+  return true
+})
+
+/** 失败原因（尽量摘出可读的那句）。 */
+const failReason = computed(() => {
+  for (let i = props.turn.length - 1; i >= 0; i--) {
+    const ev = props.turn[i]
+    const text = [ev.tool_error, ev.message].filter(Boolean).join(' ').trim()
+    if (!text) continue
+    // loop guard 的文案很长（带"原始校验错误"），只取第一句作为标题
+    let firstLine = text.split(/\r?\n/)[0]
+    // 剥掉内部错误前缀：`loop guard: force exit:` 是代码里的哨兵错误，
+    // 不该出现在给用户看的句子里（用户看到英文会以为系统坏了）。
+    .replace(/^loop guard:\s*force exit[:：]\s*/i, '')
+    firstLine = firstLine.trim()
+    if (firstLine.length > 4) return firstLine
+  }
+  return '任务中断了，没有留下原因'
+})
 
 /**
  * 等用户回答的提问（2026-12-07 修）：
@@ -210,6 +250,23 @@ const toneClass = computed(() => {
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- 失败退出：不要留一个永远转的「正在安排…」。
+             必须排在 inFlight 之前——失败的任务一定有过 tool_call，
+             否则 inFlight 恒为 true，这张卡永远看不到（2026-12-07）。 -->
+        <div v-else-if="failed" class="rounded-btn border border-danger/30 bg-danger/5 px-3 py-2.5">
+          <div class="text-[13px] text-danger leading-[1.6] break-words">{{ failReason }}</div>
+          <div class="text-[11.5px] text-ink-3 mt-1.5">
+            这一轮已经中断。可以直接在下面重新说一遍需求——不用重复描述，路由会重新安排。
+          </div>
+          <button
+            type="button"
+            class="text-[11.5px] text-primary hover:underline mt-1.5"
+            @click="emit('open-session', startIndex || 0)"
+          >
+            看完整过程与监控 ›
+          </button>
         </div>
 
         <!-- 没回执也没提问：还在跑（显示最后一句中间正文，让用户看见它在动） -->

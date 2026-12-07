@@ -54,6 +54,16 @@ type TicketToolDeps struct {
 	// AnswerWorker 把用户答复真投给正在等答复的 Worker（answer_ticket 用）。
 	// 只改状态不投递 = Worker 永远收不到答案；nil 时工具明确报错而不是假装成功。
 	AnswerWorker func(ctx context.Context, tk *store.TicketRow, answer string) error
+	// BotDispatchable 预检：这个 Bot 现在真的能派工吗（运行时角色存在）。
+	//
+	// 2026-12-07 修：assign_ticket 以前先把工单推到 assigned 再去派发，派发失败时
+	// 工单已被“认领”过、又被 finisher 打回 failed——一次“Bot 缺少运行时角色”的
+	// 永久性错误就这样污染了整个工单状态，模型只能 reroll→assign→再失败，5 次后
+	// 被 loop guard 终止（用户看到的就是“排了十几分钟最后还是正在安排…”）。
+	//
+	// 有了这个预检，只能在“还没改任何状态”时就拒掉，工单留在 ready，
+	// 模型换一个 Bot 重试即可。nil = 跳过预检（单测/老路径）。
+	BotDispatchable func(ctx context.Context, botID string) (reason string, ok bool)
 }
 
 // NewTicketToolDeps 组装依赖。
@@ -250,6 +260,19 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	// 这里直接回“它是什么状态、下一步只能做什么”，模型不用猜。
 	if msg, ok := assignBlockedReason(ticket.Status(row.Status)); ok {
 		return rejectResult(t.Name(), msg)
+	}
+	// 预检：这个 Bot 真能派工吗。**必须放在任何状态写入之前**——
+	// 否则一次永久性失败（角色缺失）会把工单从 ready 推到 assigned→failed，
+	// 模型从此只能 reroll 重来（2026-12-07 实测就是这样转死的）。
+	//
+	// 这里的拒绝用 **execution_failed** 而不是 validation_rejected：
+	// “这个 Bot 跑不了”靠改参数永远修不好，也不该计入连续校验拒绝计数——
+	// 否则模型每试一个 Bot 就累一次，5 次后 loop guard 直接强退整个任务
+	// （2026-12-07 二次事故：预检本身工作正常，但把任务一步步数死了）。
+	if t.deps.BotDispatchable != nil {
+		if reason, ok := t.deps.BotDispatchable(ctx, botID); !ok {
+			return &tool.Result{Tool: t.Name(), Success: false, Error: reason, Category: "execution_failed"}
+		}
 	}
 	if row.Status == string(ticket.StatusBacklog) {
 		if row, err = t.deps.Core.Transition(ctx, TransitionRequest{
@@ -916,7 +939,7 @@ func assignBlockedReason(st ticket.Status) (string, bool) {
 		return "这张单已经做完了，在等用户验收（/accept 收下、/return 退回）。" +
 			"不要重派：要重做请先 reroll_ticket 回 ready，或等用户退回后系统自动重派。", true
 	case ticket.StatusRunning, ticket.StatusAssigned:
-		return "这张单正在跑（已有人接），重派会让两个 Worker 双跑烧两份钱。" +
+		return "这张单正在跑（已有人接），**不要重派**：重派会让两个 Worker 双跑烧两份钱。" +
 			"要看进度用 get_ticket / list_tickets。", true
 	case ticket.StatusDone:
 		return "这张单已经验收完成，不需要再派。新需求请另开一张。", true
@@ -933,29 +956,39 @@ func assignBlockedReason(st ticket.Status) (string, bool) {
 	case ticket.StatusBlocked:
 		return "这张单阻塞在依赖上，先解决依赖（依赖就绪后会自动回 ready）。", true
 	case ticket.StatusFailed:
-		return "这张单上次失败了。要重做请先 reroll_ticket 把它摇回 ready，再 assign。", true
+		// 2026-12-07 事故：模型对同一张单反复 reroll→assign→failed，转 10 轮。
+		// 提示必须说“重试上限”和“什么时候该放弃这张单”，否则它会把 reroll 当万能药。
+		// 真实原因常常不在工单本身，而在“派给了一个跑不了的 Bot”——那 reroll 多少次都没用。
+		return "这张单上次执行失败了。**先判断原因再决定**：" +
+			"① 如果是 Bot 跑不了（unknown role / 工具缺失），reroll 没用——换一个 Bot 重派；" +
+			"② 如果确实是执行出错（代码/环境问题），先 reroll_ticket 摇回 ready 再 assign，" +
+			"但同一张单 reroll 超过 2 次仍失败就不要再试了，改为新建一张并把已知限制写进 task。", true
 	}
 	return "", false
 }
 
 // dispatchFailResult 派发阶段失败的返回。
 //
-// 关键是 Category：
-//   - 永久性错误（unknown role、Bot 不存在等）→ validation_rejected，且错误
-//     正文明确写「重试无用、该怎么做」，阻断 reroll→assign 死循环；
-//   - 其他（临时性）→ 普通失败，可以重试。
+// Category 的选择很关键——它决定了“会不会被算进连续校验拒绝”从而触发 loop guard：
 //
-// 2026-12-07 实测：unknown role 被当成“可重试”，路由 reroll→assign 转了 10 圈。
+//   - 永久性错误（unknown role、Bot 不存在）→ **execution_failed**，**不是**
+//     validation_rejected。
+//     2026-12-07 踩过这个坑：当时标成 validation_rejected 想着“让模型知道不能重试”，
+//     结果它计入连续校验拒绝计数，5 次后 loop guard 把整个任务强退——
+//     用户看到的是“卡了十几分钟最后变 error”。而这类错误靠改参数/换轮次永远修不好，
+//     既不会自愈，也不应该“累计计数”：它只该被说清楚。
+//   - 其他（连接失败等临时故障）→ 默认 execution_failed，可重试。
 func dispatchFailResult(name string, err error) *tool.Result {
 	msg := err.Error()
-	// 永久性错误识别：换多少轮参数都不会变好，除非换 Bot 或修角色。
 	if strings.Contains(msg, "unknown role") || strings.Contains(msg, "角色不存在") {
 		return &tool.Result{
 			Tool: name, Success: false,
 			Error: "这个 Bot 没有可执行的运行时角色（" + msg + "），派了也跑不了。" +
-				"**不要 reroll 重试**：要么换一个现有 Bot（list_bots 查），" +
-				"要么用 create_worker 重新造一个（新建时会同时注册角色）。",
-			Category: "validation_rejected",
+				"**不要 reroll 重试**（重派多少次都一样）：换一个现有 Bot（list_bots 查），" +
+				"或用 create_worker 重新造一个（新建时会同时注册角色）。",
+			// 刻意不标 validation_rejected：那个类目会计入连续拒绝计数，
+			// 攒到 5 次 loop guard 会强退整个任务（2026-12-07 事故）。
+			Category: "execution_failed",
 		}
 	}
 	return &tool.Result{Tool: name, Success: false, Error: "派发失败: " + msg}

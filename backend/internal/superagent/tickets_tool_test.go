@@ -714,18 +714,29 @@ func TestExecutorRunRequiresBot(t *testing.T) {
 }
 
 // TestDispatchFailResult_UnknownRoleIsNotRetryable 派发阶段"永久性失败"必须
-// 明确标成 validation_rejected 并写清"别重试"。
+// 明确写清"别重试"，且**不能**标成 validation_rejected。
 //
-// 2026-12-07 事故：派发失败时代码返回 okJSON（Success=true，只是载荷里带
-// dispatched=false）。模型看到"没报错"就以为派工成功，下一轮 get_ticket
-// 看到 failed，于是 reroll→assign 再撞——10 轮空转 1.7 万 token。
+// 两段事故，都在 2026-12-07：
+//   ① 先：派发失败返回 okJSON（Success=true，只把 dispatched=false 塞在载荷里）。
+//      模型看到"没报错"就以为派工成功，下一轮 get_ticket 看到 failed，于是
+//      reroll→assign 再撞——10 轮空转 1.7 万 token。
+//   ② 再：改成 Success=false 后，Category 被标成 validation_rejected，于是每次
+//      都计入"连续校验拒绝"计数。这类错误改参数永远修不好，攒到 5 次 loop guard
+//      把整个任务强退成 error —— 用户看到的是"排了十几分钟还是正在安排…"。
+//
+// 所以正确姿势是：Success=false + 文案劝阻重试 + Category 走 execution_failed
+// （不计入连续拒绝，不会触发强退）。
 func TestDispatchFailResult_UnknownRoleIsNotRetryable(t *testing.T) {
 	r := dispatchFailResult("assign_ticket", errors.New("unknown role: bot_1d898cae6e7d"))
 	if r.Success {
 		t.Fatal("派发失败必须 Success=false（否则模型以为成功了）")
 	}
-	if r.Category != "validation_rejected" {
-		t.Errorf("Category = %q，期望 validation_rejected", r.Category)
+	if r.Category == "validation_rejected" {
+		t.Errorf("Category = %q，不能是 validation_rejected——那会计入连续拒绝计数，"+
+			"5 次后 loop guard 强退整个任务（2026-12-07 事故）", r.Category)
+	}
+	if r.Category != "execution_failed" {
+		t.Errorf("Category = %q，期望 execution_failed", r.Category)
 	}
 	if !strings.Contains(r.Error, "不要 reroll") {
 		t.Errorf("错误正文应明确劝阻重试，实际: %q", r.Error)
@@ -746,5 +757,86 @@ func TestDispatchFailResult_TransientStaysRetryable(t *testing.T) {
 	}
 	if strings.Contains(r.Error, "不要 reroll") {
 		t.Errorf("临时故障不该劝阻重试: %q", r.Error)
+	}
+}
+
+// TestAssignTicket_PreflightDoesNotDirtyTicket 派工预检必须在任何状态写入之前拒绝。
+//
+// 2026-12-07 事故链：
+//   reroll: failed → ready
+//   assign:  ready → assigned → 派发失败(unknown role) → finisher 打回 failed
+//   → 下一轮又只能 reroll → 无限循环，5 次后 loop guard 强退任务。
+//
+// 关键点是「Bot 跑不了」这个永久性错误**污染了工单状态**：工单本来好端端在
+// ready，被一次注定失败的派发推到了 assigned→failed。预检提前拦下，工单就留在
+// ready，模型换个 Bot 重试即可，不需要 reroll。
+func TestAssignTicket_PreflightDoesNotDirtyTicket(t *testing.T) {
+	core := newTestCore(t)
+	requireCoreDB(t, core)
+	owner := "u_pre_" + randomSuffix(t)
+	groupID := "g_pre_" + randomSuffix(t)
+	seedGroup(t, core, owner, groupID)
+	t.Cleanup(func() {
+		_, _ = core.db.Exec(`DELETE FROM ticket_events WHERE ticket_id IN (SELECT id FROM tickets WHERE owner=$1)`, owner)
+		_, _ = core.db.Exec(`DELETE FROM tickets WHERE owner=$1`, owner)
+	})
+
+	lookup := func(_ context.Context, botID string) (store.BotRow, bool, error) {
+		return store.BotRow{ID: botID, Name: botID}, true, nil
+	}
+	deps := NewTicketToolDeps(core, "s_pre_"+randomSuffix(t), lookup)
+	deps.Owner = owner
+	deps.GroupID = groupID
+	// 预检一律拒：模拟 Bot 没有运行时角色。
+	deps.BotDispatchable = func(_ context.Context, botID string) (string, bool) {
+		return "Bot " + botID + " 没有可执行的运行时角色，派了也跑不了。", false
+	}
+	dispatched := false
+	deps.Dispatch = func(context.Context, string) error { dispatched = true; return nil }
+
+	// 建单 + 推到 ready
+	mk := &createTicketTool{deps: deps}
+	res := mk.Execute(context.Background(), map[string]any{"title": "预检测试", "goal": "做点事"})
+	var created struct {
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &created); err != nil {
+		t.Fatalf("解析建单输出: %v | %s", err, res.Output)
+	}
+	if _, err := core.Transition(context.Background(), TransitionRequest{
+		TicketID: created.TicketID, To: ticket.StatusReady,
+		Actor: ticket.ActorRouter, ActorID: RouterRoleID, Note: "测试置 ready",
+	}); err != nil {
+		t.Fatalf("置 ready: %v", err)
+	}
+
+	assign := &assignTicketTool{deps: deps}
+	r := assign.Execute(context.Background(), map[string]any{
+		"ticket_id": created.TicketID, "bot_id": "bot_broken",
+	})
+	if r.Success {
+		t.Fatal("预检拒绝时不该 Success=true")
+	}
+	if r.Category == "validation_rejected" {
+		t.Errorf("Category = %q，预检拒绝不能是 validation_rejected——那会计入连续校验拒绝计数，"+
+			"模型每试一个坏 Bot 就累一次，5 次后 loop guard 强退整个任务（2026-12-07 二次事故）", r.Category)
+	}
+	if r.Category != "execution_failed" {
+		t.Errorf("Category = %q，预检拒绝应是 execution_failed（不计入连续拒绝）", r.Category)
+	}
+	if dispatched {
+		t.Error("预检拒绝后不该真的派发")
+	}
+	// 关键断言：工单状态没被改动，仍停在 ready
+	row, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("查工单: %v", err)
+	}
+	if row.Status != string(ticket.StatusReady) {
+		t.Errorf("工单状态 = %q，期望仍是 ready——预检必须在状态写入之前拒绝，"+
+			"否则一次注定失败的派发会把工单推成 failed，模型只能 reroll 重来", row.Status)
+	}
+	if row.BotID == "bot_broken" {
+		t.Error("被预检拒绝的 Bot 不该记到工单上（工单还停在 ready，没人认领）")
 	}
 }

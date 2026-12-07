@@ -31,6 +31,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/internal/ticket"
 	"github.com/blockmemory/agent/backend/pkg/textutil"
+	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
 // superagentWiring SuperAgent 装配产物，供 App 暴露与控制面使用。
@@ -157,6 +158,41 @@ func wireSuperAgent(
 		return store.IsGroupMember(ctx, pgStore.DB(), gid, botID)
 	}
 
+	// 派工预检（2026-12-07）：assigned 之前先确认这个 Bot 真能跑。
+	//
+	// 判据与 Dispatcher 派发时的权限门一致：角色注册表里必须有 bot:<id>
+	// （DispatchBoundTask 就是拿这个 ID 去 registry.Get，拿不到就报 unknown role）。
+	// 提前一步拦下，工单就不会被一次永久性错误污染成 failed。
+	deps.BotDispatchable = func(ctx context.Context, botID string) (string, bool) {
+		if roleRegistry == nil {
+			return "", true // 未接线：不拦（不能因为装配缺失就阻断所有派工）
+		}
+		roleID := bot.BotSpec{ID: botID}.RuntimeRoleID()
+		if roleRegistry.Get(roleID) == nil {
+			// 把“哪些能派”直接算出来告诉模型——否则它会凭空造工具名、造 Bot。
+			// 2026-12-07 实测：模型编出 SearchWeb / http_get 这种不存在的工具名，
+			// 造出的 Bot 注册失败，然后不停换名字重试。
+			var usable []string
+			if roster != nil {
+				for _, s := range roster.List() {
+					if s.Enabled && roleRegistry.Get(s.RuntimeRoleID()) != nil {
+						usable = append(usable, s.ID+"("+s.Name+")")
+					}
+				}
+			}
+			hint := "现在能派的 Bot 没列出"
+			if len(usable) > 0 {
+				hint = "现在能派工的 Bot：" + strings.Join(usable, "、")
+			} else {
+				hint = "当前没有任何已注册运行时角色的 Bot——先用 create_worker 造一个（工具名必须是真实存在的，如 ReadFile/SearchInFiles/RunCommand/HTTPGet）"
+			}
+			return fmt.Sprintf("Bot %s 没有可执行的运行时角色（%s 不在角色注册表里），派了也跑不了。"+
+				"这张工单状态未变，仍是可派发。%s。"+
+				"不要再试同一个 Bot——直接换一个或新建一个。", botID, roleID, hint), false
+		}
+		return "", true
+	}
+
 	// 派工触发器：assign_ticket 标完 assigned 后必须真把 Worker 拉起来，
 	// 否则工单永远停在 assigned（既没跑也没人管）。这里用 Executor.Run，
 	// 它自己会补 assigned 审计并异步派发（Run 派完即返回 running，不等结果）。
@@ -205,6 +241,33 @@ func wireSuperAgent(
 			return store.BotRow{}, false, nil
 		},
 		BotCreate: func(ctx context.Context, spec bot.BotSpec) error {
+			// **先合成运行时角色，再落库**（2026-12-07 修）。
+			//
+			// 原先的顺序是 UpsertBot → roster.Put → RoleFor。RoleFor 会校验
+			// “tools 里每个名字都真实存在”，失败时返回错误——但此时 Bot 已经
+			// 写进库了：一个注定派不了工的脏 Bot 就留在名册里。
+			//
+			// 用户实测的后果链：模型编了不存在的工具名（SearchWeb）→ Bot 落到名册
+			// → list_bots 看得见 → assign_ticket 被预检拒 → 模型换个编出来的名字
+			// 再 create_worker → 又一张脏 Bot…直到 loop guard 强退任务。
+			//
+			// 校验前置后，create_worker 当场失败并说清“哪些工具名不存在”，
+			// 库和名册都不会被污染。
+			var def *types.RoleDefinition
+			if roleRegistry != nil {
+				base := roleRegistry.Get(bot.BaseRoleID)
+				if base == nil {
+					return fmt.Errorf("基础角色 %q 不存在（Bot 是它的副本，缺了就没有来源）", bot.BaseRoleID)
+				}
+				var cat bot.ToolCatalog = bot.ToolCatalogFunc(func(name string) bool {
+					return toolRegistry != nil && toolRegistry.Has(name)
+				})
+				d, rerr := spec.RoleFor(base, cat)
+				if rerr != nil {
+					return fmt.Errorf("合成 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
+				}
+				def = d
+			}
 			row := store.BotSpecToRow(store.BotSpecInput{
 				ID: spec.ID, Owner: spec.Owner, Name: spec.Name, Avatar: spec.Avatar,
 				Persona: spec.Persona, Duties: spec.Duties, Description: spec.Description,
@@ -228,22 +291,9 @@ func wireSuperAgent(
 			// 此前只有启动时的 buildBotRoster → registerBotRoles 会注册，运行时新建的
 			// Bot 要等下一次重启才生效。用户看到的现象就是：新建 Worker → 派工 → 失败
 			// （unknown role）→ reroll → 再失败，空转十几轮。
-			if roleRegistry != nil {
-				base := roleRegistry.Get(bot.BaseRoleID)
-				if base == nil {
-					return fmt.Errorf("基础角色 %q 不存在（Bot 是它的副本，缺了就没有来源）", bot.BaseRoleID)
-				}
-				var cat bot.ToolCatalog = bot.ToolCatalogFunc(func(name string) bool {
-					return toolRegistry != nil && toolRegistry.Has(name)
-				})
-				def, rerr := spec.RoleFor(base, cat)
-				if rerr != nil {
-					return fmt.Errorf("合成 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
-				}
-				if roleRegistry.Get(def.ID) == nil {
-					if rerr := roleRegistry.Register(def); rerr != nil {
-						return fmt.Errorf("注册 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
-					}
+			if def != nil && roleRegistry.Get(def.ID) == nil {
+				if rerr := roleRegistry.Register(def); rerr != nil {
+					return fmt.Errorf("注册 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
 				}
 			}
 			return nil
