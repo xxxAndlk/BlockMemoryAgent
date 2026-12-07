@@ -204,8 +204,16 @@ func TestFinishAttemptByStatusEnqueuesGroupNotice(t *testing.T) {
 	}
 }
 
-// 挂群才有回执：普通会话的工单不该往"群"里投（群是项目边界，不是通知渠道）。
-func TestFinishAttemptNoGroupNoNotice(t *testing.T) {
+// 无群工单**也要**产生回执（2026-12-07 改）。
+//
+// 原先这里断言"无群不产回执"，理由是"群是项目边界，不是通知渠道"。但
+// **单 Worker 任务根本不建群**（群只用于多 Worker 协作），于是路由派出去之后
+// 再也收不到完成报告：路由页永远停在"已派 X 了，它正在做"，用户看到的就是
+// 回复一句就完事。回执的去处本来就该是**发起工单的那个会话**（tk.SessionID），
+// 群只是其中一种场景。
+//
+// 所以这条测试现在守的是新契约：无群照样投递，目标是发起会话。
+func TestFinishAttemptNoGroupStillNoticesSession(t *testing.T) {
 	core := newTestCore(t)
 	if core.db == nil {
 		t.Skip("需要真库（TICKET_TEST_PG_DSN）")
@@ -227,8 +235,15 @@ func TestFinishAttemptNoGroupNoNotice(t *testing.T) {
 	if err := exec.FinishAttemptByStatus(ctx, bindingFor(row.ID, row.ID+"-a1"), "failed", "", "boom"); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	if pending, _ := store.ListPendingOutbox(ctx, core.db, owner, 10); len(pending) != 0 {
-		t.Errorf("无群工单不应产生回执，got %d", len(pending))
+	pending, _ := store.ListPendingOutbox(ctx, core.db, owner, 10)
+	if len(pending) != 1 {
+		t.Fatalf("无群工单也应产生回执（否则路由收不到完成报告），got %d", len(pending))
+	}
+	if pending[0].SessionID != "s_ng" {
+		t.Errorf("回执应投给发起会话，got %q", pending[0].SessionID)
+	}
+	if pending[0].GroupID != "" {
+		t.Errorf("无群工单的回执不该带群 id，got %q", pending[0].GroupID)
 	}
 }
 

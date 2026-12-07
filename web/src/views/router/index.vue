@@ -19,6 +19,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { createSession, streamSession, sendMessage, getSession, listSessions } from '@/api/session'
 import { listSessionEvents, type StoredSessionEvent } from '@/api/history'
+import { getTicket } from '@/api/tickets'
 import type { Session, SessionEvent } from '@/types'
 import { useRouterTurns } from '@/composables/useRouterTurns'
 import RouterTurn from './RouterTurn.vue'
@@ -93,6 +94,9 @@ function startStatusPoll(sessionId: string) {
               events.value = bak.events.map(toSessionEvent)
             }
           } catch { /* 底账不可达就保持现有事件 */ }
+          // 终态后工单状态往往是 pending_acceptance / failed，那正是报告卡与
+          // 验收按钮首次出现的时刻——必须重拉一次，否则状态行还停在「执行中」。
+          void refreshTicketStatuses()
         }
       }
     } catch { /* 查询失败：下个周期再试 */ }
@@ -100,6 +104,72 @@ function startStatusPoll(sessionId: string) {
 }
 function stopStatusPoll() {
   if (statusTimer) { clearInterval(statusTimer); statusTimer = null }
+}
+
+/**
+ * 本轮工单的**最新**状态（设计稿 B/C 屏那条状态行要它）。
+ *
+ * 为什么不能只靠事件流里的 ticket_status：
+ *   事件里每条迁移都在（open→ready→assigned→running→pending_acceptance），
+ *   取最后一条看似够了。但有两个缺口：
+ *     ① /accept 往往发生在**下一轮**（用户看完报告再点），那一轮的会话已经结算，
+ *        状态迁移事件不一定再推给这个会话；
+ *     ② Worker 跑的过程中事件可能成批落下，最后一次到的是 running，
+ *        而工单实际已经 pending_acceptance 了。
+ *
+ * 所以：事件流先给一个初始值，再按 ticket_id 拉一次真实状态盖上去；
+ * 只在“事件里出现过工单”时才拉，不盲目扫全库。
+ */
+const ticketStatusMap = ref<Record<string, string>>({})
+
+/** 本会话事件里出现过的 ticket_id（去重）。 */
+const turnTicketIds = computed(() => {
+  const ids = new Set<string>()
+  for (const ev of events.value) {
+    if ((ev.kind || '') !== 'ticket_status' || !ev.detail_json) continue
+    // detail_json 在 SessionEvent 上是字符串（底账原样），在 toSessionEvent
+    // 里已经解析成 detail 对象——两处都试，优先级给已解析的那个。
+    let d: any = (ev as unknown as { detail?: unknown }).detail
+    if (!d) {
+      try {
+        d = typeof ev.detail_json === 'string' ? JSON.parse(ev.detail_json) : ev.detail_json
+      } catch {
+        continue
+      }
+    }
+    const id = String(d?.ticket_id || '')
+    if (id) ids.add(id)
+  }
+  return [...ids]
+})
+
+/** 拉一次真实状态（并行），结果合并进 ticketStatusMap。失败不影响展示。 */
+async function refreshTicketStatuses() {
+  const ids = turnTicketIds.value
+  if (!ids.length) return
+  const results = await Promise.allSettled(ids.map((id) => getTicket(id)))
+  const next = { ...ticketStatusMap.value }
+  results.forEach((r, i) => {
+    if (r.status === 'fulfilled' && r.value?.ticket?.status) {
+      next[ids[i]] = String(r.value.ticket.status)
+    }
+  })
+  ticketStatusMap.value = next
+}
+
+/** 事件驱动刷新工单状态的防抖器。
+ *
+ *  一次执行会连发 5 条 ticket_status（backlog→ready→assigned→running→
+ *  pending_acceptance），逐条拉接口就是 5 次请求。合并成 600ms 一次。
+ *  为什么还要事件驱动（不能只靠终态拉）：Router 跑的时候会话一直是 running，
+ *  迟迟不到终态，状态行就会一停在「进行中」。 */
+let ticketRefreshTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleTicketRefresh() {
+  if (ticketRefreshTimer) clearTimeout(ticketRefreshTimer)
+  ticketRefreshTimer = setTimeout(() => {
+    ticketRefreshTimer = null
+    void refreshTicketStatuses()
+  }, 600)
 }
 
 /** 按 type=user_message 切分轮次（与对话页 groupEventsToTurns 同一口径：
@@ -156,6 +226,11 @@ function attachStream(sessionId: string) {
       }
       events.value = mergeEvent(events.value, ev)
       if (ev.type === 'agent_done') sessionStatus.value = 'completed'
+      // 工单状态是另一张表，事件里只有“迁移历史”，最新值要单独拉一次。
+      // 不拉的话会出现这种不一致：Worker 已经干完（卡片/回执都出来了），
+      // 状态行还写着「进行中」（2026-12-07 实测）。
+      const k = ev.kind || ev.type || ''
+      if (k === 'ticket_status' || k === 'ticket_result') scheduleTicketRefresh()
     },
     (finalStatus) => { if (finalStatus) sessionStatus.value = finalStatus },
     () => { /* 断线由 streamSession 内部重连；这里不做处理 */ },
@@ -283,11 +358,16 @@ async function restoreSession(sessionId: string): Promise<boolean> {
     const st = sess.status || ''
     // 恢复范围（2026-12-07 修）：
     //   ① running / awaiting_clarify / awaiting_child —— 活着的工作台，当然恢复；
-    //   ② error —— 进程重启会把在等的会话标成 error（文案"因服务重启中断，
-    //      可发送消息继续"）。这类也必须恢复，否则用户的场景就是：问了一句、
+    //   ② error —— 进程重启会把在等的会话标成 error（文案“因服务重启中断，
+    //      可发送消息继续”）。这类也必须恢复，否则用户的场景就是：问了一句、
     //      路由反问了他、他刷新/重启一下，发现整段对话凭空消失。
-    //   ③ completed / cancelled —— 轮次已收口，回空闲态开新工作台；旧账去历史页。
-    const recoverable = st === 'running' || st === 'awaiting_clarify' || st === 'awaiting_child' || st === 'error'
+    //   ③ completed —— **也要恢复**（2026-12-07 改）。原先这里把 completed 排除了，
+    //      理由是“轮次已收口，回空闲态开新工作台”。但设计稿 C 屏的完成轮里有
+    //      **报告卡 + 验收通过/退回返工**——用户刚拿到报告、还没来得及点验收，
+    //      一刷新就整段消失，那张待验收的工单就再也进不了验收流程了。
+    //      所以 ACTIVE_KEY 的语义改成“我正在看的那个工作台”，与它是否收口无关；
+    //      要开新工作台请显式点「＋ 新会话」。
+    const recoverable = st === 'running' || st === 'awaiting_clarify' || st === 'awaiting_child' || st === 'error' || st === 'completed'
     if (!recoverable) return false
 
     try { localStorage.setItem(ACTIVE_KEY, sess.id) } catch { /* 隐私模式 */ }
@@ -308,6 +388,9 @@ async function restoreSession(sessionId: string): Promise<boolean> {
     // 关掉可编辑态，改成一句可操作提示——不能给一个按了没反应的输入框。
     sessionInterrupted.value = st === 'error'
     attachStream(sess.id)
+    // 工单状态是另一张表（事件里只有迁移历史），单独拉一次真实值：
+    // 设计稿 B/C 屏那条状态行与「验收通过/退回返工」按钮都靠它。
+    void refreshTicketStatuses()
     return true
   } catch {
     return false
@@ -348,7 +431,11 @@ onMounted(async () => {
   } catch { /* 列表不可达：保持空闲态 */ }
 })
 
-onUnmounted(() => { closeStream?.(); stopStatusPoll() })
+onUnmounted(() => {
+  closeStream?.()
+  stopStatusPoll()
+  if (ticketRefreshTimer) { clearTimeout(ticketRefreshTimer); ticketRefreshTimer = null }
+})
 </script>
 
 <template>
@@ -410,6 +497,7 @@ onUnmounted(() => { closeStream?.(); stopStatusPoll() })
           <RouterTurn v-for="t in visibleTurns" :key="t.startIndex" :turn="t.events" :start-index="t.startIndex" :session-id="activeSessionId"
                       :interrupted="sessionInterrupted"
                       :session-status="sessionStatus"
+                      :ticket-status-map="ticketStatusMap"
                       @open-session="openFull" @clarify-sent="onClarifySent" />
 
           <!-- 流式中的临时行（回执还没落库时让用户看见在动） -->

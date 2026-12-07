@@ -14,6 +14,8 @@ import { ElMessage } from 'element-plus'
 import type { SessionEvent } from '@/types'
 import { reportFromEvent, type TicketReport } from '@/views/session/chat/utils/turns'
 import { submitClarify } from '@/views/session/chat/utils/clarifySubmit'
+import { commandTicket } from '@/api/tickets'
+import { ticketStatusMeta } from '@/utils/ticket'
 
 const props = defineProps<{
   turn: SessionEvent[]
@@ -28,6 +30,10 @@ const props = defineProps<{
    *  「正在安排…」（2026-12-07 用户实证：排了十几分钟一直是这句话，其实任务
    *  早在 loop guard 那里被强退成 error 了）。 */
   sessionStatus?: string
+  /** 本轮最新工单状态（由父级按 ticket_id 从 agents/tickets 接口拉的），
+   *  用于设计稿 B/C 屏那条「● 登录接口加限流　　执行中」状态行。
+   *  事件流里的 ticket_status 已够用时可省略。 */
+  ticketStatusMap?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
@@ -49,18 +55,52 @@ const userTs = computed(() => {
 })
 
 /** 路由的结论：优先 router_reply，其次 ticket_result。都没有 = 还在跑。 */
-const report = computed<TicketReport | null>(() => {
-  for (const kind of ['router_reply', 'ticket_result']) {
-    // 取该 kind 的最后一条（多张票时以最新那张为准）
-    for (let i = props.turn.length - 1; i >= 0; i--) {
-      const ev = props.turn[i]
-      if ((ev.kind || '') !== kind) continue
-      const rep = reportFromEvent(ev, { routerReply: kind === 'router_reply' })
-      if (rep) return rep
+/**
+ * 路由在这一轮里说过的每一句话（设计稿 C 屏是两个气泡：“派给…了” + “做完了。”）。
+ *
+ * 此前只取“最后一条回执”渲染一句，于是多轮对话被压成一句，看起来就“回复太简陋”。
+ * 现在按事件顺序全部取出，一句一个气泡。
+ */
+const replies = computed<TicketReport[]>(() => {
+  const out: TicketReport[] = []
+  for (const ev of props.turn) {
+    const kind = ev.kind || ''
+    // router_reply = 路由对用户说的话（S4 起是主渠道）。
+    // ticket_result 在**没有 router_reply 时**充当一句回话（旧会话/路由没发言的兼容）。
+    if (kind !== 'router_reply') continue
+    const rep = reportFromEvent(ev, { routerReply: true })
+    if (rep) out.push(rep)
+  }
+  if (!out.length) {
+    // 兼容：老会话只有 ticket_result，没有 router_reply。
+    for (const ev of props.turn) {
+      if ((ev.kind || '') !== 'ticket_result') continue
+      const rep = reportFromEvent(ev)
+      if (rep) out.push(rep)
     }
+  }
+  return out
+})
+
+/**
+ * 报告卡（设计稿 C 屏那张带正文细节的卡）：只从 `ticket_result` 取。
+ *
+ * 与路由发言分开取的原因：两者的信息量不同。router_reply 只有一句话（路由的
+ * 判断），卡片的正文细节/元信息只在 Worker 回执（ticket_result）的 detail 里。
+ * 合成一个对象会让 router_reply 渲染出一张空卡（2026-12-07 实测就是这个症状）。
+ */
+const reportCard = computed<TicketReport | null>(() => {
+  for (let i = props.turn.length - 1; i >= 0; i--) {
+    const ev = props.turn[i]
+    if ((ev.kind || '') !== 'ticket_result') continue
+    const rep = reportFromEvent(ev)
+    if (rep?.ticketId) return rep
   }
   return null
 })
+
+/** 只要有任何一句话/一张卡，就算这一轮已经有了回执。 */
+const report = computed<TicketReport | null>(() => replies.value[0] || reportCard.value || null)
 
 /** 仍在处理的迹象：有 assistant_text / tool_call 但还没有回执。 */
 const inFlight = computed(() => !report.value && props.turn.some((e) => e.kind === 'tool_call' || e.kind === 'assistant_text'))
@@ -152,6 +192,133 @@ const interim = computed(() => {
   return (arr[arr.length - 1]?.message || '').trim()
 })
 
+/**
+ * 任务状态行（设计稿 B/C 屏那条「● 登录接口加限流　　执行中」）
+ *
+ * 数据源两层：
+ *   ① 事件流里的 `ticket_status`（detail 带 ticket_id/title/from/to）；
+ *   ② 父级拉的最新状态（`ticketStatusMap`，覆盖事件里的旧值）。
+ * 取**该轮最后一个 ticket_id 已知状态**的那张单作为这轮的主任务。
+ *
+ * 注：设计稿把它放在回执气泡**下面**，而不是里面——它是任务本身的状态，
+ * 不是路由说的话。
+ */
+interface TaskLine {
+  ticketId: string
+  title: string
+  status: string
+  label: string
+  tone: 'running' | 'done' | 'wait' | 'fail'
+}
+
+const taskLines = computed<TaskLine[]>(() => {
+  const seen = new Map<string, TaskLine>()
+  for (const ev of props.turn) {
+    if ((ev.kind || '') !== 'ticket_status') continue
+    // 两种形态都要认：底账原样落下时是 detail_json 字符串，
+    // 经 toSessionEvent 转过后是解析好的 detail 对象。
+    let d: any = (ev as unknown as { detail?: unknown }).detail
+    if (!d) {
+      if (!ev.detail_json) continue
+      try {
+        d = typeof ev.detail_json === 'string' ? JSON.parse(ev.detail_json) : ev.detail_json
+      } catch {
+        continue
+      }
+    }
+    const id = String(d?.ticket_id || '')
+    if (!id) continue
+    // 后出现的迁移覆盖前面的：同 id 取最新一次状态。
+    const st = String(d?.to || d?.status || '')
+    const meta = ticketStatusMeta(st)
+    seen.set(id, {
+      ticketId: id,
+      title: String(d?.title || '').trim() || '未命名任务',
+      status: st,
+      label: meta.label,
+      tone: toneOfStatus(st),
+    })
+  }
+  // 父级拉到的最新状态胜出（事件可能还停在 assigned，实际已经 done）。
+  if (props.ticketStatusMap) {
+    for (const [id, st] of Object.entries(props.ticketStatusMap)) {
+      const cur = seen.get(id)
+      if (!cur || !st) continue
+      const meta = ticketStatusMeta(st)
+      seen.set(id, { ...cur, status: st, label: meta.label, tone: toneOfStatus(st) })
+    }
+  }
+  return [...seen.values()]
+})
+
+function toneOfStatus(st: string): TaskLine['tone'] {
+  if (st === 'done') return 'done'
+  if (st === 'failed' || st === 'cancelled') return 'fail'
+  if (st === 'pending_acceptance' || st === 'waiting_human' || st === 'blocked' || st === 'awaiting_router') return 'wait'
+  return 'running'
+}
+
+/** 报告卡正文按行拆开（后端已剥掉结论行与元信息行，这里不猜结构）。 */
+const reportLines = computed(() => {
+  const body = reportCard.value?.report
+  if (!body) return []
+  return body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+})
+
+/** 卡片底部元信息小字：`读了 4 个文件 · 改了 2 个 · 跑了测试 · 4 分钟`。 */
+const metaLine = computed(() => {
+  const m = reportCard.value?.meta
+  if (!m) return ''
+  const parts: string[] = []
+  if (m.read) parts.push(`读了 ${m.read} 个文件`)
+  if (m.changed) parts.push(`改了 ${m.changed} 个`)
+  if (m.tested) parts.push('跑了测试')
+  if (m.minutes) parts.push(`${m.minutes} 分钟`)
+  return parts.join(' · ')
+})
+
+/** 这张报告单能不能验收（设计稿 C 屏那对「验收通过 / 退回返工」按钮）。
+ *
+ * 只在 `pending_acceptance` 时可操作——这是 /accept 与 /return 的唯一切入点；
+ * 其它状态（done / failed）不该再弹按钮误导用户。
+ */
+const acceptable = computed(() => {
+  const rep = reportCard.value || report.value
+  if (!rep?.ticketId) return false
+  const st = props.ticketStatusMap?.[rep.ticketId] || rep.status || ''
+  return st === 'pending_acceptance'
+})
+
+const deciding = ref('')
+
+/** 验收：/accept 是**唯一**能让工单进 done 的路径（后端硬约束）。 */
+async function decide(kind: 'accept' | 'return') {
+  const rep = reportCard.value || report.value
+  if (!rep?.ticketId || deciding.value) return
+  if (kind === 'return' && !returnReason.value.trim()) {
+    ElMessage.warning('先说一句要改什么，Worker 才知道往哪改')
+    return
+  }
+  deciding.value = kind
+  try {
+    await commandTicket(rep.ticketId, kind === 'accept' ? 'accept' : 'return', kind === 'return' ? returnReason.value.trim() : '')
+    returnReason.value = ''
+    showReturnBox.value = false
+    emit('clarify-sent')
+    ElMessage.success(kind === 'accept' ? '已验收' : '已退回返工')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    deciding.value = ''
+  }
+}
+
+const returnReason = ref('')
+const showReturnBox = ref(false)
+
 
 
 function fmtTime(ts?: string) {
@@ -174,12 +341,12 @@ function openFull() {
   emit('open-session', props.startIndex ?? 0)
 }
 
-const toneClass = computed(() => {
-  const t = report.value?.tone
+/** 语气 → 文字色类。路由自己判的语气（normal/warning/error）按它上色。 */
+function toneClassOf(t?: string) {
   if (t === 'error') return 'text-danger'
   if (t === 'warning') return 'text-warning'
   return 'text-ink'
-})
+}
 </script>
 
 <template>
@@ -233,22 +400,119 @@ const toneClass = computed(() => {
           </div>
         </div>
 
-        <!-- 有回执：一句话结论 + （有票时）前往详细报告 -->
-        <div v-else-if="report" class="wb-glow">
-          <div class="wb-glow-inner px-3 py-2">
-            <div class="text-[13.5px] leading-[1.65] whitespace-pre-wrap" :class="toneClass">{{ report.brief }}</div>
-            <div class="flex items-center gap-3 mt-1.5">
-              <button v-if="report.ticketId" type="button"
-                      class="text-[12px] text-primary hover:text-primary-hover transition-colors"
-                      @click="openReport(report)">
-                前往详细报告 ›
+        <!-- 有回执：设计稿 C 屏的分层结构
+             ① 路由说过的每句话各一个气泡（“派给…了” + “做完了。”）
+             ② 任务状态行（● 任务名　　执行中/已完成）
+             ③ 报告卡（有正文/元信息才渲染）
+             ④ 验收操作（只在待验收时出现） -->
+        <div v-else-if="report">
+          <!-- ① 第一句路由发言（派活那句） -->
+          <div v-if="replies.length" class="mb-1.5">
+            <span class="wb-bubble" :class="toneClassOf(replies[0]?.tone)">
+              <span class="whitespace-pre-wrap">{{ replies[0]?.brief }}</span>
+            </span>
+          </div>
+
+          <!-- ② 任务状态行（设计稿 B/C 屏「● 任务名　　执行中/已完成」）
+               位置照设计稿：夹在派活回执与完成回执之间——它描述的是「派出去的那件事」
+               现在怎么样了，不是路由说的话。 -->
+          <div v-for="t in taskLines" :key="t.ticketId" class="wb-task-line" :class="`wb-task-line-${t.tone}`">
+            <span class="wb-dot" :class="`wb-dot-${t.tone}`" />
+            <span class="flex-1 min-w-0 truncate" :title="t.title">{{ t.title }}</span>
+            <span class="text-[11.5px] text-ink-3 shrink-0">{{ t.label }}</span>
+          </div>
+
+          <!-- ①续 之后每一句路由发言（设计稿 C 屏的“做完了。”） -->
+          <div v-for="(r, i) in replies.slice(1)" :key="`r-${i + 1}`" class="mt-2 mb-1.5">
+            <span class="wb-bubble" :class="toneClassOf(r.tone)">
+              <span class="whitespace-pre-wrap">{{ r.brief }}</span>
+            </span>
+          </div>
+
+          <!-- ③ 报告卡（设计稿 C 屏）：署名行 + 正文细节 + 元信息 + 前往详细报告
+               只在**真有内容**时渲染——router_reply 没有正文，硬渲染会出一张空壳卡
+               （2026-12-07 实测就是这么一张只有表头和链接的空卡）。 -->
+          <div v-if="reportCard && (reportLines.length || metaLine)" class="wb-glow mt-2.5 report-card">
+            <div class="wb-glow-inner px-3.5 py-3">
+              <!-- 署名行：Bot 名 + 右侧「详细报告」 -->
+              <div class="flex items-center gap-2 mb-2">
+                <span class="wb-avatar-mini">
+                  <el-icon class="text-[10px]"><Cpu /></el-icon>
+                </span>
+                <span class="text-[11.5px] font-semibold text-ink-2 truncate">
+                  {{ reportCard.botName || '执行 Worker' }}
+                </span>
+                <button
+                  type="button"
+                  class="ml-auto text-[11.5px] text-primary hover:text-primary-hover transition-colors shrink-0"
+                  @click="openReport(reportCard)"
+                >
+                  详细报告
+                </button>
+              </div>
+
+              <!-- 正文细节：后端已剥掉结论行/元信息行，这里按原行渲染 -->
+              <div v-if="reportLines.length" class="space-y-1">
+                <div
+                  v-for="(line, i) in reportLines"
+                  :key="i"
+                  class="text-[13px] leading-[1.6] text-ink-2 whitespace-pre-wrap break-words"
+                >{{ line }}</div>
+              </div>
+
+              <!-- 元信息小字：读了 N 个文件 · 改了 N 个 · 跑了测试 · N 分钟 -->
+              <div v-if="metaLine" class="text-[11.5px] text-ink-3 mt-2">{{ metaLine }}</div>
+
+              <!-- 底部右对齐跳转（设计稿在卡内右下角） -->
+              <div class="flex justify-end mt-2">
+                <button
+                  type="button"
+                  class="text-[13px] font-medium text-primary hover:text-primary-hover transition-colors"
+                  @click="openReport(reportCard)"
+                >
+                  前往详细报告 ›
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ④ 验收操作（设计稿 C 屏）：只在待验收时出现 -->
+          <div v-if="acceptable" class="mt-2.5">
+            <div v-if="showReturnBox" class="mb-2">
+              <textarea
+                v-model="returnReason"
+                :rows="2"
+                placeholder="要改什么？说具体点，Worker 才知道往哪改…"
+                class="w-full px-2.5 py-2 rounded-btn border border-line bg-sunken text-[13px] leading-[1.6] text-ink resize-none outline-none placeholder:text-ink-3 focus:border-primary"
+              />
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="wb-btn-grad"
+                :disabled="!!deciding"
+                @click="decide('accept')"
+              >
+                {{ deciding === 'accept' ? '验收中…' : '验收通过' }}
               </button>
-              <button type="button"
-                      class="text-[12px] text-ink-3 hover:text-ink-2 transition-colors"
-                      @click="openFull">
-                完整对话与监控 ›
+              <button
+                type="button"
+                class="wb-btn-ghost"
+                :disabled="!!deciding"
+                @click="showReturnBox ? decide('return') : (showReturnBox = true)"
+              >
+                {{ deciding === 'return' ? '退回中…' : '退回返工' }}
               </button>
             </div>
+          </div>
+
+          <!-- 没票的纯回话 / 卡没内容：留一个看完整对话的入口 -->
+          <div v-else-if="!reportCard || (!reportLines.length && !metaLine)" class="flex items-center gap-3 mt-1.5">
+            <button type="button"
+                    class="text-[12px] text-ink-3 hover:text-ink-2 transition-colors"
+                    @click="openFull">
+              完整对话与监控 ›
+            </button>
           </div>
         </div>
 

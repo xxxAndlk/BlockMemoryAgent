@@ -127,3 +127,129 @@ func TestTruncateRunes(t *testing.T) {
 		t.Errorf("max<=0 应原样返回，got %q", got)
 	}
 }
+
+// TestReportBodyStripsBriefAndMeta 报告卡正文要剥掉结论行与元信息行。
+//
+// 设计稿 C 屏的报告卡是三段结构：标题（brief）+ 三行细节 + 底部元信息。
+// 三者都从同一份 summary 抽出来，不剥干净就会重复：结论出现两次、
+// "读了 4 个文件"既在正文又在小字里。
+func TestReportBodyStripsBriefAndMeta(t *testing.T) {
+	summary := `结论：登录接口现在每分钟最多 10 次，超了返 429。
+改了 internal/auth/login.go：加了 per-IP 计数 + 滑动窗口
+新增 config/ratelimit.yaml，默认 10 次/分钟
+跑过 go test ./internal/auth/ → 12 passed
+读了 4 个文件 · 改了 2 个 · 跑了测试 · 4 分钟`
+
+	got := reportBody(summary)
+	for _, want := range []string{"internal/auth/login.go", "ratelimit.yaml", "12 passed"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("正文应保留 %q，实际:\n%s", want, got)
+		}
+	}
+	for _, banned := range []string{"结论：", "读了 4 个文件"} {
+		if strings.Contains(got, banned) {
+			t.Errorf("正文不该包含 %q（已抽成标题/元信息），实际:\n%s", banned, got)
+		}
+	}
+}
+
+// TestReportBodyEmptyWhenOnlyBrief 只有一句结论时不硬凑正文（前端不渲染空块）。
+func TestReportBodyEmptyWhenOnlyBrief(t *testing.T) {
+	if got := reportBody("结论：做完了。"); got != "" {
+		t.Errorf("只有结论文本时正文应为空，实际: %q", got)
+	}
+	if got := reportBody(""); got != "" {
+		t.Errorf("空输入应返回空，实际: %q", got)
+	}
+}
+
+// TestReportBodyKeepsContentLinesWithNumbers 含数字的实质内容行不能被误判成元信息。
+//
+// 这里是最容易出错的地方：`isMetaOnlyLine` 靠"剥掉元信息片段后还剩几个字"判定，
+// 一行真实内容如果恰好含"改了 2 个文件"就可能被整行吃掉。
+func TestReportBodyKeepsContentLinesWithNumbers(t *testing.T) {
+	summary := `结论：改完了。
+把 login.go 里的 token 校验改成常量时间比较，修了 2 个文件里的同类问题`
+	got := reportBody(summary)
+	if !strings.Contains(got, "token 校验") {
+		t.Errorf("含数字的实质内容行被误删了，实际:\n%s", got)
+	}
+}
+
+// TestReportBodyStripsMarkdown Worker 报告是 Markdown 习惯，卡片是纯文本渲染。
+//
+// 2026-12-07 实测的原样输出：
+//   **结论：递归统计共 2 个 `.md` 文件；工作目录顶层本身为 0 个。**
+//   证据（各目录实测内容）：
+//   ```
+// 结论带了粗体星号、结论又出现一次、代码围栏露出 ``` —— 三处都像渲染坏了。
+func TestReportBodyStripsMarkdown(t *testing.T) {
+	summary := "**结论：递归统计共 2 个 `.md` 文件；工作目录顶层本身为 0 个。**\n" +
+		"证据（各目录实测内容）：\n" +
+		"```\n" +
+		"workspace\\ — 仅含 .bma（顶层无 .md）\n" +
+		"```\n" +
+		"- 读到 4 个文件\n"
+
+	got := reportBody(summary)
+	if strings.Contains(got, "**") {
+		t.Errorf("粗体标记应被剥掉，实际:\n%s", got)
+	}
+	if strings.Contains(got, "结论：") {
+		t.Errorf("结论行应已被抽成卡片标题，不该再出现在正文，实际:\n%s", got)
+	}
+	if strings.Contains(got, "```") {
+		t.Errorf("代码围栏应被丢弃，实际:\n%s", got)
+	}
+	if strings.Contains(got, "`") {
+		t.Errorf("反引号应被剥掉，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "workspace") {
+		t.Errorf("证据行应保留，实际:\n%s", got)
+	}
+}
+
+// TestReportBodyCapsDensity 卡片是摘要：行数与单行长度都要封顶。
+//
+// 设计稿 C 屏那张卡是 440×158，正文三行短句。不封顶的话 Worker 会把
+// 整段证据倒进来（实测 5 行、285px 高），卡片从"轻卡"变成一堵墙。
+func TestReportBodyCapsDensity(t *testing.T) {
+	long := strings.Repeat("很长的路径片段", 30)
+	summary := "结论：完事了。\n已核查位置：\n" +
+		"A：" + long + "\nB：" + long + "\nC：" + long + "\nD：" + long + "\nE：" + long
+	got := reportBody(summary)
+	lines := strings.Split(got, "\n")
+	if len(lines) > reportBodyMaxLines {
+		t.Errorf("正文最多 %d 行，实际 %d 行:\n%s", reportBodyMaxLines, len(lines), got)
+	}
+	for _, l := range lines {
+		if n := len([]rune(l)); n > reportBodyLineMaxRunes+1 {
+			t.Errorf("单行应截到 %d 字（含省略号），实际 %d 字: %q", reportBodyLineMaxRunes, n, l)
+		}
+	}
+	if strings.Contains(got, "已核查位置") {
+		t.Errorf("纯节标题应被跳过，实际:\n%s", got)
+	}
+}
+
+// TestReportBrief_StripsMarkdown 一句话结论渲染在路由气泡里，是纯文本。
+//
+// 实测原样：`**未找到** —— 工作目录中不存在 `web/src/views` 路径。`
+// 气泡里就是裸星号与反引号，看着像渲染坏了。
+func TestReportBrief_StripsMarkdown(t *testing.T) {
+	got := reportBrief("**未找到** —— 工作目录中不存在 `web/src/views` 路径。", "标题")
+	if strings.Contains(got, "**") || strings.Contains(got, "`") {
+		t.Errorf("结论里的 Markdown 标记应被剥掉，实际: %q", got)
+	}
+	if !strings.Contains(got, "未找到") {
+		t.Errorf("正文不该被吃掉，实际: %q", got)
+	}
+}
+
+// TestReportBrief_BoldPrefixRecognized `**结论：…**` 也要能认成结论行。
+func TestReportBrief_BoldPrefixRecognized(t *testing.T) {
+	got := reportBrief("**结论：登录接口已加上限流。**\n\n详细过程……", "标题")
+	if got != "登录接口已加上限流。" {
+		t.Errorf("带粗体的结论行应被正确抽取，实际: %q", got)
+	}
+}

@@ -420,7 +420,22 @@ func wireSuperagentRuntime(
 	// 2) 群回执发件箱（B4）：状态迁移与入队同事务（Executor 里做），这里只管投递。
 	//    Deliver 走 AppendGroupNoticeDetail：消息进会话 + 事件流（kind=ticket_result），
 	//    并把结构化 detail（报告卡的跳转目标与元信息）一并落库。
-	outbox := superagent.NewOutbox(db, owner, svc.AppendGroupNoticeDetail)
+	//
+	//    投完**还要唤醒路由**（2026-12-07 修）：回执只是“躺在会话里的事实”，
+	//    不唤醒的话路由那一轮早已 completed，没人读它、也不会说“做完了”。
+	//    症状：路由页永远停在“已派 X 了，它正在做”，用户以为任务没结束。
+	//    WakeSuspended 对 running/awaiting_clarify 返回 false，所以不会
+	//    打断在跑的一轮；只唤醒 AwaitingChild 与 Completed 的路由会话。
+	outbox := superagent.NewOutbox(db, owner, func(ctx context.Context, sessionID, text, detailJSON string) error {
+		if err := svc.AppendGroupNoticeDetail(ctx, sessionID, text, detailJSON); err != nil {
+			return err
+		}
+		// 回执正文已进会话，给路由一个“该说句话了”的提示。
+		// 标题句从回执首行取（「【工单完成·待验收】xxx」），让路由知道是哪种结果。
+		head := strings.SplitN(strings.TrimSpace(text), "\n", 2)[0]
+		svc.WakeSuspended(sessionID, "【系统】有工单回执到达，请查收并向用户交代结果："+head)
+		return nil
+	})
 	outbox.Start(ctx)
 	log.Printf("[bootstrap] superagent: outbox 已启动（群回执重放 + 轮询）")
 

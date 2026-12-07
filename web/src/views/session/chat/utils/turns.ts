@@ -48,7 +48,11 @@ export interface TicketReport {
   ticketId: string
   botId?: string
   botName?: string
+  /** 一句话结论（卡片标题）；没有正文时它就是全部。 */
   brief: string
+  /** 报告卡正文细节（已剥掉结论行与元信息行），按 \n 分行按原行渲染。
+   *  2026-12-07 补：此前只有 brief，卡片只能呈现一句，与设计稿 C 屏差一大截。 */
+  report?: string
   status?: string
   meta?: { read?: number; changed?: number; tested?: boolean; minutes?: number }
   artifacts?: ArtifactRef[]
@@ -251,6 +255,8 @@ export function reportFromEvent(ev: SessionEvent, opts: { routerReply?: boolean 
     botId: parsed.bot_id ? String(parsed.bot_id) : undefined,
     botName: parsed.bot_name ? String(parsed.bot_name) : (ev.tool || undefined),
     brief,
+    // 报告卡正文（后端已剥掉结论行/元信息行）：没有就不渲染，不硬凑空块。
+    report: typeof parsed.report === 'string' && parsed.report.trim() ? parsed.report.trim() : undefined,
     status: parsed.status ? String(parsed.status) : undefined,
     tone: parsed.tone ? String(parsed.tone) : undefined,
     meta: meta

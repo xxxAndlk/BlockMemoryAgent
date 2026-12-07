@@ -523,11 +523,16 @@ func (e *Executor) takeSpent(sessionID, attemptID string) int64 {
 	return delta
 }
 
-// noticeFor 组装群回执（挂群的工单才发；普通会话不产生回执）。
+// noticeFor 组装工单回执。
+//
+// 2026-12-07 修：此前要求 `tk.GroupID != ""` 才发回执。而**单 Worker 任务根本不建群**
+// （群只用于多 Worker 协作），于是路由派出去之后就再也收不到完成报告——
+// 路由页永远停在「已派 X 了，它正在做」，用户看到的就是一句回复就完事。
+// 现在只要求有目标会话（`tk.SessionID`），群回执变成“回执的一种场景”而不是门槛。
 //
 // 文案刻意短：群聊里一条长消息会挤掉上下文。详细过程在工单详情与 attempt 行里。
 func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, attemptID string) *store.OutboxRow {
-	if e == nil || tk == nil || strings.TrimSpace(tk.GroupID) == "" || strings.TrimSpace(tk.SessionID) == "" {
+	if e == nil || tk == nil || strings.TrimSpace(tk.SessionID) == "" {
 		return nil
 	}
 	if e.core == nil || e.core.db == nil {
@@ -561,13 +566,24 @@ func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, atte
 	// detail 是给界面渲染报告卡的结构（S2，2026-12-06）：给它跳转目标与元信息，
 	// 不要让它去解析上面那段给人读的文案。brief = 报告首行（Worker 报告约定的
 	// 「结论：…」，缺失时退回标题），meta 从 summary 的固定行前缀里抽。
+	//
+	// report（2026-12-07 补充）：设计稿 C 屏的报告卡正文是三行细节（改了哪些文件、
+	// 新增了什么、测了什么）——此前 detail 只有一句 brief，前端只能渲一句，
+	// 与设计稿差一大截。这里是**已剥掉结论行与元信息行之后的正文**，
+	// 保持 Worker 自己的分行（前端按行渲染，不自己猜结构）。
 	detail := map[string]any{
-		"ticket_id": tk.ID,
-		"bot_id":    tk.BotID,
+		"ticket_id":  tk.ID,
+		"bot_id":     tk.BotID,
 		"attempt_id": attemptID,
-		"status":    status,
-		"title":     title,
-		"brief":     reportBrief(summary, title),
+		"status":     status,
+		"title":      title,
+		"brief":      reportBrief(summary, title),
+	}
+	if name := e.botName(tk.BotID); name != "" {
+		detail["bot_name"] = name
+	}
+	if body := reportBody(summary); body != "" {
+		detail["report"] = body
 	}
 	if m := reportMeta(summary); len(m) > 0 {
 		detail["meta"] = m

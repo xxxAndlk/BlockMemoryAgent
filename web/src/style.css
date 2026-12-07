@@ -587,6 +587,27 @@ pre {
     pointer-events: none;
   }
 
+  /* 报告卡署名行的小头像（设计稿 C 屏 x=581 y=287 处那个 16px 方块图标）：
+     不是圆头像——它是「执行者」的标识，用方底 + 主色与路由的圆头像区分。 */
+  .wb-avatar-mini {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: var(--bma-primary-soft);
+    color: var(--bma-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* 报告卡（设计稿 C 屏 x=556 y=264，440×158）：比普通气泡宽一档，
+     正文是 13px/1.65 的三行细节。max-width 跟随对话列，不写死像素——
+     设计稿的 440 是那一屏的可用宽度，不是契约（窄屏该自适应）。 */
+  .report-card {
+    max-width: 520px;
+  }
+
   /* 需求胶囊（设计稿 B 屏顶栏右侧：渐变底 + 白字，8px 圆角，高 30px） */
   .wb-pill-goal {
     display: inline-flex;
@@ -730,6 +751,11 @@ pre {
     font-size: 13px;
     color: var(--bma-text-2);
   }
+  /* 任务行的状态色调：设计稿里圆点颜色就是状态色（蓝=执行中、绿=完成、
+     琥珀=等待、红=失败），文字不额外上色 —— 颜色 + 文字 + 形状三重编码。 */
+  .wb-task-line-done  { color: var(--bma-text-2); }
+  .wb-task-line-wait  { color: var(--bma-text-2); }
+  .wb-task-line-fail  { color: var(--bma-text-2); }
 
   /* ---- 面板：1px 边框 + 无阴影 + 8px 圆角 ---- */
   .wb-panel {
@@ -918,6 +944,20 @@ pre {
   .wb-dot-running {
     background: var(--bma-primary);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--bma-primary) 18%, transparent);
+  }
+  /* 任务状态行的圆点语义别名（tone 由 RouterTurn 算，与工单状态一一对应）。
+     设计稿给的光晕是 3.5px（r=7.5 外圈 + r=4 实心），这里用 box-shadow 等价实现。 */
+  .wb-dot-done {
+    background: var(--bma-success);
+    box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--bma-success) 18%, transparent);
+  }
+  .wb-dot-wait {
+    background: var(--bma-warning);
+    box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--bma-warning) 18%, transparent);
+  }
+  .wb-dot-fail {
+    background: var(--bma-danger);
+    box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--bma-danger) 18%, transparent);
   }
 
   /* ---- 键值行：详情页的「标签 : 值」，标签定宽便于纵向对齐 ---- */
