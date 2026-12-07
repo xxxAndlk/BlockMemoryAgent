@@ -712,3 +712,39 @@ func TestExecutorRunRequiresBot(t *testing.T) {
 		t.Errorf("应返回 ErrBotUnavailable（可读原因），got %v", err)
 	}
 }
+
+// TestDispatchFailResult_UnknownRoleIsNotRetryable 派发阶段"永久性失败"必须
+// 明确标成 validation_rejected 并写清"别重试"。
+//
+// 2026-12-07 事故：派发失败时代码返回 okJSON（Success=true，只是载荷里带
+// dispatched=false）。模型看到"没报错"就以为派工成功，下一轮 get_ticket
+// 看到 failed，于是 reroll→assign 再撞——10 轮空转 1.7 万 token。
+func TestDispatchFailResult_UnknownRoleIsNotRetryable(t *testing.T) {
+	r := dispatchFailResult("assign_ticket", errors.New("unknown role: bot_1d898cae6e7d"))
+	if r.Success {
+		t.Fatal("派发失败必须 Success=false（否则模型以为成功了）")
+	}
+	if r.Category != "validation_rejected" {
+		t.Errorf("Category = %q，期望 validation_rejected", r.Category)
+	}
+	if !strings.Contains(r.Error, "不要 reroll") {
+		t.Errorf("错误正文应明确劝阻重试，实际: %q", r.Error)
+	}
+	if !strings.Contains(r.Error, "create_worker") {
+		t.Errorf("错误正文应给出可行出路（换 Bot / 重新造），实际: %q", r.Error)
+	}
+}
+
+// 非永久性错误（临时故障）不能被误标成 validation_rejected——那样模型会放弃重试。
+func TestDispatchFailResult_TransientStaysRetryable(t *testing.T) {
+	r := dispatchFailResult("assign_ticket", errors.New("dial tcp: connection refused"))
+	if r.Success {
+		t.Fatal("失败必须 Success=false")
+	}
+	if r.Category == "validation_rejected" {
+		t.Errorf("临时故障不该标成 validation_rejected（模型会放弃重试）")
+	}
+	if strings.Contains(r.Error, "不要 reroll") {
+		t.Errorf("临时故障不该劝阻重试: %q", r.Error)
+	}
+}

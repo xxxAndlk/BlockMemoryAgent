@@ -286,13 +286,16 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 			// 派发失败不回滚状态：assigned 是事实（已认领），失败原因落 last_error，
 			// 由人决定重摇还是换 Bot。回滚会让"谁认领过"这段审计消失。
 			_ = t.deps.Core.SetLastError(ctx, row.ID, "派发失败: "+err.Error())
-			return okJSON(t.Name(), map[string]any{
-				"ticket_id":      row.ID,
-				"status":         string(row.Status),
-				"bot_id":         row.BotID,
-				"dispatched":     false,
-				"dispatch_error": err.Error(),
-			})
+			// **必须返回 Success=false**（2026-12-07 修）。
+			//
+			// 此前这里返回 okJSON（Success=true），只把 dispatched=false 和
+			// dispatch_error 塞在载荷里。模型的反应是“派工成功了”（工具没报错），
+			// 然后下一轮 get_ticket 看到 failed，就 reroll_ticket 回 ready 再 assign
+			// ——2026-12-07 日志实测这么空转了 10 轮（assign→failed→reroll→assign…），
+			// 烧掉 1.7 万 token。
+			//
+			// 失败要失败得明显，并且把“这个错别重试”写进去。
+			return dispatchFailResult(t.Name(), err)
 		}
 		dispatched = true
 	}
@@ -933,6 +936,29 @@ func assignBlockedReason(st ticket.Status) (string, bool) {
 		return "这张单上次失败了。要重做请先 reroll_ticket 把它摇回 ready，再 assign。", true
 	}
 	return "", false
+}
+
+// dispatchFailResult 派发阶段失败的返回。
+//
+// 关键是 Category：
+//   - 永久性错误（unknown role、Bot 不存在等）→ validation_rejected，且错误
+//     正文明确写「重试无用、该怎么做」，阻断 reroll→assign 死循环；
+//   - 其他（临时性）→ 普通失败，可以重试。
+//
+// 2026-12-07 实测：unknown role 被当成“可重试”，路由 reroll→assign 转了 10 圈。
+func dispatchFailResult(name string, err error) *tool.Result {
+	msg := err.Error()
+	// 永久性错误识别：换多少轮参数都不会变好，除非换 Bot 或修角色。
+	if strings.Contains(msg, "unknown role") || strings.Contains(msg, "角色不存在") {
+		return &tool.Result{
+			Tool: name, Success: false,
+			Error: "这个 Bot 没有可执行的运行时角色（" + msg + "），派了也跑不了。" +
+				"**不要 reroll 重试**：要么换一个现有 Bot（list_bots 查），" +
+				"要么用 create_worker 重新造一个（新建时会同时注册角色）。",
+			Category: "validation_rejected",
+		}
+	}
+	return &tool.Result{Tool: name, Success: false, Error: "派发失败: " + msg}
 }
 
 // rejectResult 参数/前置校验拒绝。

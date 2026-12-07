@@ -17,7 +17,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { createSession, streamSession, sendMessage, getSession } from '@/api/session'
+import { createSession, streamSession, sendMessage, getSession, listSessions } from '@/api/session'
 import { listSessionEvents, type StoredSessionEvent } from '@/api/history'
 import type { Session, SessionEvent } from '@/types'
 import { useRouterTurns } from '@/composables/useRouterTurns'
@@ -164,6 +164,9 @@ async function submit() {
       // 后续：往同一会话追加消息 = 又一次派活（不是"换个话题重开"）
       await sendMessage(activeSessionId.value, goal)
       sessionStatus.value = 'running'
+      // 兜底再写一遍：以前只在 createSession 分支写，于是「后端重启前建的会话」
+      // 刷新后找不到记忆点，页面退回空闲态——用户看到的就是“发出任务了但没展示”。
+      try { localStorage.setItem(ACTIVE_KEY, activeSessionId.value) } catch { /* 隐私模式 */ }
     }
     text.value = ''
     await nextTick()
@@ -217,34 +220,36 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(async () => {
-  await nextTick()
-  inputRef.value?.focus()
-  // 恢复上次的工作台会话：刷新不该让正在办的事"消失"。
-  // 只恢复**未到终态**的（还在跑 / 等答 / 等子 Agent）：已完成的旧会话
-  // 刷新后回空闲态是合理的——那是新一天的新工作台，旧账去历史页翻。
-  let saved = ''
-  try { saved = localStorage.getItem(ACTIVE_KEY) || '' } catch { /* 隐私模式 */ }
-  if (!saved) return
+/** 从一堆会话里挑最该被看见的那个：running > awaiting_child > awaiting_clarify。
+ *  正在干活的最该被看见；只是"可能在等答"的排后面。 */
+function pickFreshest(list: { id: string; kind?: string; status?: string }[]): string {
+  const rank: Record<string, number> = { running: 0, awaiting_child: 1, awaiting_clarify: 2 }
+  const cand = list
+    .filter((s) => (s.kind || '') === 'router_home' && rank[s.status || ''] !== undefined)
+    .sort((a, b) => (rank[a.status || ''] ?? 9) - (rank[b.status || ''] ?? 9))[0]
+  return cand?.id || ''
+}
+
+/** 接上一个会话：拉全量 + 底账兜底 + 挂事件流。返回是否成功。 */
+async function restoreSession(sessionId: string): Promise<boolean> {
   try {
-    const sess = await getSession(saved)
+    const sess = await getSession(sessionId)
     const st = sess.status || ''
     // 恢复范围（2026-12-07 修）：
     //   ① running / awaiting_clarify / awaiting_child —— 活着的工作台，当然恢复；
-    //   ② error —— 进程重启会把在等的会话标成 error（文案“因服务重启中断，
-    //      可发送消息继续”）。这类也必须恢复，否则用户的场景就是：问了一句、
+    //   ② error —— 进程重启会把在等的会话标成 error（文案"因服务重启中断，
+    //      可发送消息继续"）。这类也必须恢复，否则用户的场景就是：问了一句、
     //      路由反问了他、他刷新/重启一下，发现整段对话凭空消失。
     //   ③ completed / cancelled —— 轮次已收口，回空闲态开新工作台；旧账去历史页。
     const recoverable = st === 'running' || st === 'awaiting_clarify' || st === 'awaiting_child' || st === 'error'
-    if (!recoverable) {
-      try { localStorage.removeItem(ACTIVE_KEY) } catch { /* 忽略 */ }
-      return
-    }
+    if (!recoverable) return false
+
+    try { localStorage.setItem(ACTIVE_KEY, sess.id) } catch { /* 隐私模式 */ }
     activeSessionId.value = sess.id
     activeGoal.value = sess.goal || ''
     let restored = sess.events || []
-    // 重启后内存会话只仓建了 3 条（启动/用户消息/运行中断），完整轨迹在底账里。
-    // 内存事件比底账少时以后者为准，否则用户会以为“刚才那条不见了”。
+    // 重启后内存会话只重建了 3 条（启动/用户消息/运行中断），完整轨迹在底账里。
+    // 内存事件比底账少时以后者为准，否则用户会以为"刚才那条不见了"。
     try {
       const bak = await listSessionEvents(sess.id)
       if (bak.events.length > restored.length) {
@@ -257,10 +262,44 @@ onMounted(async () => {
     // 关掉可编辑态，改成一句可操作提示——不能给一个按了没反应的输入框。
     sessionInterrupted.value = st === 'error'
     attachStream(sess.id)
+    return true
   } catch {
-    // 会话被删/后端不可达：静默回空闲态（用户还能重新发一句）
-    try { localStorage.removeItem(ACTIVE_KEY) } catch { /* 忽略 */ }
+    return false
   }
+}
+
+onMounted(async () => {
+  await nextTick()
+  inputRef.value?.focus()
+
+  let saved = ''
+  try { saved = localStorage.getItem(ACTIVE_KEY) || '' } catch { /* 隐私模式 */ }
+
+  // 先试记忆点。但它可能已经过时（悬着很久的旧 error 会话），
+  // 所以 error 态要让位给真正在跑的新会话——否则用户新建任务发出去，
+  // 页面却把一周前的 test 会话搬出来，看起来像"发了没反应"。
+  if (saved) {
+    try {
+      const sess = await getSession(saved)
+      const st = sess.status || ''
+      if (st === 'error') {
+        const list = await listSessions(20).catch(() => [])
+        const fresher = pickFreshest(list)
+        if (fresher && fresher !== saved) {
+          if (await restoreSession(fresher)) return
+        }
+      }
+    } catch { /* 记忆点查不到：走下面的兜底 */ }
+    if (await restoreSession(saved)) return
+  }
+
+  // 没有记忆点 / 记忆点失效（换浏览器、清缓存、会话是重启前建的）时兜底查：
+  // 找一个最近仍在跑的 router_home 会话接上。不这么做的话，用户"发了任务
+  // 但页面什么都没"就无解了——他得自己去历史页翻。
+  try {
+    const freshest = pickFreshest(await listSessions(20))
+    if (freshest) await restoreSession(freshest)
+  } catch { /* 列表不可达：保持空闲态 */ }
 })
 
 onUnmounted(() => { closeStream?.() })

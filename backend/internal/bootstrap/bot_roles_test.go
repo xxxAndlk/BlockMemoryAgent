@@ -378,3 +378,51 @@ func TestDeprecatedFixedRolesNotUsedByBots(t *testing.T) {
 		t.Fatal("roles.yaml 里必须有 domain_agent 段——它是所有 Bot 的复制来源")
 	}
 }
+
+// TestRuntimeBotRoleRegistration 运行时新建的 Bot 必须当场能派工。
+//
+// 2026-12-07 事故：registerBotRoles 只在启动装配时跑一次。create_worker 在
+// 运行期新建的 Bot 只写了 DB + roster.Put，没注册 bot:<id> 运行时角色，
+// 于是 DispatchBoundTask 报「unknown role」——派工必失败，工单直接 failed。
+// 路由的反应是 reroll → assign → failed → reroll，10 轮空转烧掉 1.7 万 token。
+//
+// 修法：create_worker 的 BotCreate 闭包里当场 RoleFor + Register。
+// 这条测试锁住"RoleFor + Register 能成功"这个前提（闭包本身的接线由集成验证覆盖，
+// 它需要真 DB）。
+func TestRuntimeBotRoleRegistration(t *testing.T) {
+	reg := newBotRoleTestRegistry()
+	base := reg.Get(bot.BaseRoleID)
+	if base == nil {
+		t.Fatal("测试注册表缺 domain 基础角色")
+	}
+	catalog := bot.ToolCatalogFunc(func(string) bool { return true })
+
+	// 模拟 create_worker 新建出来的 Bot（只有 DB/roster 里才有，注册表里没有）。
+	spec := bot.BotSpec{
+		ID: "bot_runtime_new", Owner: "u1", Name: "新造的", Duties: "统计文本",
+		Tools: []string{"ReadFile"}, Enabled: true,
+	}
+
+	if got := reg.Get(spec.RuntimeRoleID()); got != nil {
+		t.Fatalf("前提不成立：%s 不该一开始就在注册表里", spec.RuntimeRoleID())
+	}
+
+	def, err := spec.RoleFor(base, catalog)
+	if err != nil {
+		t.Fatalf("RoleFor: %v", err)
+	}
+	if err := reg.Register(def); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	got := reg.Get(spec.RuntimeRoleID())
+	if got == nil {
+		t.Fatalf("运行时新建的 Bot 注册后仍查不到 %s——派工会报 unknown role", spec.RuntimeRoleID())
+	}
+	if got.ID != "bot:bot_runtime_new" {
+		t.Errorf("ID = %q", got.ID)
+	}
+	if !slices.Contains(got.Parents, botRouterRoleIDForTest) {
+		t.Errorf("Parents = %v，缺路由（派工会被 CanCall 拒）", got.Parents)
+	}
+}

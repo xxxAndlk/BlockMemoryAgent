@@ -23,6 +23,7 @@ import (
 
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/bot"
+	"github.com/blockmemory/agent/backend/internal/domain/role"
 	"github.com/blockmemory/agent/backend/internal/domain/subagent"
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/store"
@@ -103,6 +104,7 @@ func wireSuperAgent(
 	roster bot.Roster,
 	disp *subagent.Dispatcher,
 	toolRegistry *tool.Registry,
+	roleRegistry *role.Registry,
 	owner string,
 	workersRoot string,
 ) *superagentWiring {
@@ -203,6 +205,31 @@ func wireSuperAgent(
 			// （Router 的 list_bots 读 roster，Executor 的 roster.Get 也读它）。
 			if roster != nil {
 				roster.Put(spec)
+			}
+			// 运行时角色必须当场注册（2026-12-07 修）：Bot 的派工目标角色 ID 是
+			// bot:<BotID>，必须在 role.Registry 里存在，否则 DispatchBoundTask 报
+			// 「unknown role: bot_xxx」——派工必失败，工单直接落到 failed。
+			//
+			// 此前只有启动时的 buildBotRoster → registerBotRoles 会注册，运行时新建的
+			// Bot 要等下一次重启才生效。用户看到的现象就是：新建 Worker → 派工 → 失败
+			// （unknown role）→ reroll → 再失败，空转十几轮。
+			if roleRegistry != nil {
+				base := roleRegistry.Get(bot.BaseRoleID)
+				if base == nil {
+					return fmt.Errorf("基础角色 %q 不存在（Bot 是它的副本，缺了就没有来源）", bot.BaseRoleID)
+				}
+				var cat bot.ToolCatalog = bot.ToolCatalogFunc(func(name string) bool {
+					return toolRegistry != nil && toolRegistry.Has(name)
+				})
+				def, rerr := spec.RoleFor(base, cat)
+				if rerr != nil {
+					return fmt.Errorf("合成 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
+				}
+				if roleRegistry.Get(def.ID) == nil {
+					if rerr := roleRegistry.Register(def); rerr != nil {
+						return fmt.Errorf("注册 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
+					}
+				}
 			}
 			return nil
 		},

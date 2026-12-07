@@ -1688,7 +1688,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// **必须在 role_tool_gate 之前完成注册**（gate 的 resolver 是延迟取值，注册表
 	// 先于首次 Dispatch 齐备即可）；roles.yaml 里 bot_router 的白名单已含这些工具名，
 	// 注册晚一步 Router 首调就报"未知工具"。
-	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, botOwner, workersRoot)
+	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, roleRegistry, botOwner, workersRoot)
 	if superWiring == nil {
 		log.Printf("[bootstrap] [WARN] SuperAgent 装配跳过（工单能力不可用，其余功能不受影响）")
 	} else if inject, reason := shouldInjectSupervisor(
