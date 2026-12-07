@@ -115,11 +115,23 @@ func (s BotSpec) EffectiveAskBudget() int {
 
 // defaultTools 新建 Bot 不指定工具时给的「标准动手能力」。
 //
-// 只给真做事必需的那些：读写文件、列目录、搜索、跑命令、提问、加载技能。
+// 只给真做事必需的那些：读写文件、列目录、搜索、跑命令、提问、加载技能，
+// 以及 **send_message**（向路由上报能力缺口）。
+//
+// 为什么必须有 send_message（2026-12-07 修）：演示实测里 bot_scout 被派去做
+// 「调研最近 AI 大事」，它只有 ReadFile/ListDir/SearchInFiles，没有联网工具。
+// 它能察觉到「我没这个能力」，但**没有任何通道能告诉路由**，只能在自己的终答里
+// 写一句「我做不了」就收摊——路由看到的是一个“已完成”的工单，用户看到的是一份
+// “查不到”的报告，没人知道真正的原因是“路由派错了人”。
+//
+// 有了 send_message，Worker 就能把缺口上报给路由（bot_router），
+// 由路由决定：给 Worker 挂工具、换一个 Bot、还是问用户。
+//
 // 刻意不含 HTTPGet/HTTPPost（外部内容要先围栏，需要时用户自己加）与任何派发工具。
 var defaultTools = []string{
 	"ReadFile", "WriteFile", "EditFile", "RestoreFile", "ListDir",
 	"SearchInFiles", "RunCommand", "ShowArtifact", "load_skill", "ask_user",
+	"send_message",
 }
 
 // DefaultTools 默认工具面的副本（调用方改动不污染出厂定义）。

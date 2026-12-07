@@ -301,3 +301,64 @@ func TestCreateWorkerSameNameSkippedWhenBotIDGiven(t *testing.T) {
 		t.Error("显式给了 bot_id 时不该再按名字查（会抢走调用方指定的 Bot）")
 	}
 }
+
+// TestCreateWorkerAlwaysGrantsSendMessage 新建 Worker 的工具面必须自动带 send_message。
+//
+// 2026-12-07 事故：路由派 bot_scout 去做「调研最近 AI 大事」，它只有
+// ReadFile/ListDir/SearchInFiles，没有联网工具。它能察觉「我没这个能力」，
+// 但**没有通道告诉路由** —— 只能在终答写一句「我做不了」就收摊。
+// 路由看到的是「已完成」的工单，用户看到一份「查不到」的报告，
+// 没人知道真正原因是「派错了人」。
+//
+// 所以 send_message 是平台硬需求，不能靠模型填 tools 时自觉想起。
+func TestCreateWorkerAlwaysGrantsSendMessage(t *testing.T) {
+	root := t.TempDir()
+	deps, created := newWorkerDeps(t, root)
+	tl := &createWorkerTool{deps: deps}
+
+	// 模型只写了干活要用的工具，完全没提 send_message。
+	res := tl.Execute(context.Background(), map[string]any{
+		"name": "只读侦察", "duties": "查资料",
+		"tools": []any{"ReadFile", "ListDir"},
+	})
+	if !res.Success {
+		t.Fatalf("create_worker 应成功: %s", res.Error)
+	}
+	if len(*created) != 1 {
+		t.Fatalf("应新建 1 个 Bot，got %d", len(*created))
+	}
+	has := false
+	for _, tool := range (*created)[0].Tools {
+		if tool == "send_message" {
+			has = true
+		}
+	}
+	if !has {
+		t.Errorf("Worker 工具面必须自动带 send_message（上报能力缺口的唯一通道），实际: %v",
+			(*created)[0].Tools)
+	}
+}
+
+// TestCreateWorkerDoesNotDuplicateSendMessage 已经写了 send_message 时不重复追加。
+func TestCreateWorkerDoesNotDuplicateSendMessage(t *testing.T) {
+	root := t.TempDir()
+	deps, created := newWorkerDeps(t, root)
+	tl := &createWorkerTool{deps: deps}
+
+	res := tl.Execute(context.Background(), map[string]any{
+		"name": "带上报的", "duties": "查资料并上报",
+		"tools": []any{"ReadFile", "send_message"},
+	})
+	if !res.Success {
+		t.Fatalf("create_worker 应成功: %s", res.Error)
+	}
+	n := 0
+	for _, tool := range (*created)[0].Tools {
+		if tool == "send_message" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("send_message 应恰好出现 1 次，实际 %d 次: %v", n, (*created)[0].Tools)
+	}
+}

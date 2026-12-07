@@ -5565,7 +5565,23 @@ func (s *ReactService) WakeSuspended(parentID, wakeInput string) bool {
 		return false
 	}
 	s.store.mu.Lock()
-	if session.Status != enums.SessionStatusAwaitingChild {
+	// 两档可唤醒（2026-12-07 扩）：
+	//
+	//   ① AwaitingChild——挂起等子 Agent 返回（子 Agent 模型下上级停在那里）。
+	//   ② Completed + 顶层入口是路由——SuperAgent 模型下，**Router 派完工单
+	//      那一轮就结束了**（工单由 Executor 异步跑，不 await）。于是 Worker 中途
+	//      用 send_message 上报能力缺口时，邮件能投进邮箱却没人 drain：实测就是
+	//      “侦察兵说我没联网工具”，而路由完全不知道，用户看到一份“查不到”的
+	//      报告就当完了。
+	//
+	// **只对路由会话放开**，不对所有 completed 会话放开：普通会话的
+	// completed 是“这事已交付”，被一条异步 escalate 拉起来重想没有意义，
+	// 还会白白烧掉一轮（既有测试 TestWakeSuspendedIdempotentOnNonSuspended
+	// 锁的就是这条）。路由不同——它本来就是“有新事实就该重新安排”的角色。
+	switch {
+	case session.Status == enums.SessionStatusAwaitingChild:
+	case session.Status == enums.SessionStatusCompleted && s.isRouterSession(session):
+	default:
 		s.store.mu.Unlock()
 		return false
 	}
@@ -5581,6 +5597,18 @@ func (s *ReactService) WakeSuspended(parentID, wakeInput string) bool {
 	s.store.persistEvents(session)
 	go s.resumeSession(session)
 	return true
+}
+
+// isRouterSession 这个会话的顶层是不是「路由」（SuperAgent 入口）。
+//
+// 用途：判断一个 completed 会话是否应该被异步上报唤醒——只有路由是
+// “有新事实就该重新安排”的角色（见 WakeSuspended）。
+// 存量 superagent_home 也算（S4 迁移期读侧兼容，与 1147/1748 行同口径）。
+func (s *ReactService) isRouterSession(session *reactInternalSession) bool {
+	if session == nil {
+		return false
+	}
+	return session.kind == KindRouterHome || session.kind == KindSuperagentHome
 }
 
 // setSessionError 将会话标记为错误状态，并记录相关事件与持久化。

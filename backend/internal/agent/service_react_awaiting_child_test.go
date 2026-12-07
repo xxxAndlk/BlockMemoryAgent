@@ -296,3 +296,53 @@ func TestWakeOnChildDoneWakesWhenMailboxHasUnread(t *testing.T) {
 		t.Fatalf("llm calls=%d after wake with unread mail, want 2", got)
 	}
 }
+
+// TestWakeSuspendedRoutersCompletedSession 路由会话在 completed 时必须能被唤醒。
+//
+// 2026-12-07 事故：SuperAgent 模型下 Router 派完工单那一轮就结束了（工单由
+// Executor 异步跑，Router 不 await）。于是 Worker 中途用 send_message 上报
+// 能力缺口时，邮件能投进邮箱却没人 drain —— 实测就是"侦察兵说我没联网工具"，
+// 而路由完全不知道，用户看到一份"查不到"的报告就当完了。
+//
+// 同时必须守住另一半：**普通**会话的 completed 仍然不可唤醒（上一批
+// TestWakeSuspendedIdempotentOnNonSuspended 锁的就是这条）——否则任意一条
+// 异步 escalate 都能把已交付的会话拉起来重想一轮，白烧 token。
+func TestWakeSuspendedRoutersCompletedSession(t *testing.T) {
+	llm := &recordingSuspendProvider{responses: []*blades.Message{
+		blades.AssistantMessage("已派发，等待回传"),
+		// 唤醒后那一轮：路由读到 escalate，改派给带联网工具的 Bot。
+		blades.AssistantMessage("收到上报，改派给带联网工具的 Bot"),
+		// 保险再多一条：resume 可能多走一次收口轮。
+		blades.AssistantMessage("已改派"),
+	}}
+	pending := &stubPendingChildren{}
+	pending.n.Store(1)
+	svc, sessionID := newAwaitingChildService(t, llm, pending)
+
+	// 标成路由会话：这是新行为的唯一允许对象。
+	svc.store.mu.Lock()
+	sess := svc.store.sessions[sessionID]
+	if sess == nil {
+		svc.store.mu.Unlock()
+		t.Fatalf("会话 %s 不在 store 里", sessionID)
+	}
+	sess.kind = KindRouterHome
+	svc.store.mu.Unlock()
+
+	pending.n.Store(0)
+	svc.WakeOnChildDone(sessionID)
+	waitForStatus(t, svc, sessionID, enums.SessionStatusCompleted, "completed")
+	before := llm.callCount()
+
+	if ok := svc.WakeSuspended(sessionID, "【系统】有 Agent 发来升级请求（escalate），请查收邮箱处置。"); !ok {
+		t.Fatal("路由会话 completed 时必须可被唤醒（否则 Worker 的能力缺口上报永远没人处理）")
+	}
+	// 唤醒后 resumeSession 是异步的：等它真的多调一次模型，而不是卡某个终态名。
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && llm.callCount() <= before {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := llm.callCount(); got <= before {
+		t.Fatalf("llm calls=%d，期望 > %d（唤醒后应真的跑了一轮）", got, before)
+	}
+}

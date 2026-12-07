@@ -169,12 +169,20 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 			return rejectResult(t.Name(), "tools 不能为空：给这个 Worker 指定它干活要用的工具（如 ReadFile/WriteFile/RunCommand；"+
 				"监听类任务用 ask_user/send_message 这类不碰文件的）")
 		}
-		// 派发工具硬拒：Router 不能通过造人绕过"Worker 不派兵"。
+		// 派发工具硬拒：Router 不能通过造人绕过“Worker 不派兵”。
 		for _, name := range toolList {
 			if bot.ForbiddenTool(name) {
 				return rejectResult(t.Name(), fmt.Sprintf("工具 %s 不能给 Worker：Worker 不派兵（工单是唯一执行单元）。拆活由你用 split_ticket 做", name))
 			}
 		}
+		// **send_message 强制池**（2026-12-07 修）：Worker 碰到能力边界时必须有通道
+		// 把缺口上报给路由。模型写 tools 时不会想到这项（它只想着“干活要什么工具”），
+		// 结果实测就是：被派去做需要联网的调研 → 发现自己没联网工具 → 只能在自己
+		// 终答里写一句“我做不了” → 路由看工单是“已完成”，用户看到一份“查不到”的报告，
+		// 没人知道真正原因是“派错了人”。
+		//
+		// 这是平台上的一条硬需求（不是可选能力），所以在这直接补上，不靠模型自觉。
+		toolList = ensureTool(toolList, "send_message")
 	}
 
 	// ---- 3. 目录 ----
@@ -296,6 +304,19 @@ func argStringSlice(args map[string]any, key string) []string {
 		return out
 	}
 	return nil
+}
+
+// ensureTool 确保工具面里有 name（不重复追加）。
+//
+// 用于“平台上必须有”的工具：不靠模型自觉填写，装配时直接补上。
+// 当前只有 send_message（Worker → 路由的能力缺口上报通道）。
+func ensureTool(list []string, name string) []string {
+	for _, s := range list {
+		if s == name {
+			return list
+		}
+	}
+	return append(list, name)
 }
 
 // argBool 取布尔参数（JSON 里可能是 bool 也可能是字符串）。
