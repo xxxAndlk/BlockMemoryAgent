@@ -151,6 +151,16 @@ Key rules: `pkg/*` must not import `internal/*`; infrastructure must not import 
 - Per-package `_test.go` exist for `agent`, `board`, `mailbox`, `skill`, `soul`, `config`, `model`, `logger`, `domain/tool`, `domain/role`, `domain/memory`, `domain/subagent`, `server`, `bootstrap`, `store`, `retriever`, `plugins` - run when touching those packages. (History: `watchdog`/`memory`/`graph`/`runtime` packages were deleted in the ReAct refactor.)
 - **`test/` 模块已重建**（2026-09-24 复核，37 个 `_test.go`）：`test/coding`（编程场景）/ `test/api`（HTTP 端点）/ `fixtures`（共享基建），31 文件带 `//go:build integration` 标签，跑法 `cd test && GOTOOLCHAIN=local go test ./...`（纯单测）或 `-tags integration ./...`（需 PG+Redis，fixtures 经 `docker/docker-compose.test.yml` 起共享容器：隔离端口 PG 55432 / Redis 56380 — never the dev instance 5432/6380，VECTOR(1024)，每包独立库）。eval 套件仍以 build tag `eval` 对真实 LLM 跑（花费 credits；knobs `EVAL_FILTER`/`EVAL_RUNS`/`JUDGE_*`）。`.github/workflows/ci.yml` 的 nightly PG+Redis job 待挂回。
 
+## SuperAgent 派工硬约束（2026-12-07，`ac26638`）
+
+死循环事故沉淀出三条写代码时必须守的规矩（当时四环相扣：预检在后、脏 Bot 落库、失败分类错、前端无退出条件）：
+
+- **预检必须在任何状态写入之前**：`assign_ticket` 的 `BotDispatchable`（`bot:<id>` 是否在角色注册表）先于 `UpdateTicketFields` / `Transition`。一次注定失败的派发不该把工单推成 `assigned→failed`——那会让模型只能 `reroll` 重来。
+- **凡「先落库再校验」先问：校验失败时库被污染了吗**：`BotCreate`（`bootstrap/superagent_wire.go`）必须先 `spec.RoleFor(base, catalog)` 合成角色（它才是校验「tools 每个名字真实存在」的地方），成功后才 `UpsertBot` + `roster.Put` + `Register`。否则 `create_worker` 会造出**引用不存在工具名**（`SearchWeb`/`http_get`/`web_search`）的脏 Bot，落进名册后 `assign` 恒报 `unknown role`。
+- **失败分类只收「改参数能修好」的错**：`validation_rejected` 计入连续拒绝计数，5 次触发 `tool.ErrLoopExit` **强退整个任务**。能力缺失 / 角色缺失 / 环境问题一律 `execution_failed`，文案里写清「不要 reroll」并给出可行出路（列出真正能派工的 Bot）。
+- **前端「还在跑」的默认分支必须有退出条件**：`RouterTurn.vue` 的 `failed`（会话 `error` 且本轮无 `router_reply`/`ticket_result`/`clarify`）**必须排在 `inFlight` 之前**——失败的任务一定有过 `tool_call`，否则 `inFlight` 恒 true、失败卡永不显示，用户看到的就是「正在安排…」永不结束。路由页另有 5s 状态兜底轮询（SSE 被强退时可能不带 `finalStatus`）。
+- 相关测试：`TestAssignTicket_PreflightDoesNotDirtyTicket`、`TestDispatchFailResult_UnknownRoleIsNotRetryable`；逐项复盘见 `doc/变更.md` 2026-12-07（五）。
+
 ## Agent 编排页
 
 会话页第三个主视图 `?view=orch`（选中态 `?agent=<inst_id>`，可分享/刷新恢复）：左树图（自绘 SVG tidy 布局，零图库）+ 右单 Agent 对话面板。设计/计划：`docs/superpowers/specs/2026-09-11-agent-orch-board-design.md` + `docs/superpowers/plans/2026-09-11-agent-orch-board.md`。
