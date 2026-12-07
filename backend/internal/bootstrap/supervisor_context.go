@@ -38,11 +38,19 @@ const (
 
 // supervisorContextBlock 渲染总管入口每轮注入的两段（群成员名册 + 工单索引）。
 //
-// groupID 为空返回空串（零注入）：没挂群的会话不是总管入口，不该看到群里的事。
+// groupID 为空时有两条分支（2026-12-07 修）：
+//   - 会话挂了群 → 名册 + 该群工单索引（原行为）；
+//   - **会话没群但是路由首页（router_home）→ 只出该 owner 的全部在办工单索引**。
+//     路由会话本身不挂群（它把活派给 Worker，群只在多人协作时才建），旧代码在
+//     groupID=="" 时一律返回空串，导致路由**从来没拿到过【工单索引】**——它只能靠
+//     get_ticket 一轮轮猜工单在什么状态，猜错就 assign_ticket，撞上
+//     「pending_acceptance 不能派工」再 reroll 重试，同一个任务空转了 20 多轮
+//     （2026-12-07 实测日志：11 次 get_ticket + 3 次 assign 全部 illegal transition）。
+//
 // 查询失败只告警并跳过该段——上下文缺失不该让会话起不来。
 func supervisorContextBlock(ctx context.Context, db *sql.DB, owner, groupID string) string {
 	groupID = strings.TrimSpace(groupID)
-	if db == nil || groupID == "" {
+	if db == nil {
 		return ""
 	}
 
@@ -66,13 +74,17 @@ func supervisorContextBlock(ctx context.Context, db *sql.DB, owner, groupID stri
 	}
 	return strings.Join(parts, "\n\n")
 }
-
 // renderGroupRoster 渲染【群成员名册】。
 //
 // 只列**在群成员**（left_at 为 NULL）：派工只能派成员，把全量 Bot 列给模型看是
 // 故意让它在名单外挑人——挑中了还要被拒一次，白烧一轮。工具箱里的 list_bots
 // 同样按群过滤（见 wireSuperAgent 的 BotList 闭包）。
 func renderGroupRoster(ctx context.Context, db *sql.DB, owner, groupID string) string {
+	// 无群的会话（路由首页）没有“群成员”概念：它的可用工人是**整个花名册**，
+	// 那个列表由 list_bots 工具提供，不用在这里再占预算。
+	if strings.TrimSpace(groupID) == "" {
+		return ""
+	}
 	members, err := store.ListGroupMembers(ctx, db, groupID)
 	if err != nil {
 		log.Printf("[bootstrap] supervisor roster: group=%s err=%v", groupID, err)
@@ -132,6 +144,9 @@ func renderTicketIndex(ctx context.Context, db *sql.DB, owner, groupID string) s
 		showing = append(showing, r)
 	}
 	if active == 0 {
+		if strings.TrimSpace(groupID) == "" {
+			return "【工单索引】\n（当前没有在办工单：新需求直接开工单）"
+		}
 		return "【工单索引】\n（本群暂无在办工单）"
 	}
 	lines := make([]string, 0, len(showing))
@@ -140,15 +155,51 @@ func renderTicketIndex(ctx context.Context, db *sql.DB, owner, groupID string) s
 		if bot == "" {
 			bot = "未派"
 		}
-		lines = append(lines, fmt.Sprintf("- %s｜%s｜bot=%s｜id=%s",
-			ticket.Status(r.Status).Label(), truncateRunesText(r.Title, 40), bot, r.ID))
+		st := ticket.Status(r.Status)
+		// 状态后附「下一步」：只给状态名不够——模型看到“待验收”仍会反射式 assign，
+		// 撞上 illegal transition 后再 reroll 重试（2026-12-07 实测空转 20 轮）。
+		// 把“这个状态该做/不该做什么”直接写在索引行里，比让模型自己推可靠。
+		lines = append(lines, fmt.Sprintf("- %s｜%s｜bot=%s｜id=%s%s",
+			st.Label(), truncateRunesText(r.Title, 40), bot, r.ID, ticketNextStepHint(st)))
 	}
-	head := "【工单索引】\n本群在办工单（状态｜标题｜工单号｜负责 Bot）："
+	// 无群（路由首页）：索引范围是全 owner（工单不挂群时 group_id 为空，
+	// ListTicketsFilter 里空 GroupID = 不加过滤）；表头也相应改口径。
+	head := "【工单索引】\n本群在办工单（状态｜标题｜负责 Bot｜工单号）："
+	if strings.TrimSpace(groupID) == "" {
+		head = "【工单索引】\n在办工单（状态｜标题｜负责 Bot｜工单号）："
+	}
 	body := head + "\n" + strings.Join(lines, "\n")
 	if active > len(showing) {
 		body += fmt.Sprintf("\n（另有 %d 张未列出，用 list_tickets 查看）", active-len(showing))
 	}
 	return body
+}
+
+// ticketNextStepHint 返回状态对应的「下一步该做什么」短提示。
+//
+// 这些提示**不是**让模型自己决定路线的建议，而是状态机的硬事实：
+// 待验收的单只能等用户 /accept 或 /return（或你 reroll），再 assign 一定失败；
+// failed 的单要 reroll 回 ready 后重新派工；running 的单不能重派（会双跑烧钱）。
+func ticketNextStepHint(st ticket.Status) string {
+	switch st {
+	case ticket.StatusPendingAcceptance:
+		return "（已完成待验收：**不要再 assign**，等用户 /accept 或 /return）"
+	case ticket.StatusRunning, ticket.StatusAssigned:
+		return "（在跑：**不要重派**，会双跑）"
+	case ticket.StatusFailed:
+		return "（失败：要重做就先 reroll_ticket 回 ready 再 assign）"
+	case ticket.StatusBlocked:
+		return "（阻塞：先解决依赖）"
+	case ticket.StatusWaitingHuman:
+		return "（在等用户回答 Worker 的提问）"
+	case ticket.StatusAwaitingRouter:
+		return "（Worker 触限等你决定续跑）"
+	case ticket.StatusDiscussing:
+		return "（讨论中：/resume 才恢复执行）"
+	case ticket.StatusStopped:
+		return "（常驻任务已停：要恢复就重启它）"
+	}
+	return ""
 }
 
 // listGroupMemberBots 列出群内在用（enabled）的 Bot，供 list_bots 工具按群过滤。

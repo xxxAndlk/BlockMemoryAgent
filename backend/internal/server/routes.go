@@ -14,6 +14,7 @@ func RegisterSessionRoutes(rg gin.IRouter, m *SessionManager) {
 	// 历史账本（按天的轮次投影，2026-12-06）：历史页「按天 → 按每次用户发送」的数据源。
 	// 不进 /sessions 子资源树，因为它是跨会话的读模型，不是某个会话的属性。
 	rg.GET("/history/turns", m.HandleHistoryTurns)
+	rg.GET("/history/sessions/:id/events", m.HandleSessionEvents)
 
 	rg.GET("/sessions", m.HandleListSessions)
 	rg.POST("/sessions", m.HandleCreateSession)

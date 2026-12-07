@@ -23,6 +23,10 @@ type fakeTurnStore struct {
 	gotDays   int
 	gotLimit  int
 	gotKeywrd string
+	// 按会话取底账事件（2026-12-07 新增）
+	events    []store.SessionEventRecord
+	eventsErr error
+	gotEventsID string
 }
 
 func (f *fakeTurnStore) ListHistoryTurns(_ context.Context, days, limit int, keyword string) ([]store.HistoryTurn, error) {
@@ -34,11 +38,17 @@ func (f *fakeTurnStore) CountHistoryTurns(_ context.Context, days int) (int, err
 	return f.total, f.countErr
 }
 
+func (f *fakeTurnStore) GetEvents(_ context.Context, sessionID string) ([]store.SessionEventRecord, error) {
+	f.gotEventsID = sessionID
+	return f.events, f.eventsErr
+}
+
 func newHistoryRouter(st HistoryTurnStore) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	m := &SessionManager{historyStore: st}
 	r.GET("/history/turns", m.HandleHistoryTurns)
+	r.GET("/history/sessions/:id/events", m.HandleSessionEvents)
 	return r
 }
 
@@ -133,6 +143,67 @@ func TestHistoryTurns_CountErrorDegrades(t *testing.T) {
 func TestHistoryTurns_ListError(t *testing.T) {
 	st := &fakeTurnStore{listErr: errors.New("db down")}
 	w := getTurns(t, newHistoryRouter(st), "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d", w.Code)
+	}
+}
+
+// --- 会话底账事件（2026-12-07）--------------------------------------------
+
+// 未接线 → 503（TUI 本地服务无 PG）。
+func TestSessionEvents_NotWired(t *testing.T) {
+	r := newHistoryRouter(nil)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions/s1/events", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503, got %d", w.Code)
+	}
+}
+
+// 正常路径：透传底账事件 + total，并把会话 id 传给存储层。
+//
+// 这条端点是"用户以为消息丢了"的根治手段：重启后内存会话只重建 3 条，
+// 完整轨迹仍在本端点直读的底账表里。
+func TestSessionEvents_OK(t *testing.T) {
+	st := &fakeTurnStore{events: []store.SessionEventRecord{
+		{Seq: 1, Type: "system"},
+		{Seq: 2, Type: "user_message", Message: "看看最近的AI大事"},
+		{Seq: 3, Type: "clarify"},
+	}}
+	r := newHistoryRouter(st)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions/sess-x/events", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if st.gotEventsID != "sess-x" {
+		t.Fatalf("session id not passed through: %q", st.gotEventsID)
+	}
+	var body struct {
+		SessionID string                   `json:"session_id"`
+		Total     int                      `json:"total"`
+		Events    []store.SessionEventRecord `json:"events"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body.Total != 3 || len(body.Events) != 3 {
+		t.Fatalf("want 3 events, got total=%d len=%d", body.Total, len(body.Events))
+	}
+	if body.Events[2].Type != "clarify" {
+		t.Fatalf("事件顺序/内容不对: %+v", body.Events[2])
+	}
+}
+
+// 存储层失败 → 500（不能静默返回空列表，否则页面显示"这一轮没有回执"）。
+func TestSessionEvents_StoreError(t *testing.T) {
+	st := &fakeTurnStore{eventsErr: errors.New("db down")}
+	r := newHistoryRouter(st)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions/s1/events", nil)
+	r.ServeHTTP(w, req)
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("want 500, got %d", w.Code)
 	}

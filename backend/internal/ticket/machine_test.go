@@ -33,6 +33,13 @@ func TestTransitionTableMatchesPlan(t *testing.T) {
 		"blocked->ready":          true,
 		"backlog->blocked":        true,
 		"failed->ready":           true, // 重摇
+		// 常驻任务的停止与复活（S6，2026-12-06）：
+		// stopped 不进 IsActive、不挂完成回调，只有用户显式停/起才动。
+		"running->stopped": true,
+		"stopped->running": true,
+		// stopped 虽然在 IsTerminal 里（不再占 Worker 槽、不挂回调），
+		// 但状态机仍留了一条 stopped→cancelled，供用户彻底取消常驻任务。
+		"stopped->cancelled": true,
 	}
 	// 取消边：全部非终态 → cancelled
 	for _, s := range AllStatuses() {
@@ -303,7 +310,10 @@ func TestAllowedNext(t *testing.T) {
 	next := AllowedNext(StatusRunning)
 	want := map[Status]bool{StatusDiscussing: true, StatusWaitingHuman: true,
 		StatusAwaitingRouter: true, StatusPendingAcceptance: true,
-		StatusFailed: true, StatusBlocked: true, StatusCancelled: true}
+		StatusFailed: true, StatusBlocked: true, StatusCancelled: true,
+		// 常驻任务显式停止（S6）：running → stopped 是用户/路由发起的主动动作，
+		// 不是失败；复活走 stopped → running，不重新派工。
+		StatusStopped: true}
 	if len(next) != len(want) {
 		t.Fatalf("running 可达目标 %v", next)
 	}

@@ -8,10 +8,12 @@
 //
 // 所以这里刻意不 import AssistantTurn / ThinkChain：
 // 只渲染用户胶囊 + 路由结论卡（有 ticket 时带「前往详细报告」）。
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import type { SessionEvent } from '@/types'
 import { reportFromEvent, type TicketReport } from '@/views/session/chat/utils/turns'
+import { submitClarify } from '@/views/session/chat/utils/clarifySubmit'
 
 const props = defineProps<{
   turn: SessionEvent[]
@@ -19,9 +21,14 @@ const props = defineProps<{
   startIndex?: number
   /** 所属会话 ID（跳 Worker 详情页时带上，便于回跳）。 */
   sessionId?: string
+  /** 会话因进程重启中断：提问通道已失效，问答卡改成只读提示。 */
+  interrupted?: boolean
 }>()
 
-const emit = defineEmits<{ (e: 'open-session', index: number): void }>()
+const emit = defineEmits<{
+  (e: 'open-session', index: number): void
+  (e: 'clarify-sent'): void
+}>()
 
 const router = useRouter()
 
@@ -52,6 +59,51 @@ const report = computed<TicketReport | null>(() => {
 
 /** 仍在处理的迹象：有 assistant_text / tool_call 但还没有回执。 */
 const inFlight = computed(() => !report.value && props.turn.some((e) => e.kind === 'tool_call' || e.kind === 'assistant_text'))
+
+/**
+ * 等用户回答的提问（2026-12-07 修）：
+ *   路由调了 ask_user 后会话状态是 awaiting_clarify，事件流里是
+ *   clarify_detail（长上下文）+ clarify（问题本身）两条。
+ *   此前 RouterTurn 只认 router_reply / ticket_result，于是提问被当成
+ *   "还在跑"，页面永远停在「正在安排…」——用户实证：一条"看看最近的AI大事"
+ *   卡了半天，其实路由早在等一个回答。
+ */
+const clarifyQuestion = computed(() => {
+  if (report.value) return null
+  for (let i = props.turn.length - 1; i >= 0; i--) {
+    const ev = props.turn[i]
+    if ((ev.type === 'clarify' || ev.kind === 'clarify') && ev.agent !== 'User') return ev
+  }
+  return null
+})
+
+/** 提问的长上下文（如「为什么需要你确认」的那段说明）。 */
+const clarifyDetail = computed(() => {
+  const arr = props.turn.filter((e) => e.kind === 'clarify_detail' && (e.message || '').trim())
+  return arr[arr.length - 1]?.message || ''
+})
+
+/** 问题正文：剥掉后端 "Agent 提问: " 前缀。 */
+const questionText = computed(() => (clarifyQuestion.value?.message || '').replace(/^Agent 提问[:：]\s*/, ''))
+
+const answerDraft = ref('')
+const answerSubmitting = ref(false)
+
+async function submitAnswer() {
+  const ans = answerDraft.value.trim()
+  if (!ans || answerSubmitting.value || !props.sessionId) return
+  answerSubmitting.value = true
+  try {
+    await submitClarify(props.sessionId, { answer: ans })
+    answerDraft.value = ''
+    emit('clarify-sent')
+  } catch (e) {
+    // 失败保留草稿：网络抖一下不该让用户重打
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    answerSubmitting.value = false
+  }
+}
 
 /** 中间正文（模型「口播一句→调工具」那段）：没有回执时作为唯一的可读进展。 */
 const interim = computed(() => {
@@ -109,8 +161,40 @@ const toneClass = computed(() => {
       <div class="flex-1 min-w-0">
         <div class="text-[11.5px] text-ink-3 mb-1">路由</div>
 
+        <!-- 等用户回答：提问卡（优先于"正在安排"——路由在等你，不是在干活） -->
+        <div v-if="clarifyQuestion" class="wb-glow">
+          <div class="wb-glow-inner px-3 py-2.5">
+            <div v-if="clarifyDetail" class="text-[12px] text-ink-3 leading-[1.6] whitespace-pre-wrap mb-2">
+              {{ clarifyDetail }}
+            </div>
+            <div class="text-[13.5px] leading-[1.65] text-ink whitespace-pre-wrap">{{ questionText }}</div>
+            <!-- 中断态：提问通道已失效，不给一个按了没反应的输入框 -->
+            <div v-if="interrupted" class="mt-2.5 flex items-center gap-3">
+              <span class="text-[12px] text-warning">服务重启过，这个提问已失效</span>
+              <button type="button" class="text-[12px] text-primary hover:text-primary-hover transition-colors"
+                      @click="openFull">
+                去完整对话继续 ›
+              </button>
+            </div>
+            <div v-else class="mt-2.5 flex items-end gap-2">
+              <textarea
+                v-model="answerDraft"
+                :rows="2"
+                placeholder="直接回我一句就行…"
+                class="flex-1 px-2.5 py-2 rounded-card border border-line bg-sunken text-[13px] leading-[1.6] text-ink resize-none outline-none placeholder:text-ink-3 focus:border-primary"
+                :disabled="answerSubmitting"
+                @keydown.enter.exact.prevent="submitAnswer"
+              />
+              <button type="button" class="wb-btn-grad shrink-0" :disabled="!answerDraft.trim() || answerSubmitting"
+                      @click="submitAnswer">
+                {{ answerSubmitting ? '发送中…' : '回答' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- 有回执：一句话结论 + （有票时）前往详细报告 -->
-        <div v-if="report" class="wb-glow">
+        <div v-else-if="report" class="wb-glow">
           <div class="wb-glow-inner px-3 py-2">
             <div class="text-[13.5px] leading-[1.65] whitespace-pre-wrap" :class="toneClass">{{ report.brief }}</div>
             <div class="flex items-center gap-3 mt-1.5">
@@ -128,7 +212,7 @@ const toneClass = computed(() => {
           </div>
         </div>
 
-        <!-- 没回执：还在跑（显示最后一句中间正文，让用户看见它在动） -->
+        <!-- 没回执也没提问：还在跑（显示最后一句中间正文，让用户看见它在动） -->
         <div v-else-if="inFlight || interim" class="wb-glow">
           <div class="wb-glow-inner px-3 py-2">
             <div class="flex items-center gap-2 text-[13px] text-ink-2">

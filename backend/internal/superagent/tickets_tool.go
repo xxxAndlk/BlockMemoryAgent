@@ -242,6 +242,15 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	if err != nil {
 		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", ticketID, err))
 	}
+	// 前置状态守卫（2026-12-07）：先把“这个状态能不能派工”说清楚。
+	//
+	// 不写这道守卫时，路由在 pending_acceptance 上会先被 UpdateTicketFields 改写
+	// bot_id（脏写）、再撞 illegal transition；模型拿到一句千篇一律的错误，就换一个
+	// bot 重试，再 reroll 再试——2026-12-07 实测同一张单空转 20 多轮。
+	// 这里直接回“它是什么状态、下一步只能做什么”，模型不用猜。
+	if msg, ok := assignBlockedReason(ticket.Status(row.Status)); ok {
+		return rejectResult(t.Name(), msg)
+	}
 	if row.Status == string(ticket.StatusBacklog) {
 		if row, err = t.deps.Core.Transition(ctx, TransitionRequest{
 			TicketID: ticketID,
@@ -891,6 +900,39 @@ func okJSON(name string, v map[string]any) *tool.Result {
 		return failResult(name, err)
 	}
 	return &tool.Result{Tool: name, Success: true, Output: string(b)}
+}
+
+// assignBlockedReason 判断某个状态现在能不能派工；不能就给出「下一步只能做什么」。
+//
+// 这是状态机的硬事实，不是建议：这些状态下 status→assigned 在 transitions 表里
+// 根本不存在，调用必然失败。提前返回可读理由，比让模型撞 "illegal transition"
+// 后反复换 bot 重试省下十几轮 token（2026-12-07 实测）。
+func assignBlockedReason(st ticket.Status) (string, bool) {
+	switch st {
+	case ticket.StatusPendingAcceptance:
+		return "这张单已经做完了，在等用户验收（/accept 收下、/return 退回）。" +
+			"不要重派：要重做请先 reroll_ticket 回 ready，或等用户退回后系统自动重派。", true
+	case ticket.StatusRunning, ticket.StatusAssigned:
+		return "这张单正在跑（已有人接），重派会让两个 Worker 双跑烧两份钱。" +
+			"要看进度用 get_ticket / list_tickets。", true
+	case ticket.StatusDone:
+		return "这张单已经验收完成，不需要再派。新需求请另开一张。", true
+	case ticket.StatusCancelled:
+		return "这张单已取消，不能再派。新需求请另开一张。", true
+	case ticket.StatusWaitingHuman:
+		return "这张单在等用户回答 Worker 的提问，答完会自动继续，不用重派。", true
+	case ticket.StatusAwaitingRouter:
+		return "这张单的 Worker 触限了，在等你决定续跑（不是重派）。", true
+	case ticket.StatusDiscussing:
+		return "这张单在讨论中（用户要求先聊）。要开工请用 /resume 恢复。", true
+	case ticket.StatusStopped:
+		return "这是已停止的常驻任务，重派不会恢复它。要恢复请重启它。", true
+	case ticket.StatusBlocked:
+		return "这张单阻塞在依赖上，先解决依赖（依赖就绪后会自动回 ready）。", true
+	case ticket.StatusFailed:
+		return "这张单上次失败了。要重做请先 reroll_ticket 把它摇回 ready，再 assign。", true
+	}
+	return "", false
 }
 
 // rejectResult 参数/前置校验拒绝。

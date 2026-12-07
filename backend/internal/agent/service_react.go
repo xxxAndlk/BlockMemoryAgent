@@ -2458,6 +2458,10 @@ func (s *ReactService) ApprovalHook() tool.ApprovalHookFunc {
 
 		s.store.addEventDetail(sess, eventkind.Clarify, "System", question, "", "", "", "", "", true, report)
 
+		// 提问/审批挂起即落库（2026-12-07 数据丢失修）：等待用户可能跨进程重启，
+		// 不在此刻落库的话这一轮轨迹只在内存里，进程一退全没（实测丢 147 条）。
+		s.store.persistEvents(sess)
+
 		// 等待用户期间保活：阻塞等答复时周期性刷新该 Agent 心跳（沿父链冒泡），
 		// 巡检不会把"等用户操作"误判假死——一直等到用户答复或会话取消为止。
 		keepalive := s.startUserWaitKeepalive(ctx)
@@ -3221,6 +3225,17 @@ func (s *ReactService) AskUserHook() tool.AskUserHookFunc {
 			s.ticketAskFn(ctx, sid, tool.AgentIDFromContext(ctx), question)
 		}
 
+		// 提问即落库（2026-12-07 数据丢失修）。
+		//
+		// 此前挂起后事件只在内存：`persistEvents` 的调用点全在轮次结束/终态，
+		// ask_user 一挂起就不走那些路径。进程一退（重启/崩溃/关窗），这一整轮
+		// 的轨迹（实测 147 条事件：11 次 get_ticket、3 次 assign、reroll……）
+		// 全丢，库里只剩会话启动 + 用户消息 2 条。用户刷新后看到"我发的那条
+		// 不见了"就是这个原因——它其实是在内存里被抹掉的。
+		//
+		// 等待用户可能是一夜，期间进程很可能重启；所以必须在这个边界落库。
+		s.store.persistEvents(sess)
+
 		select {
 		case <-ctx.Done():
 			s.store.mu.Lock()
@@ -3313,6 +3328,10 @@ func (s *ReactService) EscalateGearHook() tool.EscalateGearHookFunc {
 		report := clarifyReportJSON(strings.TrimSpace(sess.StreamingText))
 		s.store.mu.Unlock()
 		s.store.addEventDetail(sess, eventkind.Clarify, "System", question, "", "", "", "", "", true, report)
+
+		// 提问/审批挂起即落库（2026-12-07 数据丢失修）：等待用户可能跨进程重启，
+		// 不在此刻落库的话这一轮轨迹只在内存里，进程一退全没（实测丢 147 条）。
+		s.store.persistEvents(sess)
 
 		select {
 		case <-ctx.Done():

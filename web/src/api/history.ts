@@ -70,3 +70,39 @@ export function groupTurnsByDay(turns: HistoryTurn[]): { day: string; label: str
   }
   return [...map.entries()].map(([day, list]) => ({ day, label: dayLabel(day), turns: list }))
 }
+
+/** 底账里的一条会话事件（后端 store.SessionEventRecord 的 JSON 形状）。 */
+export interface StoredSessionEvent {
+  type: string
+  agent: string
+  message: string
+  kind: string
+  tool: string
+  tool_path: string
+  tool_output: string
+  tool_error: string
+  success: boolean
+  timestamp: string
+  prompt: string
+  input_tokens: number
+  output_tokens: number
+  detail_json?: string
+}
+
+export interface SessionEventsResponse {
+  session_id: string
+  events: StoredSessionEvent[]
+  total: number
+}
+
+/**
+ * 直接从底账读某会话的完整事件流水。
+ *
+ * 为什么不用 `GET /api/sessions/:id`：那个端点的事件来自**内存会话对象**。
+ * 进程重启后内存会话是从 `session_history` 重建的，只带 3 条
+ * （会话启动 / 用户消息 / “运行中断”），完整轨迹仍在 `session_events` 表里
+ * ——用户会以为"我刚发的那条不见了"，其实一直在库里（2026-12-07 实证）。
+ */
+export function listSessionEvents(sessionId: string): Promise<SessionEventsResponse> {
+  return fetchJson<SessionEventsResponse>(`/history/sessions/${encodeURIComponent(sessionId)}/events`)
+}

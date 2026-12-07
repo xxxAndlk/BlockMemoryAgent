@@ -31,6 +31,10 @@ import (
 type HistoryTurnStore interface {
 	ListHistoryTurns(ctx context.Context, days, limit int, keyword string) ([]store.HistoryTurn, error)
 	CountHistoryTurns(ctx context.Context, days int) (int, error)
+	// GetEvents 读某会话的完整事件流水（从底账表，不读内存）。
+	// 路由页刷新恢复靠它：重启后内存会话只从 session_history 重建 3 条
+	// （启动/用户消息/运行中断提示），完整轨迹仍在 session_events 里。
+	GetEvents(ctx context.Context, sessionID string) ([]store.SessionEventRecord, error)
 }
 
 const (
@@ -88,4 +92,33 @@ func (m *SessionManager) HandleHistoryTurns(c *gin.Context) {
 		"days":  days,
 		"limit": limit,
 	})
+}
+
+// HandleSessionEvents 处理 GET /api/history/sessions/:id/events。
+//
+// 为什么要单独一个端点（2026-12-07）：
+// GET /api/sessions/:id 的事件来自**内存会话对象的 a.Events**；进程重启后那些
+// 会话是从 session_history 重建的，只带 3 条（会话启动 / 用户消息 / “运行中断”），
+// 完整轨迹（148 条）仍躺在 session_events 底账里。路由页刷新后如果只读内存，
+// 用户会以为“我刚才发的那条不见了”——实际上它一直在库里。
+//
+// 本端点直读底账表，与内存状态无关：会话活着死了都能翻。
+func (m *SessionManager) HandleSessionEvents(c *gin.Context) {
+	if m.historyStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "会话事件未接线（未配置 PostgreSQL 持久化）"})
+		return
+	}
+	id := c.Param("id")
+	if id == "" {
+		c.String(http.StatusBadRequest, "缺少会话 id")
+		return
+	}
+	records, err := m.historyStore.GetEvents(c.Request.Context(), id)
+	if err != nil {
+		m.logError(c.Request.Context(), "get session events", err)
+		c.String(http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	// 直接透传存储层结构（字段名已带 json tag，前端少一层映射）。
+	c.JSON(http.StatusOK, gin.H{"session_id": id, "events": records, "total": len(records)})
 }

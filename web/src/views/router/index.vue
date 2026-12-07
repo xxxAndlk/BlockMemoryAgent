@@ -17,7 +17,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { createSession, streamSession, sendMessage } from '@/api/session'
+import { createSession, streamSession, sendMessage, getSession } from '@/api/session'
+import { listSessionEvents, type StoredSessionEvent } from '@/api/history'
 import type { Session, SessionEvent } from '@/types'
 import { useRouterTurns } from '@/composables/useRouterTurns'
 import RouterTurn from './RouterTurn.vue'
@@ -29,12 +30,37 @@ const text = ref('')
 const submitting = ref(false)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
 
+/** 底账事件 → 前端 SessionEvent。两者字段基本同名，只补 detail 的 JSON 解析：
+ *  底账存的是 detail_json 字符串，而 reportFromEvent 等解析器读的是对象。 */
+function toSessionEvent(e: StoredSessionEvent): SessionEvent {
+  let detail: unknown = undefined
+  if (e.detail_json) {
+    try { detail = JSON.parse(e.detail_json) } catch { detail = undefined }
+  }
+  return {
+    type: e.type,
+    agent: e.agent,
+    message: e.message,
+    kind: e.kind,
+    tool: e.tool,
+    success: e.success,
+    timestamp: e.timestamp,
+    detail,
+  } as SessionEvent
+}
+
+/** 记住工作台绑定的会话：刷新/切页回来要能接着看，不能一切就没了。
+ *  会话本身在库里（路由页不删任何数据），这里只存"我看的是哪一个"。 */
+const ACTIVE_KEY = 'bma:router-active-session'
+
 /** 当前会话（= 工作台绑定的那个会话，跨天沿用；只有用户显式开新会话才清）。 */
 const activeSessionId = ref('')
 const activeGoal = ref('')
 const events = ref<SessionEvent[]>([])
 const sessionStatus = ref('')
 const liveStreaming = ref('')
+/** 会话是否因进程重启而中断（提问通道已失效，答案提交不回去）。 */
+const sessionInterrupted = ref(false)
 
 let closeStream: (() => void) | null = null
 
@@ -132,6 +158,7 @@ async function submit() {
       activeGoal.value = goal
       events.value = sess.events || []
       sessionStatus.value = sess.status || 'running'
+      try { localStorage.setItem(ACTIVE_KEY, sess.id) } catch { /* 隐私模式 */ }
       attachStream(sess.id)
     } else {
       // 后续：往同一会话追加消息 = 又一次派活（不是"换个话题重开"）
@@ -159,7 +186,13 @@ function startNew() {
   events.value = []
   sessionStatus.value = ''
   liveStreaming.value = ''
+  try { localStorage.removeItem(ACTIVE_KEY) } catch { /* 隐私模式忽略 */ }
   void nextTick(() => inputRef.value?.focus())
+}
+
+/** 用户回答完提问：会话回到运行态，把状态推开让输入框与进度行正确显示。 */
+function onClarifySent() {
+  sessionStatus.value = 'running'
 }
 
 /** 点「完整对话与监控」：去会话页（带 monitor 视图 + 锚点 seq）。 */
@@ -187,6 +220,47 @@ function onKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   await nextTick()
   inputRef.value?.focus()
+  // 恢复上次的工作台会话：刷新不该让正在办的事"消失"。
+  // 只恢复**未到终态**的（还在跑 / 等答 / 等子 Agent）：已完成的旧会话
+  // 刷新后回空闲态是合理的——那是新一天的新工作台，旧账去历史页翻。
+  let saved = ''
+  try { saved = localStorage.getItem(ACTIVE_KEY) || '' } catch { /* 隐私模式 */ }
+  if (!saved) return
+  try {
+    const sess = await getSession(saved)
+    const st = sess.status || ''
+    // 恢复范围（2026-12-07 修）：
+    //   ① running / awaiting_clarify / awaiting_child —— 活着的工作台，当然恢复；
+    //   ② error —— 进程重启会把在等的会话标成 error（文案“因服务重启中断，
+    //      可发送消息继续”）。这类也必须恢复，否则用户的场景就是：问了一句、
+    //      路由反问了他、他刷新/重启一下，发现整段对话凭空消失。
+    //   ③ completed / cancelled —— 轮次已收口，回空闲态开新工作台；旧账去历史页。
+    const recoverable = st === 'running' || st === 'awaiting_clarify' || st === 'awaiting_child' || st === 'error'
+    if (!recoverable) {
+      try { localStorage.removeItem(ACTIVE_KEY) } catch { /* 忽略 */ }
+      return
+    }
+    activeSessionId.value = sess.id
+    activeGoal.value = sess.goal || ''
+    let restored = sess.events || []
+    // 重启后内存会话只仓建了 3 条（启动/用户消息/运行中断），完整轨迹在底账里。
+    // 内存事件比底账少时以后者为准，否则用户会以为“刚才那条不见了”。
+    try {
+      const bak = await listSessionEvents(sess.id)
+      if (bak.events.length > restored.length) {
+        restored = bak.events.map(toSessionEvent)
+      }
+    } catch { /* 底账不可达就用内存的，不禁用工作台 */ }
+    events.value = restored
+    sessionStatus.value = st
+    // 因重启中断的会话：内存里的提问通道已失效，答案提交不回去。
+    // 关掉可编辑态，改成一句可操作提示——不能给一个按了没反应的输入框。
+    sessionInterrupted.value = st === 'error'
+    attachStream(sess.id)
+  } catch {
+    // 会话被删/后端不可达：静默回空闲态（用户还能重新发一句）
+    try { localStorage.removeItem(ACTIVE_KEY) } catch { /* 忽略 */ }
+  }
 })
 
 onUnmounted(() => { closeStream?.() })
@@ -249,7 +323,8 @@ onUnmounted(() => { closeStream?.() })
           </div>
 
           <RouterTurn v-for="t in visibleTurns" :key="t.startIndex" :turn="t.events" :start-index="t.startIndex" :session-id="activeSessionId"
-                      @open-session="openFull" />
+                      :interrupted="sessionInterrupted"
+                      @open-session="openFull" @clarify-sent="onClarifySent" />
 
           <!-- 流式中的临时行（回执还没落库时让用户看见在动） -->
           <div v-if="running && liveStreaming" class="mt-3 pl-9 text-[13px] text-ink-2 whitespace-pre-wrap">

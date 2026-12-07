@@ -182,6 +182,28 @@ func TestAssignTicketTool_GoesThroughStateMachine(t *testing.T) {
 	if r3.Success {
 		t.Error("对已 assigned 的工单重复派工却成功了——状态机没被调用")
 	}
+	// 拒绝理由必须可操作（2026-12-07）：模型撞到一句 "illegal transition" 会
+	// 换一个 bot 重试，再 reroll 再试，同一张单空转十几轮。理由要直接告诉它
+	// “在跑、不要重派”，且必须是 validation_rejected（不计入执行失败连杀）。
+	if r3.Category != "validation_rejected" {
+		t.Errorf("重复派工的 Category = %q，期望 validation_rejected", r3.Category)
+	}
+	if !strings.Contains(r3.Error, "不要重派") {
+		t.Errorf("重复派工的拒绝理由应说明“不要重派”，实际: %q", r3.Error)
+	}
+	// 被拒后状态与 bot_id 必须原封不动。
+	// 守卫必须放在 UpdateTicketFields 之前——否则 pending_acceptance 上会先
+	// 被改写 bot_id（脏写）再拒，工单指向一个没接过活的 Bot。
+	after, err := core.Get(context.Background(), created.TicketID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if after.Status != string(ticket.StatusAssigned) {
+		t.Errorf("被拒后状态 = %q，期望仍 assigned", after.Status)
+	}
+	if after.BotID != "bot-scout" {
+		t.Errorf("被拒后 BotID = %q，期望仍 bot-scout（被拒的派工不得改写列）", after.BotID)
+	}
 }
 
 // 派工时指定不存在的 Bot 必须拒绝，不能落一个指向空的身份。
