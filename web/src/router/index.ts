@@ -66,6 +66,16 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: '花名册', icon: 'Avatar' }
       },
       {
+        // Worker 对话页（2026-12-07）：用户「进单个 Bot 就像正常对话」的落点。
+        // 聊天记录 = 这个 Worker 干过的任务（工单）流水，往上滑加载更早的。
+        // ?bot=<id>；与 workers/detail 的区别：detail 是单张单的详情（报告卡
+        // 「前往详细报告」落点），chat 是**这个人的全部履历**（花名册点进去）。
+        path: 'workers/chat',
+        name: 'WorkerChat',
+        component: () => import('@/views/workers/chat.vue'),
+        meta: { title: 'Worker', icon: 'Avatar' }
+      },
+      {
         // Worker 详情（S2，2026-12-06）：报告卡的「前往详细报告 ›」落点。
         // ?bot=<id>&ticket=<id>，同页切项目（project_key）不换路由。
         path: 'workers/detail',

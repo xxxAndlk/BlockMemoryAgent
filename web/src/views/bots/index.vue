@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 花名册页（通讯录式）：左列联系人（搜索 / 新建 / 分组：我的 Bot、预置 Bot），右侧联系人名片。
 // 点「编辑」弹出 BotEditorDialog；预置 Bot 可「复制为新建」。
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listBots, archiveBot, reloadBots, type BotSpec } from '@/api/bots'
 import { listModels, type ModelEntryView } from '@/api/models'
@@ -12,6 +12,7 @@ import BotAvatar from '@/components/BotAvatar.vue'
 import BotEditorDialog from '@/components/BotEditorDialog.vue'
 
 const router = useRouter()
+const route = useRoute()
 const bots = ref<BotSpec[]>([])
 const models = ref<ModelEntryView[]>([])
 const groups = ref<BotGroup[]>([])
@@ -24,11 +25,29 @@ const template = ref<BotSpec | null>(null)
 
 const mine = computed(() => bots.value.filter((b) => !b.builtin))
 const builtin = computed(() => bots.value.filter((b) => b.builtin))
+
+/** 同名重复的 Bot 名字集合。
+ *
+ * 2026-12-07：路由曾因 unknown role 反复 create_worker，造出 4 个同名
+ * 「AI事件调研助手」。根因已修（同名现在会复用），但存量得能一眼看出重名，
+ * 用户才知道该清理哪几个。 */
+const dupNames = computed(() => {
+  const m = new Map<string, number>()
+  for (const b of mine.value) m.set(b.name, (m.get(b.name) || 0) + 1)
+  return new Set(Array.from(m.entries()).filter(([, n]) => n > 1).map(([k]) => k))
+})
 const filtered = (arr: BotSpec[]) => {
   const k = keyword.value.trim()
   return k ? arr.filter((b) => b.name.includes(k) || (b.description || '').includes(k) || (b.duties || '').includes(k)) : arr
 }
 const current = computed(() => bots.value.find((b) => b.id === selectedId.value) || null)
+
+/** 与当前 Bot 同名的其他副本（不含自己）。用于「同名副本」清理区。 */
+const sameNameSiblings = computed(() =>
+  current.value
+    ? mine.value.filter((b) => b.name === current.value!.name && b.id !== current.value!.id)
+    : [],
+)
 const groupsOf = (bot: BotSpec) => groups.value.filter((g) => !g.archived && g.router_bot_id === bot.id)
 
 async function load() {
@@ -38,6 +57,10 @@ async function load() {
   } finally {
     loading.value = false
   }
+  // 深链 ?id=bot_xxx：从别处（报告卡/搜索）跳过来时直接选中那个 Bot；
+  // 刷新也能保持选中，不至于每次回到列表第一个。
+  const want = String(route.query.id || '')
+  if (want && bots.value.some((b) => b.id === want)) selectedId.value = want
   if (!selectedId.value && bots.value.length) selectedId.value = bots.value[0].id
   if (selectedId.value && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[0]?.id || ''
 }
@@ -51,6 +74,11 @@ async function loadGroups() {
 function openCreate() { editing.value = null; template.value = null; editorVisible.value = true }
 function openEdit(b: BotSpec) { editing.value = b; template.value = null; editorVisible.value = true }
 function copyOf(b: BotSpec) { editing.value = null; template.value = b; editorVisible.value = true }
+
+/** 进这个 Worker 的对话页：聊天式地看它干过的活，能直接跟它说话。 */
+function openChat(b: BotSpec) {
+  router.push({ path: '/workers/chat', query: { bot: b.id } })
+}
 
 async function remove(b: BotSpec) {
   try {
@@ -90,6 +118,14 @@ async function onSaved() {
   else if (bots.value.length && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[bots.value.length - 1].id
 }
 
+// 选中变化同步到 URL（replace 不污染前进后退栈）。
+watch(selectedId, (id) => {
+  if (!id) return
+  const cur = String(route.query.id || '')
+  if (cur === id) return
+  router.replace({ path: '/bots', query: { ...route.query, id } })
+})
+
 onMounted(() => { load(); loadModels(); loadGroups() })
 </script>
 
@@ -113,10 +149,13 @@ onMounted(() => { load(); loadModels(); loadGroups() })
         <div v-if="filtered(mine).length" class="px-4 pt-2 pb-1 text-[11px] font-medium text-ink-3">
           我的 Bot<span class="wb-seg-count">{{ filtered(mine).length }}</span>
         </div>
-        <button v-for="b in filtered(mine)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id">
+        <button v-for="b in filtered(mine)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id" @dblclick="openChat(b)">
           <BotAvatar :name="b.name" :avatar="b.avatar" :size="32" />
           <div class="min-w-0 flex-1">
-            <div class="text-sm truncate">{{ b.name }}</div>
+            <div class="text-sm truncate flex items-center gap-1.5">
+              <span class="truncate">{{ b.name }}</span>
+              <span v-if="dupNames.has(b.name)" class="wb-badge wb-badge-warning shrink-0" title="有多个同名 Bot">重名</span>
+            </div>
             <div class="text-xs text-ink-3 truncate">{{ b.description || b.duties?.slice(0, 30) }}</div>
           </div>
         </button>
@@ -124,7 +163,7 @@ onMounted(() => { load(); loadModels(); loadGroups() })
         <div v-if="filtered(builtin).length" class="px-4 pt-3 pb-1 text-[11px] font-medium text-ink-3">
           预置 Bot<span class="wb-seg-count">{{ filtered(builtin).length }}</span>
         </div>
-        <button v-for="b in filtered(builtin)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id">
+        <button v-for="b in filtered(builtin)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id" @dblclick="openChat(b)">
           <BotAvatar :name="b.name" :avatar="b.avatar" :size="32" />
           <div class="min-w-0 flex-1">
             <div class="text-sm truncate">{{ b.name }}</div>
@@ -166,8 +205,9 @@ onMounted(() => { load(); loadModels(); loadGroups() })
             <p class="text-[11px] text-ink-3 font-mono mt-1.5">{{ current.id }}</p>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
+            <el-button size="small" type="primary" @click="openChat(current)">对话</el-button>
             <el-button size="small" @click="copyOf(current)">复制为新建</el-button>
-            <el-button size="small" type="primary" @click="openEdit(current)">编辑</el-button>
+            <el-button size="small" @click="openEdit(current)">编辑</el-button>
             <el-dropdown v-if="!current.builtin" trigger="click">
               <button type="button" class="wb-icon-btn"><el-icon class="text-sm"><More /></el-icon></button>
               <template #dropdown>
@@ -230,6 +270,25 @@ onMounted(() => { load(); loadModels(); loadGroups() })
             <div v-if="!groupsOf(current).length" class="text-xs text-ink-3">没有。去群页的「群信息」里指定。</div>
             <div v-else class="flex flex-wrap gap-2">
               <el-button v-for="g in groupsOf(current)" :key="g.id" size="small" @click="router.push(`/groups/${g.id}`)">{{ g.name }}</el-button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 同名副本清理（2026-12-07）：路由曾因 unknown role 反复 create_worker，
+             留下多个同名 Bot。根因已修，这里帮用户收拾存量。 -->
+        <section v-if="sameNameSiblings.length" class="wb-section">
+          <div class="wb-section-title">
+            同名副本（{{ sameNameSiblings.length }}）
+            <span class="font-normal normal-case"> · 同名只需留一个</span>
+          </div>
+          <div class="wb-panel p-4 space-y-2">
+            <div class="text-xs text-ink-3">
+              这些 Bot 与当前这个同名，通常是重复创建留下的。留一个就够——没接过活的可以直接归档。
+            </div>
+            <div v-for="s in sameNameSiblings" :key="s.id" class="flex items-center gap-2">
+              <span class="text-[11px] text-ink-3 font-mono flex-1 truncate" :title="s.id">{{ s.id }}</span>
+              <el-button size="small" @click="selectedId = s.id">查看</el-button>
+              <el-button size="small" type="danger" plain @click="remove(s)">归档</el-button>
             </div>
           </div>
         </section>

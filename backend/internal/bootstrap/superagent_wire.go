@@ -189,6 +189,21 @@ func wireSuperAgent(
 			b, ok := lookupBotRow(ctx, pgStore.DB(), botID)
 			return b, ok, nil
 		},
+		// 同名复用：防止重试把同一个 Worker 建出好几份。只在"没指定 bot_id +
+		// 给了 name"时调用。Bot 量级是几十条，全量 ListBots 后再对比名字足够快。
+		BotFindByName: func(ctx context.Context, name string) (store.BotRow, bool, error) {
+			rows, err := store.ListBots(ctx, pgStore.DB(), owner)
+			if err != nil {
+				return store.BotRow{}, false, err
+			}
+			n := strings.TrimSpace(name)
+			for _, r := range rows {
+				if strings.TrimSpace(r.Name) == n {
+					return r, true, nil
+				}
+			}
+			return store.BotRow{}, false, nil
+		},
 		BotCreate: func(ctx context.Context, spec bot.BotSpec) error {
 			row := store.BotSpecToRow(store.BotSpecInput{
 				ID: spec.ID, Owner: spec.Owner, Name: spec.Name, Avatar: spec.Avatar,

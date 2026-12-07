@@ -242,3 +242,62 @@ func TestWorkerToolsRegistered(t *testing.T) {
 		t.Error("Description 为空（LLM 无法判断何时调用）")
 	}
 }
+
+// TestCreateWorkerReusesSameName 同名视为同一个 Worker，不重复建。
+//
+// 2026-12-07 事故：create_worker 建的 Bot 派工必失败（unknown role），模型的
+// 反应是"没建成再来一次"，最后花名册里躺了 4 个同名「AI事件调研助手」。
+// 根因已修，但重试本身是合理行为（网络抖动、建到一半失败），所以还得防重复
+// 落库：同一 owner 下同名直接复用并把 bot_id 告诉模型。
+func TestCreateWorkerReusesSameName(t *testing.T) {
+	root := t.TempDir()
+	deps, created := newWorkerDeps(t, root)
+	deps.BotFindByName = func(_ context.Context, name string) (store.BotRow, bool, error) {
+		if name == "调研员" {
+			return store.BotRow{ID: "bot_existing", Name: "调研员"}, true, nil
+		}
+		return store.BotRow{}, false, nil
+	}
+	tl := &createWorkerTool{deps: deps}
+
+	res := tl.Execute(context.Background(), map[string]any{
+		"name":   "调研员",
+		"duties": "调研",
+		"tools":  []any{"ReadFile"},
+	})
+	if !res.Success {
+		t.Fatalf("同名时应复用而不是报错: %s", res.Error)
+	}
+	if len(*created) != 0 {
+		t.Fatalf("同名时不该新建 Bot，实际建了 %d 个", len(*created))
+	}
+	if !strings.Contains(string(res.Output), "bot_existing") {
+		t.Errorf("应把已存在的 bot_id 返回给模型，实际: %s", string(res.Output))
+	}
+	if !strings.Contains(string(res.Output), "已经存在") {
+		t.Errorf("应说明复用原因，实际: %s", string(res.Output))
+	}
+}
+
+// 显式给了 bot_id 时不走同名检查——调用方明确要哪个就用哪个。
+func TestCreateWorkerSameNameSkippedWhenBotIDGiven(t *testing.T) {
+	root := t.TempDir()
+	deps, _ := newWorkerDeps(t, root)
+	called := false
+	deps.BotFindByName = func(context.Context, string) (store.BotRow, bool, error) {
+		called = true
+		return store.BotRow{ID: "bot_other", Name: "同名的别人"}, true, nil
+	}
+	tl := &createWorkerTool{deps: deps}
+
+	res := tl.Execute(context.Background(), map[string]any{
+		"bot_id": "bot_backend",
+		"name":   "随便起的名",
+	})
+	if !res.Success {
+		t.Fatalf("复用已有 bot_id 应成功: %s", res.Error)
+	}
+	if called {
+		t.Error("显式给了 bot_id 时不该再按名字查（会抢走调用方指定的 Bot）")
+	}
+}

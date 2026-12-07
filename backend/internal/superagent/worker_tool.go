@@ -40,6 +40,9 @@ type WorkerToolDeps struct {
 	WorkersRoot string
 	// BotLookup 查某个 Bot 是否已存在。
 	BotLookup func(ctx context.Context, botID string) (store.BotRow, bool, error)
+	// BotFindByName 按名字找同 owner 下已有的 Bot（同名复用，防重复建）。
+	// nil = 不做同名检查（测试路径）。
+	BotFindByName func(ctx context.Context, name string) (store.BotRow, bool, error)
 	// BotCreate 新建 Bot（已存在时由调用方决定是否更新）。
 	BotCreate func(ctx context.Context, spec bot.BotSpec) error
 	// DirUpsert 登记 Worker 目录（worker_dirs 表，幂等）。
@@ -122,6 +125,29 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 		row, exists = existing, ok
 		if !exists {
 			return rejectResult(t.Name(), fmt.Sprintf("没有 id 为 %s 的 Bot：要么换一个 id 新建（不传 bot_id），要么先用 list_bots 查现成的", botID))
+		}
+	}
+
+	// ---- 1b. 同名复用：不给同一个人建第二张身份证 ----
+	//
+	// 2026-12-07 事故：当时 create_worker 建的 Bot 派工必失败（unknown role），
+	// 模型的反应是"没建成，再来一次"——最后花名册里躺了 4 个同名的
+	// 「AI事件调研助手」。根因已修，但**重试本身是合理行为**（网络抖动、Bot
+	// 建到一半失败），所以还得防重复落库：同一 owner 下同名视为同一个 Worker，
+	// 直接复用并把 bot_id 告诉模型，让它用现成的。
+	//
+	// 只在"没指定 bot_id"时生效：显式给了 id 说明调用方知道自己在要哪个。
+	if !exists && botID == "" && name != "" && t.deps.BotFindByName != nil {
+		same, ok, err := t.deps.BotFindByName(ctx, name)
+		if err == nil && ok {
+			return okJSON(t.Name(), map[string]any{
+				"bot_id":       same.ID,
+				"name":         same.Name,
+				"work_dir":     "",
+				"project_key":  "",
+				"reused":       true,
+				"reuse_reason": fmt.Sprintf("同名的 Worker 已经存在（%s），直接用它，不要重复建", same.ID),
+			})
 		}
 	}
 
