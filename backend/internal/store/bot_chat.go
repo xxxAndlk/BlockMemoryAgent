@@ -82,7 +82,21 @@ type BotChatPage struct {
 //
 // 返回的 messages 始终按 id **升序**（让人读的顺序），翻页靠 before 往前。
 // 前端第一次拿到 50 条后滚到底部；上滑时用返回的 next_cursor 再取 50 条塞到顶部。
-func ListBotChatMessages(ctx context.Context, db *sql.DB, owner, botID string, before int64, limit int) (*BotChatPage, error) {
+// BotChatQuery 查一个 Worker 的对话流。
+//
+// TicketID 非空时只看这张工单的消息（agent_messages.task_id = 工单 id）。
+// 用途：从工单页点「查看对话」进来时，用户想看的是**这张单**的过程，
+// 而不是这个 Worker 历史上所有单混在一起——后者在上滑加载时尤其让人迷失。
+type BotChatQuery struct {
+	Owner    string
+	BotID    string
+	TicketID string
+	Before   int64
+	Limit    int
+}
+
+func ListBotChatMessages(ctx context.Context, db *sql.DB, q2 BotChatQuery) (*BotChatPage, error) {
+	owner, botID, ticketID, before, limit := q2.Owner, q2.BotID, strings.TrimSpace(q2.TicketID), q2.Before, q2.Limit
 	if db == nil {
 		return nil, fmt.Errorf("list bot chat: db is nil")
 	}
@@ -138,6 +152,11 @@ WITH scoped AS (
 	if owner != "" {
 		q += fmt.Sprintf(`      AND owner = $%d`, len(args)+1)
 		args = append(args, owner)
+	}
+	if ticketID != "" {
+		// 只看这张工单的执行轨迹。task_id 就是工单 id（Worker 派发时落的）。
+		q += fmt.Sprintf(`      AND task_id = $%d`, len(args)+1)
+		args = append(args, ticketID)
 	}
 	if before > 0 {
 		// 先按 id 截断候选（只往更早翻），再在候选里做快照挑选。

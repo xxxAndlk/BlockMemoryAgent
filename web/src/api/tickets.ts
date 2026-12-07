@@ -182,11 +182,13 @@ export interface BotChatPage {
  */
 export function getBotChat(
   botId: string,
-  opts: { before?: number; limit?: number } = {},
+  opts: { before?: number; limit?: number; ticket?: string } = {},
 ): Promise<BotChatPage> {
   const parts: string[] = []
   if (opts.before) parts.push(`before=${opts.before}`)
   if (opts.limit) parts.push(`limit=${opts.limit}`)
+  // ticket：只看这张单的轨迹（从工单页「查看对话」进来）
+  if (opts.ticket) parts.push(`ticket=${encodeURIComponent(opts.ticket)}`)
   const qs = parts.length ? `?${parts.join('&')}` : ''
   return fetchJson(`/bots/${encodeURIComponent(botId)}/chat${qs}`)
 }

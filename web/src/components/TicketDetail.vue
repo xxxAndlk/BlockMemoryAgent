@@ -2,11 +2,14 @@
 // TicketDetail.vue 工单详情：状态 + 契约 + 结果 + 事件流 + attempt 时间线。
 // 群页（右侧信息栏 / 抽屉）与工单页（右栏）共用——一份详情逻辑只维护一处。
 import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { commandTicket, getTicket, postTicketThread, type TicketRow, type TicketEventRow, type TicketAttemptRow, type TicketThread } from '@/api/tickets'
 import { ticketStatusMeta, formatTokens } from '@/utils/ticket'
 import BotAvatar from '@/components/BotAvatar.vue'
 import ResidentPanel from '@/components/ResidentPanel.vue'
+
+const router = useRouter()
 
 const props = defineProps<{
   ticketId: string
@@ -194,9 +197,22 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
           <div class="text-[11px] text-ink-3">执行 Bot</div>
           <div class="text-sm font-medium truncate">{{ bot?.name || ticket.bot_id || '未指派' }}</div>
         </div>
-        <div class="ml-auto text-right shrink-0">
-          <div class="text-xs text-ink-2 tabular-nums">第 {{ ticket.attempt_no }} 次尝试</div>
-          <div class="text-[11px] text-ink-3 tabular-nums">{{ formatTokens(ticket.spent_tokens) }} tokens</div>
+        <div class="ml-auto flex items-center gap-3 shrink-0">
+          <div class="text-right">
+            <div class="text-xs text-ink-2 tabular-nums">第 {{ ticket.attempt_no }} 次尝试</div>
+            <div class="text-[11px] text-ink-3 tabular-nums">{{ formatTokens(ticket.spent_tokens) }} tokens</div>
+          </div>
+          <!-- 看这个 Worker 的对话（微信式履历流）。
+               工单页本身是左右分栏，右侧只换内容不跳转；用户想“进入这个 Bot
+               的对话”时，这里给一个明确的出口（2026-12-07 用户报）。 -->
+          <button
+            v-if="ticket.bot_id"
+            type="button"
+            class="wb-btn-ghost !h-7 !px-2.5 !text-[11.5px] shrink-0"
+            @click="router.push({ path: '/workers/chat', query: { bot: ticket.bot_id, ticket: ticket.id } })"
+          >
+            查看对话 ›
+          </button>
         </div>
       </div>
 

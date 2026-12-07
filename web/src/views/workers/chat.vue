@@ -30,6 +30,8 @@ const route = useRoute()
 const router = useRouter()
 
 const botId = computed(() => String(route.query.bot || ''))
+/** 只看某一张工单的轨迹（从工单页「查看对话」进来）。空 = 这个 Worker 的全部历史。 */
+const ticketId = computed(() => String(route.query.ticket || ''))
 const bots = ref<BotSpec[]>([])
 const bot = computed(() => bots.value.find((b) => b.id === botId.value) || null)
 
@@ -55,7 +57,7 @@ async function loadFirst() {
   error.value = ''
   messages.value = []
   try {
-    const page = await getBotChat(botId.value, { limit: PAGE })
+    const page = await getBotChat(botId.value, { limit: PAGE, ticket: ticketId.value })
     messages.value = page.messages || []
     hasMore.value = page.has_more
     nextCursor.value = page.next_cursor || 0
@@ -77,7 +79,7 @@ async function loadOlder() {
   const beforeHeight = el.scrollHeight
   const beforeTop = el.scrollTop
   try {
-    const page = await getBotChat(botId.value, { before: nextCursor.value, limit: PAGE })
+    const page = await getBotChat(botId.value, { before: nextCursor.value, limit: PAGE, ticket: ticketId.value })
     const older = page.messages || []
     if (older.length) messages.value = [...older, ...messages.value]
     hasMore.value = page.has_more
@@ -227,6 +229,27 @@ watch(botId, async () => {
   scrollToBottom(true)
 })
 
+/** 去掉工单过滤，回到这个 Worker 的完整履历（不离开当前页）。 */
+function clearTicketFilter() {
+  void router.replace({ path: '/workers/chat', query: { bot: botId.value } })
+  messages.value = []
+  openTools.value = new Set()
+  void loadFirst().then(async () => {
+    await nextTick()
+    scrollToBottom(true)
+  })
+}
+
+// ticket 变化（包括从工单页反复点进来）也要重拉：query 变了但组件被复用。
+watch(ticketId, () => {
+  messages.value = []
+  openTools.value = new Set()
+  void loadFirst().then(async () => {
+    await nextTick()
+    scrollToBottom(true)
+  })
+})
+
 onMounted(async () => {
   try {
     bots.value = (await listBots()).bots || []
@@ -251,6 +274,13 @@ onMounted(async () => {
         <div class="flex items-center gap-2">
           <h1 class="text-sm font-semibold truncate">{{ bot?.name || botId || 'Worker' }}</h1>
           <span v-if="bot?.builtin" class="wb-badge">预置</span>
+          <!-- 从工单页进来：这里只看那张单的轨迹。 */ -->
+          <span
+            v-if="ticketId"
+            class="wb-badge wb-badge-primary shrink-0 cursor-pointer"
+            title="只看这张工单的轨迹；点“看全部”回到这个 Worker 的完整履历"
+            @click="clearTicketFilter"
+          >工单 {{ ticketId.slice(0, 12) }} · 看全部 ›</span>
         </div>
         <div class="text-[11px] text-ink-3 truncate">{{ bot?.duties || '（没有填写职责）' }}</div>
       </div>

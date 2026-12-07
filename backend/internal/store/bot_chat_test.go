@@ -87,7 +87,7 @@ func TestBotChatKeepsFullTrajectory(t *testing.T) {
 	insertAgentMsg(t, db, agentID, 0, "user", "任务目标", "tk_x-a1", false)
 	insertAgentMsg(t, db, agentID, 1, "assistant", "最终结论", "tk_x-a1", false)
 
-	page, err := ListBotChatMessages(ctx, db, "", botID, 0, 50)
+	page, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: botID, Limit: 50})
 	if err != nil {
 		t.Fatalf("ListBotChatMessages: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestBotChatPagination(t *testing.T) {
 		insertAgentMsg(t, db, agentID, i, "assistant", "msg", "tk_y-a1", false)
 	}
 
-	p1, err := ListBotChatMessages(ctx, db, "", botID, 0, 5)
+	p1, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: botID, Limit: 5})
 	if err != nil {
 		t.Fatalf("第一页: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestBotChatPagination(t *testing.T) {
 			len(p1.Messages), p1.HasMore, p1.NextCursor)
 	}
 
-	p2, err := ListBotChatMessages(ctx, db, "", botID, p1.NextCursor, 5)
+	p2, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: botID, Before: p1.NextCursor, Limit: 5})
 	if err != nil {
 		t.Fatalf("第二页: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestBotChatEscapesLikeWildcard(t *testing.T) {
 	insertAgentMsg(t, db, "s1/bot:"+want+"-1", 0, "assistant", "属于 bot_esc", "t-a1", false)
 	insertAgentMsg(t, db, "s1/bot:"+other+"-1", 0, "assistant", "属于 botXesc", "t-a1", false)
 
-	page, err := ListBotChatMessages(ctx, db, "", want, 0, 50)
+	page, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: want, Limit: 50})
 	if err != nil {
 		t.Fatalf("ListBotChatMessages: %v", err)
 	}
@@ -179,5 +179,60 @@ func TestBotChatEscapesLikeWildcard(t *testing.T) {
 	}
 	if page.Messages[0].Content != "属于 bot_esc" {
 		t.Errorf("内容 = %q，捞到了别的 Bot 的消息", page.Messages[0].Content)
+	}
+}
+
+// insertAgentMsgWithTask 与 insertAgentMsg 相同，但可指定 task_id（=工单 id）。
+func insertAgentMsgWithTask(t *testing.T, db *sql.DB, agentID string, seq int, role, content, attemptID, taskID string) {
+	t.Helper()
+	_, err := db.Exec(`
+		INSERT INTO agent_messages (session_id, agent_id, seq, role, content, tool_calls, task_id, attempt_id, owner, archived)
+		VALUES ('sess', $1, $2, $3, $4, '[]', $5, $6, '', true)`,
+		agentID, seq, role, content, taskID, attemptID)
+	if err != nil {
+		t.Fatalf("插消息: %v", err)
+	}
+}
+
+// TestBotChatFiltersByTicket 从工单页「查看对话」进来时必须只看那一张单。
+//
+// 不带过滤时同一个 Worker 的历史会全部串在一起（上滑加载尤其让人迷失），
+// 而用户点的是「这张单干了什么」。这是 2026-12-07 用户报
+// 「点击任务不能直接进入对话页」的配套修复。
+func TestBotChatFiltersByTicket(t *testing.T) {
+	db := newBotChatTestDB(t)
+	ctx := context.Background()
+	botID := "bot_chat_filter"
+	agentID := "sess-2/bot:" + botID + "-1"
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM agent_messages WHERE agent_id LIKE $1`, "%/bot:"+botID+"-%")
+	})
+
+	// 同一 Worker 的两张单，各自 3 条
+	for _, tk := range []string{"tk_aaa-a1", "tk_bbb-a1"} {
+		for i := 0; i < 3; i++ {
+			insertAgentMsgWithTask(t, db, agentID, i, "assistant", tk+"-step", tk, tk)
+		}
+	}
+
+	all, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: botID, Limit: 50})
+	if err != nil {
+		t.Fatalf("无过滤查询: %v", err)
+	}
+	if len(all.Messages) != 6 {
+		t.Fatalf("无过滤应返回 6 条（两张单），实际 %d", len(all.Messages))
+	}
+
+	one, err := ListBotChatMessages(ctx, db, BotChatQuery{BotID: botID, TicketID: "tk_aaa-a1", Limit: 50})
+	if err != nil {
+		t.Fatalf("带过滤查询: %v", err)
+	}
+	if len(one.Messages) != 3 {
+		t.Fatalf("过滤后应只返回 3 条，实际 %d", len(one.Messages))
+	}
+	for _, m := range one.Messages {
+		if m.TaskID != "tk_aaa-a1" {
+			t.Errorf("混入了别的工单消息: task_id=%q", m.TaskID)
+		}
 	}
 }

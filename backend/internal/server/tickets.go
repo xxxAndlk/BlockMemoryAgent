@@ -52,7 +52,7 @@ type TicketHandler struct {
 
 	// BotChat 读某个 Worker 的对话流（跨所有任务，按时间正序分页）。
 	// nil 时 503。可在测试中替换。
-	BotChat func(ctx context.Context, db *sql.DB, owner, botID string, before int64, limit int) (*store.BotChatPage, error)
+	BotChat func(ctx context.Context, db *sql.DB, q store.BotChatQuery) (*store.BotChatPage, error)
 }
 
 // RegisterRoutes 注册 /tickets/* 路由（挂在 /api 鉴权组下）。
@@ -315,7 +315,13 @@ func (h *TicketHandler) BotChatMessages(c *gin.Context) {
 	if fn == nil {
 		fn = store.ListBotChatMessages
 	}
-	page, err := fn(c.Request.Context(), h.DB, h.Owner, botID, before, limit)
+	page, err := fn(c.Request.Context(), h.DB, store.BotChatQuery{
+		Owner:    h.Owner,
+		BotID:    botID,
+		TicketID: strings.TrimSpace(c.Query("ticket")),
+		Before:   before,
+		Limit:    limit,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
