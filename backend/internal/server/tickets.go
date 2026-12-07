@@ -49,6 +49,10 @@ type TicketHandler struct {
 	// ThreadMessage 线程内发言（bootstrap 接 agent.MessageAgent 的工单路由）。
 	// nil 时 thread 端点 503（读侧仍可用：尝试链在 GET /tickets/:id 里）。
 	ThreadMessage func(ctx context.Context, ticketID, content string) (queued bool, agentID string, err error)
+
+	// BotChat 读某个 Worker 的对话流（跨所有任务，按时间正序分页）。
+	// nil 时 503。可在测试中替换。
+	BotChat func(ctx context.Context, db *sql.DB, owner, botID string, before int64, limit int) (*store.BotChatPage, error)
 }
 
 // RegisterRoutes 注册 /tickets/* 路由（挂在 /api 鉴权组下）。
@@ -57,6 +61,8 @@ func (h *TicketHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/tickets/:id", h.Get)
 	rg.POST("/tickets/:id/command", h.CommandTicket)
 	rg.POST("/tickets/:id/thread", h.PostThreadMessage)
+	// Worker 对话流（2026-12-07）：花名册点进某个 Bot 的聊天页。
+	rg.GET("/bots/:id/chat", h.BotChatMessages)
 }
 
 func (h *TicketHandler) guard(c *gin.Context) bool {
@@ -259,4 +265,65 @@ func (h *TicketHandler) Get(c *gin.Context) {
 		resp["attempts"] = []store.TicketAttemptRow{}
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// BotChatMessages GET /api/bots/:id/chat?before=&limit=
+//
+// Worker 对话页的数据源（2026-12-07）。用户要的形态：「单独 bot 用对话形式展示，
+// 进入时在最低端展示 50 条最近消息，可往上拉加载，类似微信」。
+//
+// 返回的 messages 按时间**升序**（人从上往下读，最新在底部）。上滑加载靠
+// `next_cursor` 作为 before 再请求一页。
+//
+// 为什么不复用 GET /api/sessions/:id：
+//   - 那是**会话**粒度，一个会话里有多个 Worker（各自 agent_id 不同），混着读会把
+//     别的 Worker 的话串到这个人名下；
+//   - 会话会随重启被重建/丢失，而 Worker 的对话在 agent_messages 里是持久的。
+func (h *TicketHandler) BotChatMessages(c *gin.Context) {
+	if h.DB == nil && h.BotChat == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "对话存储未接线"})
+		return
+	}
+	botID := strings.TrimSpace(c.Param("id"))
+	if botID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少 bot id"})
+		return
+	}
+	var before int64
+	if raw := strings.TrimSpace(c.Query("before")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "before 必须是非负整数（上一页返回的 next_cursor）"})
+			return
+		}
+		before = n
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "limit 必须是正整数"})
+			return
+		}
+		if n > 200 {
+			n = 200
+		}
+		limit = n
+	}
+
+	fn := h.BotChat
+	if fn == nil {
+		fn = store.ListBotChatMessages
+	}
+	page, err := fn(c.Request.Context(), h.DB, h.Owner, botID, before, limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"bot_id":      botID,
+		"messages":    page.Messages,
+		"has_more":    page.HasMore,
+		"next_cursor": page.NextCursor,
+	})
 }

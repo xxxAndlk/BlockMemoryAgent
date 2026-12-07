@@ -150,3 +150,43 @@ export function getTicket(
 }> {
   return fetchJson(`/tickets/${id}${afterSeq > 0 ? `?after_seq=${afterSeq}` : ''}`)
 }
+
+/** Worker 对话流里的一条消息（后端 store.BotChatMessage）。 */
+export interface BotChatMessage {
+  id: number
+  role: 'user' | 'assistant' | 'tool' | string
+  content: string
+  reasoning?: string
+  /** assistant 发起的工具调用（JSON 数组：{id,function:{name,arguments}}）。 */
+  tool_calls?: unknown[]
+  tool_call_id?: string
+  /** 属于哪张工单——前端用它画任务分组分隔条。 */
+  task_id?: string
+  agent_id?: string
+  attempt_id?: string
+  created_at?: string
+}
+
+export interface BotChatPage {
+  bot_id: string
+  messages: BotChatMessage[]
+  has_more: boolean
+  next_cursor: number
+}
+
+/**
+ * 读某个 Worker 的对话流（跨所有任务，按时间正序返回）。
+ *
+ * 进页面时取最近 50 条（后端默认），滚到底部；上滑时把上一页的 next_cursor
+ * 作为 before 再取一页，塞到列表顶部（微信同款）。
+ */
+export function getBotChat(
+  botId: string,
+  opts: { before?: number; limit?: number } = {},
+): Promise<BotChatPage> {
+  const parts: string[] = []
+  if (opts.before) parts.push(`before=${opts.before}`)
+  if (opts.limit) parts.push(`limit=${opts.limit}`)
+  const qs = parts.length ? `?${parts.join('&')}` : ''
+  return fetchJson(`/bots/${encodeURIComponent(botId)}/chat${qs}`)
+}

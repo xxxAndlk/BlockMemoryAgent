@@ -1,28 +1,30 @@
 <script setup lang="ts">
 // Worker 对话页（2026-12-07）。
 //
-// 用户的要求原话：「单独 bot 进入后就和正常对话一样，但是展示这个 bot 的使用任务记录，
-// 往上滑的形式展示」。
+// 用户要的形态（原话）：「单独 bot 用对话形式展示，展示使用记录，进入出现最低端
+// 展示 50 条最近消息，可往上拉加载类似微信」。
 //
-// 所以这页 = **一个聊天窗口**，而聊天记录不是"消息"，是这个 Worker 干过的**任务**
-// （工单）。往上滑 = 越往上越早的活，滑到顶自动加载更早的。
+// 所以这页就是**微信**：
+//   - 进来直接定位在最底部（最新一条），显示最近 50 条；
+//   - 往上滑到顶，加载更早的 50 条，**并把视口钉在原地**（不是跳回顶部）；
+//   - 底部输入框发消息。
 //
-// 为什么以工单为"对话轮次"而不是 agent_messages：
-//   Worker 的每一次执行都是一个子 Agent（agent_id = <session>/bot:<id>-<n>），
-//   每次执行的上下文是独立的。把三个不同 attempt 的消息混成一条时间线，看起来
-//   像"它记得自己说过什么"，其实不记得——那是三个互不相识的人。工单是这个
-//   Worker 唯一真实的"连续履历"，一次任务 = 一轮对话。
+// 数据源 = `GET /api/bots/:id/chat`（agent_messages）。这是真正喂给模型的对话：
+// user → assistant → tool → assistant…，就是"聊天记录"本身。
 //
-// 输入框 = 给最新那张单的执行者留言（走后端 ThreadMessage：跑着就邮箱注入，
-// 终态就同 ID 复活重跑）。**没有工单时**先建一张，这样"直接跟 Bot 说话"就有落点。
+// 内容映射（三类 role）：
+//   - user      → 右侧绿色气泡（"我"说的）。注意 Worker 的首条 user 是内核注入的
+//                 任务书（带【你的领域】前缀），不是用户真说的话，要剥掉外壳只显示
+//                 任务目标；
+//   - assistant → 左侧气泡。带 tool_calls 的那轮 content 通常是空的，显示成
+//                 「调用了 X」的一行提示；
+//   - tool      → 折叠成一行「工具结果」，点开看输出。
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { listBots, type BotSpec } from '@/api/bots'
-import { listTickets, postTicketThread, type TicketRow } from '@/api/tickets'
-import { ticketStatusMeta } from '@/utils/ticket'
+import { getBotChat, listTickets, postTicketThread, type BotChatMessage, type TicketRow } from '@/api/tickets'
 import BotAvatar from '@/components/BotAvatar.vue'
-import TicketDetail from '@/components/TicketDetail.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -31,83 +33,183 @@ const botId = computed(() => String(route.query.bot || ''))
 const bots = ref<BotSpec[]>([])
 const bot = computed(() => bots.value.find((b) => b.id === botId.value) || null)
 
-const tickets = ref<TicketRow[]>([])
+const messages = ref<BotChatMessage[]>([])
+const newestTicket = ref<TicketRow | null>(null)
 const loading = ref(false)
 const loadingMore = ref(false)
+const hasMore = ref(false)
+const nextCursor = ref(0)
 const error = ref('')
 const draft = ref('')
 const sending = ref(false)
 const scrollRef = ref<HTMLElement | null>(null)
+/** 展开的工具结果（按 message id）。 */
+const openTools = ref<Set<number>>(new Set())
 
-/** 展开的任务（点某轮"深看"时把完整报告与事件流摊开）。 */
-const expanded = ref<string>('')
+const PAGE = 50
 
-/** 每页条数：一屏大约 4~6 轮，翻页太小会频繁打断阅读。 */
-const PAGE = 20
-const hasMore = ref(false)
-
-async function load(reset = true) {
+/** 加载第一页（最新 50 条）。 */
+async function loadFirst() {
   if (!botId.value) return
-  if (reset) { loading.value = true; error.value = '' } else { loadingMore.value = true }
+  loading.value = true
+  error.value = ''
+  messages.value = []
   try {
-    // 多取一条判定"是否还有更早的"：后端 limit 是精确截断，没有 cursor，
-    // 用条数比较即可（同一个 Bot 的工单量级是几十到几百）。
-    const res = await listTickets({ bot: botId.value, limit: tickets.value.length + PAGE + 1 })
-    const all = res.tickets || []
-    hasMore.value = all.length > tickets.value.length + PAGE
-    tickets.value = all.slice(0, tickets.value.length + PAGE)
+    const page = await getBotChat(botId.value, { limit: PAGE })
+    messages.value = page.messages || []
+    hasMore.value = page.has_more
+    nextCursor.value = page.next_cursor || 0
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
     loading.value = false
+  }
+}
+
+/** 上滑加载更早一页，并把视口钉在原地。 */
+async function loadOlder() {
+  if (loadingMore.value || !hasMore.value || !nextCursor.value) return
+  const el = scrollRef.value
+  if (!el) return
+  loadingMore.value = true
+  // 记录加载前的总高度：新内容插到顶部后，用它把 scrollTop 顶下去，
+  // 这样用户看到的还是原来那条消息（否则会"跳"到最顶上）。
+  const beforeHeight = el.scrollHeight
+  const beforeTop = el.scrollTop
+  try {
+    const page = await getBotChat(botId.value, { before: nextCursor.value, limit: PAGE })
+    const older = page.messages || []
+    if (older.length) messages.value = [...older, ...messages.value]
+    hasMore.value = page.has_more
+    nextCursor.value = page.next_cursor || 0
+    await nextTick()
+    el.scrollTop = beforeTop + (el.scrollHeight - beforeHeight)
+  } catch (e) {
+    ElMessage.error('加载更早的消息失败：' + (e instanceof Error ? e.message : String(e)))
+  } finally {
     loadingMore.value = false
   }
 }
 
-/** 最早的一张 = 数组末尾（后端按 created_at DESC 返回）。 */
-const oldest = computed(() => tickets.value[tickets.value.length - 1] || null)
-/** 最新的一张 = 正在跑的那轮（输入框投给它）。 */
-const newest = computed(() => tickets.value[0] || null)
-
-function shortDir(p: string) {
-  const parts = p.replace(/\\/g, '/').split('/').filter(Boolean)
-  return parts.slice(-2).join('/') || p
-}
-
-function statusClass(s: string) {
-  const t = ticketStatusMeta(s).type
-  return t === 'success' ? 'wb-dot-success'
-    : t === 'warning' ? 'wb-dot-warning'
-      : t === 'danger' ? 'wb-dot-danger' : 'wb-dot-primary'
-}
-
-/** 往上滑到顶：加载更早的任务（并保持视口不跳）。 */
-async function onScroll() {
+/** 滚到顶附近就预加载（留 80px 提前量，滑动更顺）。 */
+function onScroll() {
   const el = scrollRef.value
-  if (!el || loadingMore.value || !hasMore.value) return
-  if (el.scrollTop > 40) return
-  const before = el.scrollHeight
-  await load(false)
-  await nextTick()
-  // 内容往上长了多少，就把滚动位置往下推同样多——否则视口会"跳"到最新那条。
-  el.scrollTop = el.scrollHeight - before
+  if (!el) return
+  if (el.scrollTop < 80) void loadOlder()
+}
+
+function scrollToBottom(instant = false) {
+  const el = scrollRef.value
+  if (!el) return
+  const go = () => {
+    // 不用 scrollHeight：最后一条常是一大段报告，滚到它**顶部**才能读全。
+    // （实测：直接滚到底只会看到报告的尾巴，开头在屏外。）
+    //
+    // 也不能用 last.offsetTop：它是相对**最近的定位祖先**的，而滚动容器
+    // 不一定是定位元素——算出来的值偏大，被 clamp 成最大滚动量（= 又回到屏底）。
+    // 用 rect 差值：目标 = 当前滚动量 + (元素顶 - 容器顶)。
+    const items = el.querySelectorAll('[data-msg]')
+    const last = items[items.length - 1] as HTMLElement | undefined
+    let top = el.scrollHeight
+    if (last) {
+      const elRect = el.getBoundingClientRect()
+      const lastRect = last.getBoundingClientRect()
+      const atTop = el.scrollTop + (lastRect.top - elRect.top) - 12
+      // 最后一条**比可视区还高**时（典型：一整篇报告）滚到它顶部等于把中间段落
+      // 全推到屏外，不如滚到底让用户看到结尾（想看从头自己上滑）。
+      const tallerThanView = lastRect.height > elRect.height - 24
+      top = tallerThanView ? el.scrollHeight : atTop
+    }
+    if (instant) el.scrollTop = top
+    else el.scrollTo({ top, behavior: 'smooth' })
+  }
+  // 双 rAF：第一帧 DOM 挂上，第二帧字体/段落高度才稳定，否则量到的 rect 偏小。
+  requestAnimationFrame(() => requestAnimationFrame(go))
+}
+
+/** Worker 首条 user 是内核注入的任务书，剥掉外壳只留任务目标。 */
+function displayContent(m: BotChatMessage): string {
+  const raw = m.content || ''
+  if (m.role !== 'user') return raw
+  // 【你的领域】xxx\n<任务>\n\n【上一轮结果】…  —— 只取任务主体
+  let text = raw
+  const firstBreak = text.indexOf('\n')
+  if (text.startsWith('【你的领域】') && firstBreak > 0) text = text.slice(firstBreak + 1)
+  // 去掉尾部的"上一轮结果"/"继续"等内核附加段
+  for (const marker of ['\n\n【上一轮结果】', '\n\n【已有进展】', '\n\n【当前任务】']) {
+    const i = text.indexOf(marker)
+    if (i >= 0) text = text.slice(0, i)
+  }
+  return text.trim()
+}
+
+/** tool 消息的 content 是 {"tool":..,"success":..,"output":..}，解析成人话。 */
+function toolInfo(m: BotChatMessage): { name: string; ok: boolean; output: string } {
+  try {
+    const o = JSON.parse(m.content || '{}') as { tool?: string; success?: boolean; output?: string; error?: string }
+    return { name: o.tool || '工具', ok: o.success !== false, output: o.output || o.error || '' }
+  } catch {
+    return { name: '工具', ok: true, output: m.content || '' }
+  }
+}
+
+/** assistant 的 tool_calls → 工具名列表。 */
+function toolCallNames(m: BotChatMessage): string[] {
+  const raw = m.tool_calls as { function?: { name?: string } }[] | undefined
+  if (!Array.isArray(raw)) return []
+  return raw.map((c) => c?.function?.name || '').filter(Boolean)
+}
+
+function toggleTool(id: number) {
+  const s = new Set(openTools.value)
+  if (s.has(id)) s.delete(id)
+  else s.add(id)
+  openTools.value = s
+}
+
+/** 时间分隔：两条消息间隔超过 5 分钟就插一条时间戳（微信同款）。 */
+function needTimeSep(i: number): boolean {
+  if (i === 0) return true
+  const cur = messages.value[i]?.created_at
+  const prev = messages.value[i - 1]?.created_at
+  if (!cur || !prev) return false
+  return new Date(cur).getTime() - new Date(prev).getTime() > 5 * 60 * 1000
+}
+
+function timeOf(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  if (d.toDateString() === now.toDateString()) return hm
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+}
+
+/** 找到这个 Worker 最新的一张可投递工单（输入框要投给它）。 */
+async function loadNewestTicket() {
+  try {
+    const res = await listTickets({ bot: botId.value, limit: 1 })
+    newestTicket.value = (res.tickets || [])[0] || null
+  } catch { newestTicket.value = null }
 }
 
 async function send() {
   const content = draft.value.trim()
   if (!content || sending.value) return
-  if (!newest.value) {
+  if (!newestTicket.value) {
     ElMessage.warning('这个 Worker 还没接过活，先去「路由」页给它派一件事')
     return
   }
   sending.value = true
   try {
-    const res = await postTicketThread(newest.value.id, content)
+    const res = await postTicketThread(newestTicket.value.id, content)
     draft.value = ''
     ElMessage.success(res.queued ? '已投递，它下一轮会看到' : '已发往该 Worker')
-    await load(true)
+    await loadFirst()
+    await loadNewestTicket()
     await nextTick()
-    scrollToLatest()
+    scrollToBottom()
   } catch (e) {
     // 失败保留草稿：不该因为一次投递失败就让用户重打一遍。
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -116,60 +218,45 @@ async function send() {
   }
 }
 
-function scrollToLatest() {
-  const el = scrollRef.value
-  if (el) el.scrollTop = 0
-}
-
-function toggleExpand(id: string) {
-  expanded.value = expanded.value === id ? '' : id
-}
-
-/** 时间：同一天只显示时分，跨天显示月日。 */
-function whenLabel(iso: string) {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  const now = new Date()
-  const sameDay = d.toDateString() === now.toDateString()
-  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-  return sameDay ? hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
-}
-
-watch(botId, () => { tickets.value = []; expanded.value = ''; load(true) })
+watch(botId, async () => {
+  messages.value = []
+  openTools.value = new Set()
+  await loadFirst()
+  await loadNewestTicket()
+  await nextTick()
+  scrollToBottom(true)
+})
 
 onMounted(async () => {
   try {
     bots.value = (await listBots()).bots || []
-  } catch { /* 名册不可达：页面仍能显示任务，只是没有名字头像 */ }
-  await load(true)
+  } catch { /* 名册不可达：页面仍能显示对话，只是没有名字头像 */ }
+  await loadFirst()
+  await loadNewestTicket()
   await nextTick()
-  scrollToLatest()
+  // 进来直接在最底部（最新一条）——微信同款。
+  scrollToBottom(true)
 })
 </script>
 
 <template>
-  <div class="wb-bleed wb-ambient flex flex-col h-full min-h-0">
-    <!-- ===== 头：这是谁 ===== -->
-    <header class="shrink-0 flex items-center gap-3 px-6 py-3 border-b border-line bg-card/60">
+  <div class="wb-bleed flex flex-col h-full min-h-0 bg-page">
+    <!-- ===== 头 ===== -->
+    <header class="shrink-0 flex items-center gap-3 px-6 py-2.5 border-b border-line bg-card/60">
       <button type="button" class="wb-icon-btn" title="返回花名册" @click="router.push('/bots')">
         <el-icon class="text-sm"><ArrowLeft /></el-icon>
       </button>
-      <BotAvatar :name="bot?.name || botId" :avatar="bot?.avatar" :size="36" />
+      <BotAvatar :name="bot?.name || botId" :avatar="bot?.avatar" :size="32" />
       <div class="min-w-0 flex-1">
         <div class="flex items-center gap-2">
           <h1 class="text-sm font-semibold truncate">{{ bot?.name || botId || 'Worker' }}</h1>
           <span v-if="bot?.builtin" class="wb-badge">预置</span>
-          <span
-            v-if="newest && ['running', 'assigned'].includes(newest.status)"
-            class="wb-badge wb-badge-primary"
-          >执行中</span>
         </div>
-        <div class="text-xs text-ink-3 truncate">{{ bot?.duties || '（没有填写职责）' }}</div>
+        <div class="text-[11px] text-ink-3 truncate">{{ bot?.duties || '（没有填写职责）' }}</div>
       </div>
-      <div v-if="tickets.length" class="text-[11px] text-ink-3 shrink-0 tabular-nums">
-        {{ tickets.length }}{{ hasMore ? '+' : '' }} 次任务
-      </div>
+      <span v-if="messages.length" class="text-[11px] text-ink-3 shrink-0 tabular-nums">
+        {{ messages.length }}{{ hasMore ? '+' : '' }} 条
+      </span>
     </header>
 
     <div v-if="error" class="p-6">
@@ -181,117 +268,118 @@ onMounted(async () => {
     </div>
 
     <template v-else>
-      <!-- ===== 任务流水：往上滑加载更早 ===== -->
-      <!-- flex-col-reverse 让内容少时贴底（像聊天）、内容多时正常滚动；
-           但 scrollTop 语义会反（0 = 最底）。所以不用 reverse，改用
-           mt-auto 把内容往下推——滚动行为保持直观。 -->
-      <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto px-6 py-4" @scroll.passive="onScroll">
-        <div class="max-w-[860px] mx-auto flex flex-col min-h-full justify-end gap-4">
-          <!-- 加载更早 -->
-          <div class="text-center">
+      <!-- ===== 消息流 ===== -->
+      <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto px-6" @scroll.passive="onScroll">
+        <div class="max-w-[760px] mx-auto py-4">
+          <!-- 顶部：加载更早 -->
+          <div class="text-center pb-3">
             <button
               v-if="hasMore"
               type="button"
-              class="text-xs text-ink-3 hover:text-ink-2 px-3 py-1"
+              class="text-[11px] text-ink-3 hover:text-ink-2 px-3 py-1"
               :disabled="loadingMore"
-              @click="onScroll"
+              @click="loadOlder"
             >
-              {{ loadingMore ? '正在加载…' : '往上滑看更早的任务 ↑' }}
+              {{ loadingMore ? '正在加载…' : '往上滑看更早的消息 ↑' }}
             </button>
-            <div v-else-if="tickets.length" class="text-[11px] text-ink-3">— 这是最早的记录 —</div>
+            <span v-else-if="messages.length" class="text-[11px] text-ink-3">— 这是最早的记录 —</span>
           </div>
 
-          <div v-if="loading" class="text-center text-xs text-ink-3 py-10">加载中…</div>
+          <div v-if="loading" class="text-center text-xs text-ink-3 py-16">加载中…</div>
 
-          <div v-else-if="!tickets.length" class="wb-empty py-10">
-            这个 Worker 还没接过活。去「路由」页说一句需求，它会自己找人办。
+          <div v-else-if="!messages.length" class="py-16 text-center">
+            <div class="text-sm text-ink-2 mb-1">这个 Worker 还没干过活</div>
+            <div class="text-xs text-ink-3">去「路由」页说一句需求，它会自己找人办。</div>
           </div>
 
-          <!-- 一轮 = 一张工单 -->
-          <article v-for="t in tickets" :key="t.id" class="wb-turn">
-            <!-- 用户这一侧：需求 -->
-            <div class="flex items-start gap-2.5 justify-end">
-              <div class="wb-bubble wb-bubble-me max-w-[75%]">
-                <div class="whitespace-pre-wrap break-words">{{ t.goal || t.title }}</div>
-                <div class="text-[11px] opacity-70 mt-1 tabular-nums">{{ whenLabel(t.created_at) }}</div>
+          <template v-for="(m, i) in messages" :key="m.id">
+            <!-- 时间分隔 -->
+            <div v-if="needTimeSep(i)" class="text-center text-[11px] text-ink-3 my-3">
+              {{ timeOf(m.created_at) }}
+            </div>
+
+            <!-- 我（右侧） -->
+            <div v-if="m.role === 'user'" data-msg class="flex items-start gap-2.5 justify-end my-2.5">
+              <div class="wb-bubble wb-bubble-me max-w-[76%]">
+                <div class="whitespace-pre-wrap break-words text-sm">{{ displayContent(m) }}</div>
               </div>
               <div class="wb-avatar-me shrink-0">我</div>
             </div>
 
-            <!-- Worker 这一侧：结果 -->
-            <div class="flex items-start gap-2.5 mt-3">
+            <!-- Worker（左侧） -->
+            <div v-else-if="m.role === 'assistant'" data-msg class="flex items-start gap-2.5 my-2.5">
               <BotAvatar :name="bot?.name || botId" :avatar="bot?.avatar" :size="28" class="shrink-0 mt-0.5" />
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-xs text-ink-2">{{ bot?.name || botId }}</span>
-                  <span class="inline-flex items-center gap-1 text-[11px] text-ink-3">
-                    <span class="w-1.5 h-1.5 rounded-full" :class="statusClass(t.status)" />
-                    {{ ticketStatusMeta(t.status).label }}
-                  </span>
-                  <span v-if="t.project_key" class="text-[11px] text-ink-3 font-mono" :title="t.project_key">
-                    {{ shortDir(t.project_key) }}
-                  </span>
-                  <span v-if="t.spent_tokens" class="text-[11px] text-ink-3 tabular-nums ml-auto">
-                    {{ t.spent_tokens }} tok
-                  </span>
+              <div class="min-w-0 max-w-[76%]">
+                <!-- 这轮调了工具 -->
+                <div v-if="toolCallNames(m).length" class="flex flex-wrap gap-1 mb-1">
+                  <span
+                    v-for="(n, k) in toolCallNames(m)"
+                    :key="k"
+                    class="wb-tag-mono text-[11px] opacity-80"
+                  >{{ n }}</span>
                 </div>
-
-                <!-- 结论：三行以内，说人话 -->
-                <div class="wb-panel p-3 mt-1.5 text-sm leading-relaxed">
-                  <div
-                    v-if="t.last_error && ['failed', 'blocked', 'cancelled', 'stopped'].includes(t.status)"
-                    class="text-danger whitespace-pre-wrap break-words"
-                  >
-                    {{ t.last_error }}
-                  </div>
-                  <div v-else class="text-ink-2 line-clamp-3">
-                    {{ t.acceptance || '（还在跑，没有结论）' }}
-                  </div>
+                <!-- 正文（有些轮次只有工具调用没有正文） -->
+                <div v-if="m.content?.trim()" class="wb-panel p-3 text-sm leading-relaxed">
+                  <div class="whitespace-pre-wrap break-words">{{ m.content }}</div>
                 </div>
-
-                <div class="flex items-center gap-3 mt-1.5">
-                  <button type="button" class="text-[11px] text-primary hover:underline" @click="toggleExpand(t.id)">
-                    {{ expanded === t.id ? '收起' : '看完整报告与过程 ›' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="text-[11px] text-ink-3 hover:text-ink-2"
-                    @click="router.push(`/workers/detail?bot=${encodeURIComponent(t.bot_id || botId)}&ticket=${encodeURIComponent(t.id)}`)"
-                  >
-                    在详情页打开
-                  </button>
-                </div>
-
-                <!-- 摊开：完整报告 + 状态时间线 + 留言 -->
-                <div v-if="expanded === t.id" class="mt-2">
-                  <TicketDetail :ticket-id="t.id" :bots="bots" @changed="() => load(true)" />
+                <!-- 只有工具调用、没正文：给一句轻提示，避免留下空白 -->
+                <div v-else-if="toolCallNames(m).length" class="text-[11px] text-ink-3 italic">
+                  正在调用工具…
                 </div>
               </div>
             </div>
-          </article>
 
-          <div v-if="oldest && tickets.length" class="h-1" />
+            <!-- 工具结果（折叠） -->
+            <div v-else-if="m.role === 'tool'" data-msg class="flex items-start gap-2.5 my-1.5 pl-[38px]">
+              <button
+                type="button"
+                class="text-left w-full max-w-[76%] rounded-btn border border-line/60 bg-sunken/60 px-2.5 py-1.5 hover:border-line-strong transition-colors"
+                @click="toggleTool(m.id)"
+              >
+                <div class="flex items-center gap-1.5 text-[11px]">
+                  <span
+                    class="w-1.5 h-1.5 rounded-full shrink-0"
+                    :class="toolInfo(m).ok ? 'wb-dot-success' : 'wb-dot-danger'"
+                  />
+                  <span class="text-ink-2">{{ toolInfo(m).name }}</span>
+                  <span class="text-ink-3">{{ toolInfo(m).ok ? '成功' : '失败' }}</span>
+                  <span class="text-ink-3 ml-auto">{{ openTools.has(m.id) ? '收起' : '看输出' }}</span>
+                </div>
+                <pre
+                  v-if="openTools.has(m.id)"
+                  class="mt-1.5 max-h-56 overflow-auto text-[11px] leading-relaxed text-ink-2 whitespace-pre-wrap break-all font-mono"
+                >{{ toolInfo(m).output || '（无输出）' }}</pre>
+              </button>
+            </div>
+          </template>
+
+          <div v-if="messages.length" class="h-2" />
         </div>
       </div>
 
-      <!-- ===== 底部输入：跟这个 Worker 说话 ===== -->
+      <!-- ===== 底部输入 ===== -->
       <div class="shrink-0 border-t border-line bg-sunken">
-        <div class="max-w-[860px] mx-auto px-6 py-3">
+        <div class="max-w-[760px] mx-auto px-6 py-3">
           <div class="flex items-end gap-2">
             <textarea
               v-model="draft"
               rows="2"
-              :placeholder="newest ? '跟它说点什么…（回车发送，Shift+回车换行）' : '这个 Worker 还没接过活'"
-              :disabled="sending || !newest"
-              class="flex-1 resize-none rounded-btn border border-line bg-card px-3 py-2 text-sm text-ink placeholder:text-ink-3 focus:outline-none focus:border-primary/60"
+              :placeholder="newestTicket ? '跟它说点什么…（回车发送，Shift+回车换行）' : '它还没有可留言的任务——去路由页给它派一件'"
+              :disabled="sending || !newestTicket"
+              class="flex-1 resize-none rounded-btn border border-line bg-card px-3 py-2 text-sm text-ink placeholder:text-ink-3 focus:outline-none focus:border-primary/60 disabled:opacity-60"
               @keydown.enter.exact.prevent="send"
             />
-            <el-button type="primary" :loading="sending" :disabled="!draft.trim() || !newest" @click="send">
+            <el-button type="primary" :loading="sending" :disabled="!draft.trim() || !newestTicket" @click="send">
               发送
             </el-button>
           </div>
           <div class="text-[11px] text-ink-3 mt-1.5">
-            消息投给这个 Worker 当前任务的执行者：还在跑就下一轮看到；已结束就带着这句话重跑一次。
+            <template v-if="newestTicket">
+              消息投给这个 Worker 最新任务的执行者：还在跑就下一轮看到；已结束就带着这句话重跑一次。
+            </template>
+            <template v-else>
+              这个 Worker 还没有进行中的任务，所以无处投递。去「路由」页说一句需求——派给它之后就能直接对话。
+            </template>
           </div>
         </div>
       </div>
