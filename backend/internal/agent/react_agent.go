@@ -662,7 +662,15 @@ func truncateStringValues(in map[string]any, maxRunes int) map[string]any {
 // 参数 ctx 用于取消/超时控制；input 为新的用户输入；history 为已有会话历史。
 // 新输入会被追加到传入的历史中，便于会话续跑并保留之前的轮次。
 // 返回值 ReactResult 包含最终回复与完整历史；error 表示执行错误。
-func (a *ReActAgent) RunWithHistory(ctx context.Context, input string, history []ReactMessage) (ReactResult, error) {
+func (a *ReActAgent) RunWithHistory(ctx context.Context, input string, history []ReactMessage) (result ReactResult, retErr error) {
+	// 本次 run 的可视成果（ShowArtifact）：工具结果只经过内存往返，不写历史。
+	// 用 defer 统一挂到所有出口（成功/失败/暂停），避免十几个 return 各接一遍。
+	var runArtifacts []tool.Artifact
+	defer func() {
+		if len(runArtifacts) > 0 {
+			result.Artifacts = runArtifacts
+		}
+	}()
 	// 将当前代理标识写入上下文，便于链路追踪、日志和工具调用时识别身份。
 	ctx = WithAgentID(ctx, a.name)
 	// 注入角色 ID，供 WriteFile 角色级写沙箱（Layer 4）按角色限制写入路径。
@@ -1044,6 +1052,8 @@ func (a *ReActAgent) RunWithHistory(ctx context.Context, input string, history [
 				}
 				result = ToolResult{Tool: tc.Name, Error: err.Error()}
 			}
+			// 收集可视成果（同路径以后一次为准），随 ReactResult 交给工单回执。
+			runArtifacts = mergeRunArtifacts(runArtifacts, result.Artifacts)
 
 			// 实时推送工具执行完成事件（成功/失败与输出）。
 			a.emitLive(LiveEvent{
@@ -2371,4 +2381,36 @@ func mustMarshal(v any) string {
 		return ""
 	}
 	return string(b)
+}
+
+// runArtifactsMax 单次 run 最多保留的可视成果数。报告卡只展示前 4 个，这里留
+// 余量给"生成很多张图后只挑几张"的场景；上限同时防止长循环把内存撑大。
+const runArtifactsMax = 20
+
+// mergeRunArtifacts 合并工具产出的可视成果。
+//
+// 同一路径只保留**最新一次**（ShowArtifact 对同一文件重复登记时，后一次是修订版，
+// 卡片该显示新路径内容而不是旧条目）。按登记顺序输出，超出上限丢最旧的——
+// 卡片的语义是"这次最终交付了什么"，早期中间稿不应挤掉最终稿。
+func mergeRunArtifacts(dst, add []tool.Artifact) []tool.Artifact {
+	for _, a := range add {
+		if strings.TrimSpace(a.Path) == "" {
+			continue
+		}
+		replaced := false
+		for i := range dst {
+			if dst[i].Path == a.Path {
+				dst[i] = a
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			dst = append(dst, a)
+		}
+	}
+	if len(dst) > runArtifactsMax {
+		dst = dst[len(dst)-runArtifactsMax:]
+	}
+	return dst
 }

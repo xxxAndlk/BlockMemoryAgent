@@ -200,7 +200,8 @@ type Dispatcher struct {
 	attemptFinish func(ctx context.Context, attemptID, status, resultID, errText string)
 	// ticketFinish 工单执行终态回写（B3，bootstrap 接 Executor.FinishAttemptByStatus）。
 	// 仅对 TaskBinding.TicketDispatch 的派发生效；nil 时零行为。
-	ticketFinish func(ctx context.Context, b team.TaskBinding, status, summary, errText string)
+	// artifacts 是本次 run 由 ShowArtifact 登记的可视成果（随回执渲染报告卡）。
+	ticketFinish func(ctx context.Context, b team.TaskBinding, status, summary, errText string, artifacts []tool.Artifact)
 	// candidateSink C-05 团队经验候选出口（bootstrap 接 MemoryPromotionService）；
 	// 仅在带 task_id 绑定且 B-03 报告 passed 时触发，默认 shadow 不入现行记忆。
 	candidateSink func(ctx context.Context, c TeamCandidateInput)
@@ -4920,7 +4921,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 		d.treeFinishStatus(ctx, subAgentID, partial, treeStatus, failText)
 		d.notifyTerminal(subAgentID, parentID, msg, files)
 		d.finishClaimNow(ctx, subAgentID, msg, err)
-		d.finishDispatchAttemptNow(ctx, subAgentID, msg, err)
+		d.finishDispatchAttemptNow(ctx, subAgentID, msg, err, result.Artifacts...)
 		return false
 	}
 
@@ -4938,7 +4939,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 		d.treeFinishStatus(ctx, subAgentID, msg, orchestrator.StatusUnverified, msg)
 		d.notifyTerminal(subAgentID, parentID, failureMarker(FailureKindVerifyMissing, false)+"\n"+msg, files)
 		d.finishClaimNow(ctx, subAgentID, msg, errVerifyMissing)
-		d.finishDispatchAttemptNow(ctx, subAgentID, msg, errVerifyMissing)
+		d.finishDispatchAttemptNow(ctx, subAgentID, msg, errVerifyMissing, result.Artifacts...)
 		return false
 	}
 	// C-05：绑定任务且机器验收通过时提交团队经验候选（默认 shadow，不激活）。
@@ -4972,7 +4973,7 @@ func (d *Dispatcher) runSubAgent(ctx context.Context, parentID, subAgentID strin
 	}
 	d.notifyTerminal(subAgentID, parentID, summary, files)
 	d.finishClaimNow(ctx, subAgentID, summary, nil)
-	d.finishDispatchAttemptNow(ctx, subAgentID, summary, nil)
+	d.finishDispatchAttemptNow(ctx, subAgentID, summary, nil, result.Artifacts...)
 	return false
 }
 
@@ -5395,7 +5396,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	defer func() {
 		d.verifyReports.Store(subAgentID, d.verificationFor(ctx, parentID, domain, subAgentID, result, err))
 		d.finishClaimIfNeeded(ctx, subAgentID, result.Text, err)
-		d.finishDispatchAttemptIfNeeded(ctx, subAgentID, result.Text, err)
+		d.finishDispatchAttemptIfNeeded(ctx, subAgentID, result.Text, err, result.Artifacts...)
 	}()
 	// 捕获父 spec 结构化切片（æ ¡éªåå±/å¥çº¦）：派发时 spec 尚新鲜，完成后 Layer 2
 	// 失效删除 spec 就再也读不到——冒烟检查目标与契约检查依赖此刻的捕获。
@@ -6213,7 +6214,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.notify(parentID, pausedNodeID, formatSubAgentFailure(subCtx, err, result, d.timeout, partial), files)
 		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, partial, err)
-		d.finishDispatchAttemptNow(subCtx, pausedNodeID, partial, err)
+		d.finishDispatchAttemptNow(subCtx, pausedNodeID, partial, err, result.Artifacts...)
 		return result, err
 	}
 	if result.LimitReached {
@@ -6250,7 +6251,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 		d.notify(parentID, pausedNodeID, failureMarker(FailureKindVerifyMissing, false)+"\n"+msg, files)
 		trackDone()
 		d.finishClaimNow(subCtx, pausedNodeID, msg, errVerifyMissing)
-		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, errVerifyMissing)
+		d.finishDispatchAttemptNow(subCtx, pausedNodeID, msg, errVerifyMissing, result.Artifacts...)
 		return result, nil
 	}
 	d.boardUpdate(subCtx, parentID, pausedNode.Domain, board.TaskDone, result.Text)
@@ -6260,7 +6261,7 @@ func (d *Dispatcher) resumePausedWithOptions(ctx context.Context, pausedNodeID s
 	d.notify(parentID, pausedNodeID, result.Text, files)
 	trackDone()
 	d.finishClaimNow(subCtx, pausedNodeID, result.Text, nil)
-	d.finishDispatchAttemptNow(subCtx, pausedNodeID, result.Text, nil)
+	d.finishDispatchAttemptNow(subCtx, pausedNodeID, result.Text, nil, result.Artifacts...)
 	return result, nil
 }
 

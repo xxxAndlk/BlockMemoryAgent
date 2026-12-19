@@ -227,11 +227,12 @@ func (a *toolRegistryAdapter) Dispatch(ctx context.Context, call ToolCall) (Tool
 	// Success 表示工具是否执行成功，Output 存放工具输出，Error 存放工具自身报告的错误。
 	// Images 为 image_passthrough 插件工具返回的图片（截图回显），仅内存透传。
 	out := ToolResult{
-		Tool:    res.Tool,
-		Success: res.Success,
-		Output:  res.Output,
-		Error:   res.Error,
-		Images:  res.Images,
+		Tool:      res.Tool,
+		Success:   res.Success,
+		Output:    res.Output,
+		Error:     res.Error,
+		Images:    res.Images,
+		Artifacts: res.Artifacts,
 	}
 	// 视觉能力门控兜底（2026-09-16）：模型不支持图片输入时，任何来源的工具图片
 	// （ui_preview 截图透传等，ReadMedia 已在工具内自拦）在此统一剥离，避免下一轮

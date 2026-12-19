@@ -250,3 +250,27 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 - **每轮持久化**：事件仍只在 clarify/终态落库，中途崩溃仍丢轨迹。修法＝每个 `tool_result` 后 append。
 - **Worker 跨任务记忆**：`(bot_id, project_key)` 上下文是否复用，待拍板。
 - **无工单直聊**：只有 `agent_messages` 没有工单的 Bot（如 `bot_test_assistant`）目前输入框禁用。
+
+## 2026-12-19 报告卡产物数据源（artifacts）
+
+报告卡此前只有一句话 + 正文细节 + 元信息，**本次交付的图/视频/文件没有入口**。
+`ReportCard.vue` 早就支持 `artifacts` prop，缺的是后端回执 detail 里的字段。
+
+查到的根因不是"少拼一个字段"：ShowArtifact 的产物只落在 `session_events`，
+而 Worker 跑在路由会话收口之后时 `handleToolEvent` 会丢弃非运行会话的事件；
+同时 agent 适配器把 `tool.Result.Artifacts` 直接丢了。所以改为随执行结果走内存：
+
+```
+ToolResult.Artifacts → ReactResult.Artifacts
+  → Dispatcher ticketFinisher(..., artifacts)
+  → Executor.FinishAttemptByStatus(..., artifacts)
+  → outbox detail.artifacts → ReportCard / RouterTurn
+```
+
+- 新字段均 `json:"-"`：不进模型上下文、不写历史、不落库，零迁移。
+- ReAct 侧同路径最新覆盖并移到末尾，上限 20；回执侧再收口到 4 个、
+  去空路径/去重/剥 widget 的 `Data`。
+- 路由页 `RouterTurn` 补产物链接区（此前只有对话页的 `ReportCard.vue` 支持）。
+
+测试：agent/subagent/superagent 三包相关用例 + `npm run build` 全绿。
+遗留：同一工单多次 ReAct 重试只保留最后一轮 run 的 artifacts（常规单轮交付不受影响）。

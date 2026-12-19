@@ -122,8 +122,8 @@ func wireSuperAgent(
 	// 接在 dispatcher 而不是 net/http 请求上：Worker 是异步跑的（基线上 M 档
 	// 11–15 分钟），HTTP 早返回了，只有内核的终态出口知道"真的干完了"。
 	// ctx 用 WithoutCancel——完成常发生在会话取消/超时之后，落库不能被取消带走。
-	disp.WithTicketFinisher(func(ctx context.Context, b team.TaskBinding, status, summary, errText string) {
-		if err := exec.FinishAttemptByStatus(context.WithoutCancel(ctx), b, status, summary, errText); err != nil {
+	disp.WithTicketFinisher(func(ctx context.Context, b team.TaskBinding, status, summary, errText string, artifacts []tool.Artifact) {
+		if err := exec.FinishAttemptByStatus(context.WithoutCancel(ctx), b, status, summary, errText, artifacts...); err != nil {
 			log.Printf("[bootstrap] ticket finish failed: ticket=%s attempt=%s status=%s err=%v",
 				b.TaskID, b.AttemptID, status, err)
 		}

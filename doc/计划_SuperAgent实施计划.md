@@ -1092,10 +1092,10 @@ Router 工具面：13 → 16。prompts version：`20261205-1` → `20261206-1`�
 ### 仍未做（下一批）
 
 1. **批次 F 基线采集**（需真实模型额度）→ 跑完复核 S7 的删除。
-2. **`/router` 独立空态页**（设计图 A 屏）：S4 让路由成为默认顶层角色，但落点仍是
-   `/groups`。真正的 A 屏（居中单栏 + "有什么要我做的？"）还没做。
-3. **报告卡的 artifacts 数据源**：`ReportCard` 支持传 artifacts，但回执的 detail 里
-   目前不带（`reportMeta` 只抽了 read/changed/tested/minutes）。
+2. ~~`/router` 独立空态页~~ **已做**（2026-12-06，`1943431`）：居中单栏 +「有什么要我做的？」。
+3. ~~报告卡的 artifacts 数据源~~ **已做**（2026-12-19）：artifacts 随
+   `ToolResult → ReactResult → ticketFinisher → 回执 detail.artifacts` 走内存链路，
+   路由页与对话页都渲染产物链接（零迁移，见 `doc/变更.md` 2026-12-19（一））。
 4. **ResidentPanel 的三项指标数据源**：组件已就绪，`captured/reported/errors`
    需要后端统计（`resident_event` 事件还没落）。
 5. 两个已知无关失败：`internal/domain/edit` 与 `internal/domain/tool` 的 CSS 相关

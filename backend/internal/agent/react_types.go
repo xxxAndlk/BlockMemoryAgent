@@ -177,6 +177,10 @@ type ToolResult struct {
 	// Images 是工具结果携带的图片（仅 image_passthrough 插件，如 ui_preview 截图）。
 	// 仅内存透传：不持久化、不进 token 估算；见 tool.Result.Images。
 	Images []tool.ResultImage `json:"-"`
+	// Artifacts 是工具登记的可视成果（ShowArtifact：图/视频/音频/HTML）。
+	// 仅内存透传：随 ReactResult 交给工单回执渲染报告卡，不进模型上下文、
+	// 不写对话历史（路径由 session_events 的 detail_json 另行留痕）。
+	Artifacts []tool.Artifact `json:"-"`
 }
 
 // ErrRequiredContextInvalid 运行中 required 上下文失效（U-02）：撤回、被新版本覆盖
@@ -214,6 +218,9 @@ type ReactResult struct {
 	// dispatcher 对产出文件自动执行语法检查（node --check 等），非 agent 自述。
 	// 非空时上层追加进完成摘要供父 Agent 纸面对照（meta 验收只信这段 + spec 对照）。
 	MachineCheck string `json:"machine_check,omitempty"`
+	// Artifacts 本次 run 登记的可视成果（ShowArtifact），按路径去重、最新在后。
+	// 仅进程内透传（工单回执的 detail.artifacts），不参与序列化/落库。
+	Artifacts []tool.Artifact `json:"-"`
 }
 
 // 实时进度事件种类：用于向 UI 推送 ReAct 运行过程中的中间状态。

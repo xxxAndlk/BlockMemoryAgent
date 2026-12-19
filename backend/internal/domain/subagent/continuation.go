@@ -165,7 +165,7 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 // 与 WithAttemptFinisher 分开：那条写的是 C-03 的 dispatch_attempts 行，
 // 这条写的是 SuperAgent 的 ticket_attempts 行 + 工单状态。两者由
 // TaskBinding.TicketDispatch 分流，互不干扰。
-func (d *Dispatcher) WithTicketFinisher(fn func(ctx context.Context, b team.TaskBinding, status, summary, errText string)) *Dispatcher {
+func (d *Dispatcher) WithTicketFinisher(fn func(ctx context.Context, b team.TaskBinding, status, summary, errText string, artifacts []tool.Artifact)) *Dispatcher {
 	d.ticketFinish = fn
 	return d
 }
@@ -211,15 +211,15 @@ func (d *Dispatcher) WithAttemptFinisher(fn func(ctx context.Context, attemptID,
 
 // finishDispatchAttemptIfNeeded 把 C-03 绑定的 attempt 写成终态（done/unverified/failed）。
 // C-06 自认领由 claimFinish 统一收口，这里跳过 WorkerID 非空的任务。
-func (d *Dispatcher) finishDispatchAttemptIfNeeded(ctx context.Context, subAgentID, summary string, runErr error) {
-	d.finishDispatchAttempt(ctx, subAgentID, summary, runErr, false)
+func (d *Dispatcher) finishDispatchAttemptIfNeeded(ctx context.Context, subAgentID, summary string, runErr error, artifacts ...tool.Artifact) {
+	d.finishDispatchAttempt(ctx, subAgentID, summary, runErr, false, artifacts...)
 }
 
-func (d *Dispatcher) finishDispatchAttemptNow(ctx context.Context, subAgentID, summary string, runErr error) {
-	d.finishDispatchAttempt(ctx, subAgentID, summary, runErr, true)
+func (d *Dispatcher) finishDispatchAttemptNow(ctx context.Context, subAgentID, summary string, runErr error, artifacts ...tool.Artifact) {
+	d.finishDispatchAttempt(ctx, subAgentID, summary, runErr, true, artifacts...)
 }
 
-func (d *Dispatcher) finishDispatchAttempt(ctx context.Context, subAgentID, summary string, runErr error, force bool) {
+func (d *Dispatcher) finishDispatchAttempt(ctx context.Context, subAgentID, summary string, runErr error, force bool, artifacts ...tool.Artifact) {
 	if d.attemptFinish == nil && d.ticketFinish == nil {
 		return
 	}
@@ -258,7 +258,7 @@ func (d *Dispatcher) finishDispatchAttempt(ctx context.Context, subAgentID, summ
 	// 工单入口（TaskBinding.TicketDispatch）额外回写工单 attempt 与状态：
 	// 这是把 running 推到 pending_acceptance 的唯一路径（B3）。
 	if d.ticketFinish != nil && bnd.TicketDispatch {
-		d.ticketFinish(ctx, bnd, status, summary, errText)
+		d.ticketFinish(ctx, bnd, status, summary, errText, artifacts)
 	}
 }
 
@@ -730,7 +730,7 @@ func (d *Dispatcher) blockLeafContinuationWithBinding(cp team.ContinuationCheckp
 	d.notifyTerminal(cp.NodeID, cp.ParentAgentID, msg, agent.FilesModifiedFromHistory(history))
 	d.trackChildDone(cp.ParentAgentID)
 	d.finishClaimNow(ctx, cp.NodeID, msg, errVerifyMissing)
-	d.finishDispatchAttemptNow(ctx, cp.NodeID, msg, errVerifyMissing)
+	d.finishDispatchAttemptNow(ctx, cp.NodeID, msg, errVerifyMissing, result.Artifacts...)
 }
 
 // continuationPending 判断实例是否已有可自动恢复的待续跑。

@@ -10,6 +10,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/board"
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
+	"github.com/blockmemory/agent/backend/internal/domain/tool"
 	"github.com/blockmemory/agent/backend/internal/team"
 )
 
@@ -249,19 +250,25 @@ func TestFinishTicketHook(t *testing.T) {
 	ticketCalled, attemptCalled := 0, 0
 	var got team.TaskBinding
 	var gotStatus, gotSummary, gotErr string
+	var gotArtifacts []tool.Artifact
 	d.WithAttemptFinisher(func(_ context.Context, _, _, _, _ string) { attemptCalled++ })
-	d.WithTicketFinisher(func(_ context.Context, b team.TaskBinding, status, summary, errText string) {
+	d.WithTicketFinisher(func(_ context.Context, b team.TaskBinding, status, summary, errText string, artifacts []tool.Artifact) {
 		ticketCalled++
 		got, gotStatus, gotSummary, gotErr = b, status, summary, errText
+		gotArtifacts = artifacts
 	})
 
 	ctx := withTaskBinding(context.Background(), team.TaskBinding{
 		TaskID: "tk1", AttemptID: "tk1-a1", TicketDispatch: true,
 	})
-	d.finishDispatchAttemptIfNeeded(ctx, "s1/bot-1", "交付了", nil)
+	artifact := tool.Artifact{Kind: "image", Path: ".bma/images/shot.png", Title: "效果图"}
+	d.finishDispatchAttemptIfNeeded(ctx, "s1/bot-1", "交付了", nil, artifact)
 	if ticketCalled != 1 || got.TaskID != "tk1" || gotStatus != "done" || gotSummary != "交付了" || gotErr != "" {
 		t.Fatalf("ticket not finalized: called=%d b=%+v status=%s summary=%q err=%q",
 			ticketCalled, got, gotStatus, gotSummary, gotErr)
+	}
+	if len(gotArtifacts) != 1 || gotArtifacts[0].Path != artifact.Path {
+		t.Fatalf("工件应随终态回写透传，got %+v", gotArtifacts)
 	}
 	if attemptCalled != 1 {
 		t.Fatalf("attempt finisher should still fire: %d", attemptCalled)
@@ -285,7 +292,7 @@ func TestFinishTicketHook(t *testing.T) {
 func TestFinishTicketHookWithoutAttemptFinisher(t *testing.T) {
 	d := NewDispatcher(nil, nil, nil, nil, nil)
 	var gotStatus string
-	d.WithTicketFinisher(func(_ context.Context, _ team.TaskBinding, status, _, _ string) {
+	d.WithTicketFinisher(func(_ context.Context, _ team.TaskBinding, status, _, _ string, _ []tool.Artifact) {
 		gotStatus = status
 	})
 	ctx := withTaskBinding(context.Background(), team.TaskBinding{TaskID: "tk2", AttemptID: "tk2-a1", TicketDispatch: true})

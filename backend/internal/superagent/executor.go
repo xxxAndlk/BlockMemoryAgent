@@ -340,7 +340,10 @@ func (e *Executor) FinishAttempt(ctx context.Context, ticketID, attemptID, summa
 //   - attempt_id 必须是工单当前尝试号。「旧尝试只标不删」，但旧尝试的完成不许驱动新尝试。
 //
 // 被 fence 掉时仍然收尾 attempt 行（保留真实执行轨迹），只是不推动工单状态。
-func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding, status, summary, errText string) error {
+//
+// artifacts 由 dispatcher 从 ReactResult 透传过来（Worker 的 ShowArtifact 产出），
+// 只进回执 detail 供报告卡渲染，不写库、不参与状态判定。变参保持旧调用方零改动。
+func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding, status, summary, errText string, artifacts ...tool.Artifact) error {
 	if e == nil || e.core == nil {
 		return ErrExecutorNotReady
 	}
@@ -394,7 +397,8 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 		return nil
 	}
 
-	notice := e.noticeFor(tk, status, summary, errText, attemptID)
+	// 报告卡只展示摘要，先做路径去重/截断，避免把 Worker 整轮中间稿倒进回执。
+	notice := e.noticeFor(tk, status, summary, errText, attemptID, capReportArtifacts(artifacts, reportArtifactsMax))
 	switch status {
 	case "done", "unverified":
 		note := "执行完成，等待验收"
@@ -531,7 +535,7 @@ func (e *Executor) takeSpent(sessionID, attemptID string) int64 {
 // 现在只要求有目标会话（`tk.SessionID`），群回执变成“回执的一种场景”而不是门槛。
 //
 // 文案刻意短：群聊里一条长消息会挤掉上下文。详细过程在工单详情与 attempt 行里。
-func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, attemptID string) *store.OutboxRow {
+func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, attemptID string, artifacts []tool.Artifact) *store.OutboxRow {
 	if e == nil || tk == nil || strings.TrimSpace(tk.SessionID) == "" {
 		return nil
 	}
@@ -587,6 +591,11 @@ func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, atte
 	}
 	if m := reportMeta(summary); len(m) > 0 {
 		detail["meta"] = m
+	}
+	// 可视成果（图/视频/音频/HTML）：ReportCard/RouterTurn 据此渲染产物链接。
+	// 只带工作区相对路径与标题，不带二进制（与 ShowArtifact 的契约一致）。
+	if len(artifacts) > 0 {
+		detail["artifacts"] = artifacts
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"text": text, "ticket_id": tk.ID, "title": title,

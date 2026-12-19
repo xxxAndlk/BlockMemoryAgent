@@ -11,10 +11,11 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import type { SessionEvent } from '@/types'
+import type { ArtifactRef, SessionEvent } from '@/types'
 import { reportFromEvent, type TicketReport } from '@/views/session/chat/utils/turns'
 import { submitClarify } from '@/views/session/chat/utils/clarifySubmit'
 import { commandTicket } from '@/api/tickets'
+import { workspaceUrl } from '@/api/session'
 import { ticketStatusMeta } from '@/utils/ticket'
 
 const props = defineProps<{
@@ -268,6 +269,18 @@ const reportLines = computed(() => {
     .filter(Boolean)
 })
 
+/** 报告卡里的产物（图/视频/文件）：后端 detail.artifacts 直接给链接，不在这里猜。 */
+const cardArtifacts = computed<ArtifactRef[]>(() => reportCard.value?.artifacts || [])
+
+function artifactTitle(a: ArtifactRef) {
+  return a.title || a.path.split('/').pop() || a.kind || '产物'
+}
+
+/** 会话内走工作区端点（带 token 的读取路径），否则退回相对路径。 */
+function artifactHref(a: ArtifactRef) {
+  return props.sessionId ? workspaceUrl(props.sessionId, a.path) : a.path
+}
+
 /** 卡片底部元信息小字：`读了 4 个文件 · 改了 2 个 · 跑了测试 · 4 分钟`。 */
 const metaLine = computed(() => {
   const m = reportCard.value?.meta
@@ -432,7 +445,7 @@ function toneClassOf(t?: string) {
           <!-- ③ 报告卡（设计稿 C 屏）：署名行 + 正文细节 + 元信息 + 前往详细报告
                只在**真有内容**时渲染——router_reply 没有正文，硬渲染会出一张空壳卡
                （2026-12-07 实测就是这么一张只有表头和链接的空卡）。 -->
-          <div v-if="reportCard && (reportLines.length || metaLine)" class="wb-glow mt-2.5 report-card">
+          <div v-if="reportCard && (reportLines.length || metaLine || cardArtifacts.length)" class="wb-glow mt-2.5 report-card">
             <div class="wb-glow-inner px-3.5 py-3">
               <!-- 署名行：Bot 名 + 右侧「详细报告」 -->
               <div class="flex items-center gap-2 mb-2">
@@ -462,6 +475,21 @@ function toneClassOf(t?: string) {
 
               <!-- 元信息小字：读了 N 个文件 · 改了 N 个 · 跑了测试 · N 分钟 -->
               <div v-if="metaLine" class="text-[11.5px] text-ink-3 mt-2">{{ metaLine }}</div>
+
+              <!-- 可视成果（ShowArtifact）：图/视频/文件直接给入口，不另开一层预览 -->
+              <div v-if="cardArtifacts.length" class="flex flex-wrap gap-1.5 mt-2">
+                <a
+                  v-for="(a, i) in cardArtifacts.slice(0, 4)"
+                  :key="i"
+                  :href="artifactHref(a)"
+                  target="_blank"
+                  rel="noopener"
+                  class="text-[11.5px] px-2 py-1 rounded border border-line text-ink-2 hover:border-primary hover:text-primary transition-colors max-w-[180px] truncate"
+                  :title="artifactTitle(a)"
+                >
+                  {{ artifactTitle(a) }}
+                </a>
+              </div>
 
               <!-- 底部右对齐跳转（设计稿在卡内右下角） -->
               <div class="flex justify-end mt-2">
