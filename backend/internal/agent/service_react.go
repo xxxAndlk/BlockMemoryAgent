@@ -4233,6 +4233,10 @@ func (s *ReactService) handleToolEvent(ctx context.Context, ev tool.ProgressEven
 			msg = fmt.Sprintf("%s [FAIL]%s err=%s", ev.Message, extra, toolErr)
 		}
 		s.store.addEventDetail(session, eventkind.ToolExec, agentName, msg, ev.Kind, ev.Tool, toolPath, output, toolErr, success, detailJSON)
+		// 每轮持久化（2026-12-19）：tool_result 是轨迹里最有价值的检查点，立即增量 append。
+		// 此前事件只在轮次开始/终态落库，进程中途被杀会丢掉整轮工具轨迹；现在最多丢
+		// "当前工具调用"这一小段（tool_call 事件与结果同批写入）。失败只告警，不影响工具返回。
+		s.store.persistEventsIncremental(session)
 		return
 	}
 	// 其他类型事件作为进度事件记录。

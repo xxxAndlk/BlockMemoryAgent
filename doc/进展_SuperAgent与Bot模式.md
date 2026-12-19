@@ -246,8 +246,9 @@ go test ./internal/... ./pkg/... -count=1 -p 1
 存量清理：6 个引用了不存在工具（`web_search` / `http_get` / `SearchWeb`）的 Bot 已 `enabled=false`。
 其中 `bot_scout` 等内置 Bot 的工具面是合法的，注册正常。
 
-遗留（未做）：
-- **每轮持久化**：事件仍只在 clarify/终态落库，中途崩溃仍丢轨迹。修法＝每个 `tool_result` 后 append。
+遗留（未做 / 已做）：
+- ~~**每轮持久化**~~ **已做（2026-12-19）**：`tool_result` 后增量 append（`eventSeqPersisted` 水位），
+  崩溃最多丢当前工具调用；真库用例 + 真模型冒烟通过，见 `doc/变更.md` 2026-12-19（二）。
 - **Worker 跨任务记忆**：`(bot_id, project_key)` 上下文是否复用，待拍板。
 - **无工单直聊**：只有 `agent_messages` 没有工单的 Bot（如 `bot_test_assistant`）目前输入框禁用。
 
@@ -274,3 +275,17 @@ ToolResult.Artifacts → ReactResult.Artifacts
 
 测试：agent/subagent/superagent 三包相关用例 + `npm run build` 全绿。
 遗留：同一工单多次 ReAct 重试只保留最后一轮 run 的 artifacts（常规单轮交付不受影响）。
+
+## 2026-12-19 每轮事件持久化（tool_result 后 append）
+
+`persistEvents` 原先只在轮次开始/终态调用，中途崩溃会丢掉整轮工具轨迹。现在会话维护
+`eventSeqPersisted` 水位（恢复时取 DB 最大 seq，补合成中断事件之前），
+`handleToolEvent` 在每次 `tool_result` 后调 `persistEventsIncremental`：
+只写 `seq > 水位` 的事件，成功才推进水位；`SaveEvents` 的 `(session_id,seq)`
+唯一键保证并发/重试幂等。全量与增量共用同一张字段转换表。
+
+- 崩溃最多丢“当前工具调用”这一小段；tool_call 与结果同批写入。
+- 失败只告警不阻断工具返回；下一轮全量 persist 仍会补。
+- 真库用例 `TestPersistEventsIncremental_PG` + 真模型 RunCommand 冒烟（`session-…-109`）通过。
+- 已知边界：内存窗 >500 条时 `trimDebugEvents` 可能裁掉从未落库的早期事件；
+  正常路径每个 tool_result 已落库，不会触发。

@@ -53,6 +53,10 @@ type reactInternalSession struct {
 	// 内存事件窗（trimDebugEvents/清空 Events）只影响视图，seq 回退会让 ON CONFLICT
 	// (session_id,seq) 把新事件当重复静默丢弃。
 	eventSeqNext int64
+	// eventSeqPersisted 是已确认写入 session_events 的最大 seq（增量落库水位）。
+	// 每轮只追加 seq > 水位的行：tool_result 后即时落一次，崩溃时最多丢"当前工具调用"
+	// 这一小段，而不是整轮轨迹（2026-12-19）。访问走 store.mu。
+	eventSeqPersisted int64
 	// Messages 保存用于前端/LLM 对话上下文的聊天消息。
 	Messages []Message
 	// writeArtifacts 是会话内 WriteFile 工具调用捕获的脚本产物（路径+原文节选，
@@ -1236,12 +1240,94 @@ func (st *reactSessionStore) persistEvents(session *reactInternalSession) {
 	}
 	// 锁内快照事件，避免与并发 addEvent / 停机落库竞争。
 	events := st.snapshotSessionEvents(session)
-	// records 预分配容量，避免多次扩容。
+	// 使用 5 秒超时上下文保存事件。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// 返回前取消上下文。
+	defer cancel()
+	// 批量保存；失败仅记录日志。
+	if err := st.pgStore.SaveSessionEvents(ctx, session.ID, sessionEventRecords(session.ID, events)); err != nil {
+		st.logError(ctx, fmt.Sprintf("[%s] 持久化会话事件失败", session.ID), err)
+		return
+	}
+	st.markEventsPersisted(session, maxEventSeq(events))
+}
+
+// persistEventsIncremental 只追加水位之后的新事件（2026-12-19，每轮持久化）。
+//
+// 背景：`persistEvents` 原先只在轮次开始/终态调用，Worker 跑到一半进程被杀时，
+// 这一轮的工具调用与观察全在内存里，重启后事件流断在中途，连“它试过什么”都查不到。
+// 现在 `handleToolEvent` 在每次 tool_result 落事件后调这里，把新增事件即时 append。
+//
+// 语义仍是 append-only：seq 由 addEventDebug 在内存里分配，SaveEvents 按
+// (session_id,seq) ON CONFLICT DO NOTHING，重复/并发调用只会多花一次 DB 往返，
+// 不会覆盖或删除任何已有行。失败只告警，不阻断工具结果返回。
+func (st *reactSessionStore) persistEventsIncremental(session *reactInternalSession) {
+	if st.pgStore == nil || session == nil {
+		return
+	}
+	if !st.stillLive(session) {
+		return
+	}
+	st.mu.RLock()
+	persisted := session.eventSeqPersisted
+	events := eventsAfterSeq(session.Events, persisted)
+	st.mu.RUnlock()
+	if len(events) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := st.pgStore.SaveSessionEvents(ctx, session.ID, sessionEventRecords(session.ID, events)); err != nil {
+		// 增量落库是兜底留痕，失败不能影响工具调用本身；下一轮全量 persist 仍会补。
+		st.logError(ctx, fmt.Sprintf("[%s] 增量持久化会话事件失败", session.ID), err)
+		return
+	}
+	st.markEventsPersisted(session, maxEventSeq(events))
+}
+
+// eventsAfterSeq 取 seq 大于水位的事件（保持原顺序）。
+// 水位后的列表只可能来自内存窗尾部，不会被 trimDebugEvents 挖出空洞；
+// 空切片返回 nil，调用方直接跳过 DB 往返。
+func eventsAfterSeq(events []internalEvent, seq int64) []internalEvent {
+	var out []internalEvent
+	for _, ev := range events {
+		if ev.Seq > seq {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// markEventsPersisted 推进水位（只增不减）：并发写入时后完成的旧快照不应把水位拉回。
+func (st *reactSessionStore) markEventsPersisted(session *reactInternalSession, seq int64) {
+	if session == nil || seq <= 0 {
+		return
+	}
+	st.mu.Lock()
+	if seq > session.eventSeqPersisted {
+		session.eventSeqPersisted = seq
+	}
+	st.mu.Unlock()
+}
+
+// maxEventSeq 返回事件列表里的最大 seq（空列表返回 0）。
+func maxEventSeq(events []internalEvent) int64 {
+	var max int64
+	for _, ev := range events {
+		if ev.Seq > max {
+			max = ev.Seq
+		}
+	}
+	return max
+}
+
+// sessionEventRecords 把内存事件映射为落库记录；文本字段做 UTF-8 清理与截断。
+// 全量与增量两条落库路径共用，避免两份转换逻辑漂移。
+func sessionEventRecords(sessionID string, events []internalEvent) []store.SessionEventRecord {
 	records := make([]store.SessionEventRecord, 0, len(events))
-	// 遍历事件并转换为数据库记录格式，同时对文本字段做 UTF-8 清理与截断。
 	for _, ev := range events {
 		records = append(records, store.SessionEventRecord{
-			SessionID:    session.ID,
+			SessionID:    sessionID,
 			Seq:          ev.Seq,
 			Type:         ev.Type,
 			Agent:        ev.Agent,
@@ -1259,14 +1345,7 @@ func (st *reactSessionStore) persistEvents(session *reactInternalSession) {
 			DetailJSON:   sanitizeUTF8(ev.DetailJSON),
 		})
 	}
-	// 使用 5 秒超时上下文保存事件。
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	// 返回前取消上下文。
-	defer cancel()
-	// 批量保存；失败仅记录日志。
-	if err := st.pgStore.SaveSessionEvents(ctx, session.ID, records); err != nil {
-		st.logError(ctx, fmt.Sprintf("[%s] 持久化会话事件失败", session.ID), err)
-	}
+	return records
 }
 
 // loadSessionEvents 从 PostgreSQL 加载指定会话的事件。
@@ -1389,6 +1468,9 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 			maxSeq = e.Seq
 		}
 	}
+	// 增量落库水位 = DB 里已有的最大 seq（**在补合成中断事件之前记**）：
+	// 合成事件是新行，水位若跟着 maxSeq 走会把它们当已落库，永远不 append。
+	persistedSeq := maxSeq
 	// 状态映射：running（进程死亡遗留）→ error + 中断提示，并补一条合成系统事件说明原因，
 	// 使时间线在 Web/TUI 上可见中断原因。
 	status, result, interrupted := restoredSessionStatus(rec.Status, rec.Summary)
@@ -1426,6 +1508,8 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 		Events:    restoredEvents,
 		// seq 续号水位（TODO #20①）：见上方 maxSeq 注释。
 		eventSeqNext: maxSeq,
+		// 已落库水位见上方 persistedSeq 注释（合成中断事件尚未落库）。
+		eventSeqPersisted: persistedSeq,
 		// TempDir 与 createSession 同款规则计算（createSession 也从不预建目录，
 		// cleanupSessionTempDir 对不存在路径幂等）。
 		TempDir: filepath.Join(eff, ".bma", "tmp", rec.SessionID),
