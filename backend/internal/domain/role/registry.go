@@ -125,6 +125,39 @@ func (r *Registry) Register(role *types.RoleDefinition) error {
 	return nil
 }
 
+// Replace 注册或替换运行时动态角色（Bot 规格变更后同步用）。
+//
+// 与 Register 的区别：ID 已存在时覆盖而不是报错。校验口径与 Register 一致
+// （保留 ID 不能覆盖静态角色 / 必须是 dynamic/domain / 提示词非空）。
+func (r *Registry) Replace(role *types.RoleDefinition) error {
+	if r == nil {
+		return errors.New("role: registry is nil")
+	}
+	if role == nil {
+		return errors.New("role: definition is nil")
+	}
+	id := strings.TrimSpace(role.ID)
+	if id == "" {
+		return errors.New("role: id is required")
+	}
+	if reservedRoleIDs[id] {
+		return fmt.Errorf("role: id %q is reserved", id)
+	}
+	if role.Type != enums.RoleTypeDynamic && role.Type != enums.RoleTypeDomain {
+		return fmt.Errorf("role: only dynamic or domain type can be registered, got %q", role.Type)
+	}
+	if strings.TrimSpace(role.SystemPrompt) == "" {
+		return errors.New("role: system_prompt is required")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cfg != nil && r.cfg.GetFixedRole(id) != nil {
+		return fmt.Errorf("role: fixed role %q already exists in yaml", id)
+	}
+	r.dynamic[id] = role
+	return nil
+}
+
 // Unregister 删除运行时注册的动态角色。
 // 仅能删 dynamic 层；yaml 加载的固定角色不可删，返回 ErrRoleNotFound。
 func (r *Registry) Unregister(id string) error {

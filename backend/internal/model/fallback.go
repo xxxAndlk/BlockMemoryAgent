@@ -15,11 +15,12 @@ import (
 
 // FallbackEvent 一次模型降级切换的观测数据。
 type FallbackEvent struct {
-	RoleID  string // 触发降级的角色 ID
-	From    string // 失效一档的展示名（条目 ID 或底层模型名）
-	To      string // 切换到的备胎条目 ID
-	Attempt int    // 切换到的档位序号（0=主模型，1=第 1 备胎…）
-	Err     string // 被降级那一档的错误文本
+	RoleID    string // 触发降级的角色 ID
+	From      string // 失效一档的展示名（条目 ID 或底层模型名）
+	To        string // 切换到的备胎条目 ID
+	Attempt   int    // 切换到的档位序号（0=主模型，1=第 1 备胎…）
+	Err       string // 被降级那一档的错误文本
+	ErrorKind string // 稳定错误分类（ClassifyModelError；订阅/限流/超时等）
 }
 
 // FallbackObserver 降级事件回调（agent 层注入会话作用域观察者：写 session 事件 +
@@ -36,13 +37,13 @@ type fallbackNode struct {
 // fallbackProvider 主模型 + 备胎链包装 provider（实现 blades.ModelProvider）。
 // 备胎 provider 惰性构造且每档只构造一次（构造失败永久标记本档不可用）。
 type fallbackProvider struct {
-	roleID   string
-	primary  blades.ModelProvider
-	ids      []string // 备胎条目 ID（依序）
-	build    func(roleID, entryID string) (blades.ModelProvider, error)
-	mu       sync.Mutex
-	cands    []fallbackNode // 与 ids 对齐的缓存槽
-	observe  FallbackObserver
+	roleID  string
+	primary blades.ModelProvider
+	ids     []string // 备胎条目 ID（依序）
+	build   func(roleID, entryID string) (blades.ModelProvider, error)
+	mu      sync.Mutex
+	cands   []fallbackNode // 与 ids 对齐的缓存槽
+	observe FallbackObserver
 }
 
 // newFallbackProvider 构造备胎链包装。build 由调用方注入（工厂传真实构造，测试传
@@ -107,7 +108,14 @@ func (p *fallbackProvider) notify(fromIdx, toIdx int, err error) {
 	from, to := p.nodeName(fromIdx), p.nodeName(toIdx)
 	log.Printf("[model] fallback: role=%s %s → %s (err=%v)", p.roleID, from, to, err)
 	if p.observe != nil {
-		p.observe(FallbackEvent{RoleID: p.roleID, From: from, To: to, Attempt: toIdx, Err: err.Error()})
+		p.observe(FallbackEvent{
+			RoleID:    p.roleID,
+			From:      from,
+			To:        to,
+			Attempt:   toIdx,
+			Err:       err.Error(),
+			ErrorKind: ClassifyModelError(err),
+		})
 	}
 }
 

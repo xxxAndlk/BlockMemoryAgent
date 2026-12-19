@@ -198,6 +198,8 @@ func NewDefaultRouter(app *App) *gin.Engine {
 	api.POST("/models", apiHandler.AddModelHandler)                  // 新增模型条目：{name?, provider, model, api_key, base_url, thinking_levels?...}
 	api.PUT("/models/:id", apiHandler.UpdateModelHandler)            // 编辑模型条目（id 不可变；api_key 空=保留旧值）
 	api.POST("/models/apply-all", apiHandler.ApplyModelToAllHandler) // 一键全角色绑定同一模型（探测一次 fail-closed）
+	api.POST("/models/test", apiHandler.TestModelHandler)            // 测试连接：{model_id, role?}（200 + ok=false 表示模型不可用）
+	api.POST("/models/fallback", apiHandler.SetRoleFallbackHandler)  // 保存备胎链：{role, fallback:[]}（不探测主模型）
 
 	return router
 }

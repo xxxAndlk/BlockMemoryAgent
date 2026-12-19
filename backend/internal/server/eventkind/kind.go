@@ -51,4 +51,10 @@ const (
 	// detail 里带跳转目标 → 前端渲染成"一句话 + 前往详细报告"。
 	// **新增 kind 必须同步 turns.ts 与 eventStyles.ts**。
 	RouterReply = "router_reply"
+
+	// ModelFallback 模型降级（2026-12-19 模型配置模块）：主模型调用失败、备胎接管时
+	// 写一条 type=system + kind=model_fallback 的事件；detail 带 role/from/to/
+	// attempt/error/error_kind，模型配置页与会话详情可据此展示"为什么降级"。
+	// **新增 kind 必须同步 turns.ts 与 eventStyles.ts**。
+	ModelFallback = "model_fallback"
 )

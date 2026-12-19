@@ -218,3 +218,51 @@ func TestCancelAgentTool_ClearsOverride(t *testing.T) {
 		t.Fatalf("cancel_agent 应回收实例覆盖, cleared=%+v", sf.cleared)
 	}
 }
+
+// fallbackModelFactory 实现 AgentModelFallbackProvider，用于验证 providerForAgent
+// 优先走带备胎链的解析，并把降级回调映射成 LiveEventModelFallback。
+type fallbackModelFactory struct {
+	switchableModelFactory
+	calls int
+}
+
+func (f *fallbackModelFactory) GetBladesProviderForAgentWithFallback(
+	ctx context.Context, roleID, agentID string,
+	observe func(roleID, from, to, errorKind, errText string),
+) (agent.ModelProvider, error) {
+	f.calls++
+	if observe != nil {
+		observe(roleID, "primary", "backup", "network", "connection refused")
+	}
+	return f.provider, nil
+}
+
+// TestProviderForAgentUsesFallbackChain 验证 Worker/子 Agent 的 provider 解析走
+// 带备胎接口，降级事件经 liveFn 变成 LiveEventModelFallback（2026-12-19）。
+func TestProviderForAgentUsesFallbackChain(t *testing.T) {
+	f := &fallbackModelFactory{switchableModelFactory: switchableModelFactory{
+		provider: &scriptProvider{lines: []string{"ok"}},
+	}}
+	d := &Dispatcher{models: f}
+	var got []agent.LiveEvent
+	d.WithLiveEvents(func(sid string, ev agent.LiveEvent) {
+		if sid != "s1" {
+			t.Fatalf("sid = %q, want s1", sid)
+		}
+		got = append(got, ev)
+	})
+	ctx := tool.WithSessionID(context.Background(), "s1")
+	if _, err := d.providerForAgent(ctx, "domain", "s1/domain-1"); err != nil {
+		t.Fatalf("providerForAgent: %v", err)
+	}
+	if f.calls != 1 {
+		t.Fatalf("fallback provider calls = %d, want 1", f.calls)
+	}
+	if len(got) != 1 || got[0].Kind != agent.LiveEventModelFallback ||
+		got[0].Agent != "domain" || got[0].AgentID != "s1/domain-1" || got[0].Detail == "" {
+		t.Fatalf("降级 live 事件错误: %+v", got)
+	}
+	if !strings.Contains(got[0].Text, "primary") || !strings.Contains(got[0].Text, "backup") {
+		t.Fatalf("降级文案缺 from/to: %q", got[0].Text)
+	}
+}

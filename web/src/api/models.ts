@@ -24,6 +24,8 @@ export interface RoleModelStatus {
   model_id?: string
   thinking?: string
   bound: boolean
+  /** 已配置的备胎链（role_bindings[].fallback，按降级顺序）。 */
+  fallback?: string[]
 }
 
 /** GET /api/models 响应（与后端 agent.ModelCatalog 对齐）。 */
@@ -103,5 +105,40 @@ export function applyModelToAll(
     method: 'POST',
     body: JSON.stringify({ model_id: modelId, thinking }),
     timeoutMs: 100000,
+  })
+}
+
+/** 一次模型连通性测试结果（POST /models/test；失败也返回 200 + ok=false）。 */
+export interface ModelTestResult {
+  model_id: string
+  role_id?: string
+  provider?: string
+  model?: string
+  ok: boolean
+  latency_ms: number
+  error?: string
+  error_kind?: string
+  hint?: string
+  tested_at?: string
+}
+
+/** 测试模型条目连通性（单次调用，约 20s 超时；不改绑定）。 */
+export function testModel(modelId: string, role = ''): Promise<ModelTestResult> {
+  return fetchJson('/models/test', {
+    method: 'POST',
+    body: JSON.stringify({ model_id: modelId, role }),
+    timeoutMs: 30000,
+  })
+}
+
+/** 保存角色的备胎链（不探测主模型；空数组 = 清空）。 */
+export function setRoleFallback(
+  role: string,
+  fallback: string[],
+): Promise<{ status: string; role: string; fallback: string[] }> {
+  return fetchJson('/models/fallback', {
+    method: 'POST',
+    body: JSON.stringify({ role, fallback }),
+    timeoutMs: 20000,
   })
 }

@@ -4393,21 +4393,33 @@ func (s *ReactService) providerForRole(roleID, sessionID string) func(context.Co
 }
 
 // fallbackObserver 返回会话作用域的模型降级观察者（TODO 第15项 T17）：每次 fallback
-// 切换向会话事件流落一条 System 事件（前端事件流可见"模型降级"），日志留档。
+// 切换向会话事件流落一条 kind=model_fallback 的系统事件（前端可读"为什么降级"），
+// 同时保留本地日志。detail 带稳定错误分类，回放时能区分订阅/限流/超时。
 // 会话已不存在（恢复/删除竞态）时只留日志。
 func (s *ReactService) fallbackObserver(sessionID string) model.FallbackObserver {
 	return func(evt model.FallbackEvent) {
-		log.Printf("[react] model fallback: session=%s role=%s %s → %s (attempt=%d, err=%s)",
-			sessionID, evt.RoleID, evt.From, evt.To, evt.Attempt, evt.Err)
+		log.Printf("[react] model fallback: session=%s role=%s %s → %s (attempt=%d, kind=%s, err=%s)",
+			sessionID, evt.RoleID, evt.From, evt.To, evt.Attempt, evt.ErrorKind, evt.Err)
 		s.store.mu.RLock()
 		sess := s.store.sessions[sessionID]
 		s.store.mu.RUnlock()
 		if sess == nil {
 			return
 		}
-		s.store.addEvent(sess, eventkind.System, "System",
-			fmt.Sprintf("模型降级: %s → %s（主模型出错，已自动切换备胎）", evt.From, evt.To),
-			"", "", "", "", "", true)
+		detail, _ := json.Marshal(map[string]any{
+			"role_id":    evt.RoleID,
+			"from":       evt.From,
+			"to":         evt.To,
+			"attempt":    evt.Attempt,
+			"error":      evt.Err,
+			"error_kind": evt.ErrorKind,
+		})
+		s.store.addEventDetail(sess, eventkind.System, "System",
+			fmt.Sprintf("模型降级: %s → %s（主模型出错，已自动切换备胎；%s）",
+				evt.From, evt.To, model.ModelErrorHint(evt.ErrorKind)),
+			eventkind.ModelFallback, "", "", "", evt.Err, true, string(detail))
+		// 低频且重要：立即增量落库，崩溃也不丢"为什么换了模型"。
+		s.store.persistEventsIncremental(sess)
 	}
 }
 
@@ -5245,6 +5257,19 @@ func (s *ReactService) handleLiveEvent(session *reactInternalSession, ev LiveEve
 		}
 		session.lastInterimText = "" // 同上：新正文覆盖 StreamingText，复位同轮去重键
 		s.store.setStreamingText(session, ev.Text)
+	case LiveEventModelFallback:
+		// 子 Agent/Worker 的备胎接管（Dispatcher 经 ForwardLiveEvent 注入）：
+		// 落结构化 model_fallback 事件。顶层会话的降级仍由 fallbackObserver 直接写，
+		// 两条路径不会重复（顶层 providerFn 不经过 Dispatcher）。
+		detail := ev.Detail
+		if strings.TrimSpace(detail) == "" {
+			b, _ := json.Marshal(map[string]any{"role_id": ev.Agent, "error": ev.Error})
+			detail = string(b)
+		}
+		// 注意：ForwardLiveEvent 传入的是 snapshotSessionByID 的拷贝；必须按 sessionID
+		// 找真实会话落事件并增量持久化，否则 Worker 降级在内存/DB 都看不到。
+		s.store.addEventDetailByID(session.ID, eventkind.System, "System", ev.Text, eventkind.ModelFallback,
+			"", "", "", ev.Error, true, string(detail))
 	case LiveEventThinkDelta:
 		// 集群档顶层 Meta 的思考抑制只在"正在编排"（树上有运行中子 Agent）时生效：
 		// 此时顶层推理是编排内心独白（2026-09-19 定案），不进 ThinkingText 也不落 think

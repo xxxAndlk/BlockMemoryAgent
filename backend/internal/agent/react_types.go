@@ -262,6 +262,10 @@ const (
 	// 经 ForwardLiveEvent 注入）：会话层落 kind=workflow_unit 事件（Detail 带
 	// run_id/unit_id/from/to），监控页可见。Tool 字段承载 run_id。
 	LiveEventWorkflowUnit = "workflow_unit"
+	// LiveEventModelFallback 是子 Agent/Worker 的模型降级事件（2026-12-19）：
+	// 备胎接管时由 Dispatcher 经 ForwardLiveEvent 注入，会话层落 kind=model_fallback；
+	// Detail 带 role/from/to/error_kind/error，主会话与 Worker 都能在事件流里看到降级。
+	LiveEventModelFallback = "model_fallback"
 	// LiveEventTicketStatus 是工单状态迁移播报（2026-12-05，SuperAgent C2 事件档）：
 	// superagent.Core 的观察者经 ForwardLiveEvent 注入，会话层落 kind=ticket_status，
 	// Detail 带 ticket_id/from/to/title/bot_id。群页拿它即时刷新工单卡，不再只靠轮询。

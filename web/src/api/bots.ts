@@ -77,3 +77,12 @@ export function archiveBot(id: string): Promise<{ archived: string }> {
 export function reloadBots(): Promise<{ count: number }> {
   return fetchJson('/bots/reload', { method: 'POST' })
 }
+
+/** 只改 Bot 的模型/思考档（专用端点，不重校验历史工具目录）。
+ *  模型配置页用它把 Worker 从失效模型上切走；空 model_id = 继承 domain。 */
+export function updateBotModel(bot: BotSpec, modelId: string, thinking = ''): Promise<{ bot: BotSpec }> {
+  return fetchJson(`/bots/${bot.id}/model`, {
+    method: 'PUT',
+    body: JSON.stringify({ model_id: modelId, thinking }),
+  })
+}

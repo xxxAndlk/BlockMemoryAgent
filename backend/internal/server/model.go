@@ -15,6 +15,7 @@ import (
 
 	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/types"
 	"github.com/gin-gonic/gin"
 )
@@ -22,6 +23,16 @@ import (
 // SetModelManager 注入模型管理能力（bootstrap 传 app.Agent，其具体实现实现了该接口）。
 func (h *APIHandler) SetModelManager(mgr agent.ModelManager) {
 	h.modelMgr = mgr
+}
+
+// modelTester / modelFallbackSetter 是 ModelManager 之外的可选能力：旧测试桩
+// 不实现也不会被强接口变更打断；模型配置页在能力缺失时得到 501 而不是 500。
+type modelTester interface {
+	TestModel(ctx context.Context, modelID, roleID string) model.ModelTestResult
+}
+
+type modelFallbackSetter interface {
+	SetRoleFallback(ctx context.Context, roleID string, fallback []string) error
 }
 
 // ListModelsHandler 处理 GET /api/models — 返回模型注册表清单 + 各角色当前模型状态。
@@ -222,6 +233,69 @@ func (h *APIHandler) ApplyModelToAllHandler(c *gin.Context) {
 		"thinking": thinking,
 		"results":  results,
 	})
+}
+
+// TestModelHandler 处理 POST /api/models/test — body {model_id, role?}。
+// 失败（模型不可用）也返回 200 + ok=false + error_kind/hint，前端据此展示可行动提示；
+// 只有缺参数/能力未接线才 4xx/503。
+func (h *APIHandler) TestModelHandler(c *gin.Context) {
+	if h.modelMgr == nil {
+		c.String(http.StatusServiceUnavailable, "model manager not initialized")
+		return
+	}
+	tester, ok := h.modelMgr.(modelTester)
+	if !ok {
+		c.String(http.StatusNotImplemented, "model tester not implemented")
+		return
+	}
+	var req struct {
+		ModelID string `json:"model_id"`
+		Role    string `json:"role"`
+	}
+	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		c.String(http.StatusBadRequest, "invalid body: %s", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.ModelID) == "" {
+		c.String(http.StatusBadRequest, "model_id is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
+	defer cancel()
+	c.JSON(http.StatusOK, tester.TestModel(ctx, strings.TrimSpace(req.ModelID), strings.TrimSpace(req.Role)))
+}
+
+// SetRoleFallbackHandler 处理 POST /api/models/fallback — body {role, fallback: []}。
+// 只保存备胎链，不探测主模型（主模型已坏时仍可配置降级）；空数组 = 清空。
+func (h *APIHandler) SetRoleFallbackHandler(c *gin.Context) {
+	if h.modelMgr == nil {
+		c.String(http.StatusServiceUnavailable, "model manager not initialized")
+		return
+	}
+	setter, ok := h.modelMgr.(modelFallbackSetter)
+	if !ok {
+		c.String(http.StatusNotImplemented, "model fallback setter not implemented")
+		return
+	}
+	var req struct {
+		Role     string   `json:"role"`
+		Fallback []string `json:"fallback"`
+	}
+	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		c.String(http.StatusBadRequest, "invalid body: %s", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Role) == "" {
+		c.String(http.StatusBadRequest, "role is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+	if err := setter.SetRoleFallback(ctx, strings.TrimSpace(req.Role), req.Fallback); err != nil {
+		c.String(http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, map[string]any{"status": "ok", "role": req.Role, "fallback": req.Fallback})
 }
 
 // sanitizeThinkingLevels 过滤非法思考档位（保持声明顺序、去重）；

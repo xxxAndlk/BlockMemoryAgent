@@ -58,6 +58,14 @@ type AgentModelOverrider interface {
 	ClearAgentModel(agentID string)
 }
 
+// AgentModelFallbackProvider 角色级 provider 解析 + 备胎链（*model.ModelFactory 实现，可选）。
+// 与 AgentModelOverrider 的区别：实例级覆盖优先；没有覆盖时返回带 role_bindings[].fallback
+// 的 provider，使 Worker/子 Agent 在主模型故障时也能降级。observer 用纯字符串参数，
+// 避免 subagent 包反向依赖 model 包。
+type AgentModelFallbackProvider interface {
+	GetBladesProviderForAgentWithFallback(ctx context.Context, roleID, agentID string, observe func(roleID, from, to, errorKind, errText string)) (agent.ModelProvider, error)
+}
+
 // AgentModelSwitcher 实例级模型覆盖写入能力（*model.ModelFactory 实现，可选）。
 type AgentModelSwitcher interface {
 	// SetAgentModel 为单个 Agent 实例覆盖模型（仅进程内存、不落盘、不影响同角色其他实例）。
@@ -65,7 +73,30 @@ type AgentModelSwitcher interface {
 }
 
 // providerForAgent 实例级 provider 解析（工厂未实现覆盖能力时回落角色级）。
+//
+// 优先级：实例级覆盖 > 角色级带备胎链 > 角色级。备胎链必须覆盖 Worker/子 Agent——
+// 它们才是长任务的实际执行者；只在顶层会话生效会让"主模型坏掉"在 Worker 上继续失败。
+// 降级事件经 liveFn 回会话事件流（同工具/流式事件通道）。
 func (d *Dispatcher) providerForAgent(ctx context.Context, roleID, agentID string) (agent.ModelProvider, error) {
+	if fp, ok := d.models.(AgentModelFallbackProvider); ok {
+		sid := tool.SessionIDFromContext(ctx)
+		var observe func(roleID, from, to, errorKind, errText string)
+		if d.liveFn != nil && sid != "" {
+			observe = func(roleID, from, to, errorKind, errText string) {
+				detail, _ := json.Marshal(map[string]any{
+					"role_id": roleID, "from": from, "to": to,
+					"error_kind": errorKind, "error": errText,
+				})
+				d.liveFn(sid, agent.LiveEvent{
+					Kind: agent.LiveEventModelFallback, Agent: roleID, AgentID: agentID,
+					Text:   fmt.Sprintf("模型降级: %s → %s（主模型出错，已自动切换备胎）", from, to),
+					Error:  errText,
+					Detail: string(detail),
+				})
+			}
+		}
+		return fp.GetBladesProviderForAgentWithFallback(ctx, roleID, agentID, observe)
+	}
 	if ov, ok := d.models.(AgentModelOverrider); ok && agentID != "" {
 		return ov.GetBladesProviderForAgent(ctx, roleID, agentID)
 	}

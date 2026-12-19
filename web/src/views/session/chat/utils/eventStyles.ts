@@ -25,6 +25,7 @@ export function kindTagType(kind?: string, type?: string): TagType {
   if (k === 'ticket_status' || k === 'ticket_notice') return 'primary'
   if (k === 'router_reply') return 'primary'
   if (k === 'ticket_result') return 'success'
+  if (k === 'model_fallback') return 'warning'
   return 'info'
 }
 
@@ -52,6 +53,7 @@ export function kindIcon(kind?: string, type?: string): string {
   if (k === 'ticket_result') return 'CircleCheck'
   if (k === 'ticket_notice') return 'Tickets'
   if (k === 'router_reply') return 'Compass'
+  if (k === 'model_fallback') return 'Warning'
   return 'InfoFilled'
 }
 
@@ -98,6 +100,8 @@ export function kindLabel(kind?: string, type?: string): string {
     ticket_result: 'Worker 报告',
     ticket_notice: '工单操作',
     router_reply: '路由',
+    // 模型配置模块（2026-12-19）：主模型失败、备胎接管的结构化事件。
+    model_fallback: '模型降级',
   }
   return map[k] || k
 }
@@ -131,6 +135,7 @@ const kindPhrases: Record<string, string> = {
   workflow_unit: '量产流水线推进单元',
   context_injection: '记录本次上下文注入来源',
   continuation: '系统自动续跑/熔断记录',
+  model_fallback: '主模型不可用，已自动切到备胎',
 }
 
 /** kind/type 对应的用户可读状态短语；无映射时回落 kindLabel。 */

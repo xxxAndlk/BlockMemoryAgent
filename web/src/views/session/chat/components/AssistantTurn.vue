@@ -86,6 +86,15 @@ const statusColor = computed(() => {
 
 const primaryAgent = computed(() => props.turn.agents[0] || 'MetaAgent')
 
+/** 本轮错误看起来像模型/连接问题时，给一条直达模型配置的出口。
+ *  不要求精确分类（后端错误文本有 provider 差异），只匹配最常见的几类；
+ *  匹配不到时仍显示原始错误，不额外加噪音。 */
+const showModelConfigHint = computed(() =>
+  props.turn.errors.some((e) =>
+    /llm|model|api[-_ ]?key|401|403|429|timeout|invalid.?subscription|模型|连接|额度|订阅|鉴权/i.test(e.message || ''),
+  ),
+)
+
 /** 待澄清问答卡要渲染的提问事件：已给出最终答复、或回合没有提问时为 null。
  *  返回对象而非布尔值——模板内 `v-if="clarifyCard"` 才能把事件类型收窄。 */
 const clarifyCard = computed(() => {
@@ -562,6 +571,14 @@ async function submitBatch() {
           <span class="text-ink-2 ml-auto">{{ fmtTime(err.timestamp) }}</span>
         </div>
         <div class="whitespace-pre-wrap">{{ err.message }}</div>
+      </div>
+
+      <!-- 模型不可用时的直达出口：错误卡只告诉用户"失败了"，这里告诉他"去哪换"。 -->
+      <div v-if="showModelConfigHint" class="my-2 flex items-center gap-2 text-[11px] text-ink-3">
+        <el-icon class="text-warning"><Warning /></el-icon>
+        <span>模型或连接不可用？</span>
+        <router-link to="/models" class="text-primary hover:underline">打开模型配置 →</router-link>
+        <span class="text-ink-3">测试连接 / 切换主模型 / 配置备胎；本会话手动选过模型的，在输入栏右下角改回「跟随全局」</span>
       </div>
 
       <!-- 本轮产出：可视成果直接渲染（效果图/视频/音频/HTML 预览） -->

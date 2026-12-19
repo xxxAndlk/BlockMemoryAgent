@@ -1634,7 +1634,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 
 	// 第十九步附a：Bot 名册（SuperAgent 与 Bot 模式重构 Phase 1，2026-12-01）。
 	// 播种 8 个内置 Bot；失败只告警不阻断（名册缺失只影响派工，不影响已有会话）。
-	botRoster, botStore, botErr := buildBotRoster(ctx, pgStore, roleRegistry, &botToolCatalog{reg: toolRegistry}, botOwner)
+	botRoster, botStore, botErr := buildBotRoster(ctx, pgStore, roleRegistry, &botToolCatalog{reg: toolRegistry}, botOwner, modelFactory)
 	var botHandler *server.BotHandler
 	if botErr != nil {
 		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)
@@ -1643,6 +1643,68 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		botHandler.Roster = botRoster
 		botHandler.Catalog = &botToolCatalog{reg: toolRegistry}
 		botHandler.Owner = botOwner
+		// Bot 规格变更（尤其 model_id）后重新合成运行时角色 + 同步 dynamicConfigs。
+		// 模型页/花名册保存后立即生效，不必重启；permissive catalog 只用于容忍存量
+		// Bot 引用已下线工具的情况（花名册编辑页的全量 Update 仍会严格校验）。
+		botHandler.SyncRole = func(_ context.Context, spec bot.BotSpec) error {
+			base := roleRegistry.Get(bot.BaseRoleID)
+			if base == nil {
+				return fmt.Errorf("基础角色 %q 不存在", bot.BaseRoleID)
+			}
+			def, rerr := spec.RoleFor(base, &botToolCatalog{reg: toolRegistry})
+			if rerr != nil {
+				return rerr
+			}
+			if roleRegistry.Get(def.ID) == nil {
+				if rerr := roleRegistry.Register(def); rerr != nil {
+					return rerr
+				}
+			} else if rerr := roleRegistry.Replace(def); rerr != nil {
+				return rerr
+			}
+			if modelFactory != nil {
+				modelFactory.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
+			}
+			return nil
+		}
+		// 模型页只改 model_id：不重建工具面，避免把历史工具名已下线的 Bot
+		// 重新注册成可派工状态；角色不存在时明确要求先修工具面。
+		botHandler.SyncModel = func(_ context.Context, spec bot.BotSpec) error {
+			base := roleRegistry.Get(bot.BaseRoleID)
+			if base == nil {
+				return fmt.Errorf("基础角色 %q 不存在", bot.BaseRoleID)
+			}
+			existing := roleRegistry.Get(spec.RuntimeRoleID())
+			if existing == nil {
+				// 角色缺失（启动注册漏了/被清理）：按严格工具目录补注册；工具面
+				// 真有坏名字就明确失败，让用户去花名册修，而不是静默注册坏角色。
+				def, rerr := spec.RoleFor(base, &botToolCatalog{reg: toolRegistry})
+				if rerr != nil {
+					return rerr
+				}
+				if rerr := roleRegistry.Register(def); rerr != nil {
+					return rerr
+				}
+				if modelFactory != nil {
+					modelFactory.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
+				}
+				return nil
+			}
+			// 角色已存在：只替换 ModelConfig，不重建工具面（容忍历史坏工具名）。
+			def, rerr := spec.RoleFor(base, bot.ToolCatalogFunc(func(string) bool { return true }))
+			if rerr != nil {
+				return rerr
+			}
+			copyDef := *existing
+			copyDef.ModelConfig = def.ModelConfig
+			if rerr := roleRegistry.Replace(&copyDef); rerr != nil {
+				return rerr
+			}
+			if modelFactory != nil {
+				modelFactory.RegisterDynamicModelConfig(copyDef.ID, copyDef.ModelConfig)
+			}
+			return nil
+		}
 		log.Printf("[bootstrap] bot roster: %d 个 Bot（启用 %d）",
 			len(botRoster.List()), len(botRoster.Enabled()))
 	}
@@ -1688,7 +1750,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// **必须在 role_tool_gate 之前完成注册**（gate 的 resolver 是延迟取值，注册表
 	// 先于首次 Dispatch 齐备即可）；roles.yaml 里 bot_router 的白名单已含这些工具名，
 	// 注册晚一步 Router 首调就报"未知工具"。
-	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, roleRegistry, botOwner, workersRoot)
+	superWiring := wireSuperAgent(pgStore, botRoster, subAgentDispatcher, toolRegistry, roleRegistry, modelFactory, botOwner, workersRoot)
 	if superWiring == nil {
 		log.Printf("[bootstrap] [WARN] SuperAgent 装配跳过（工单能力不可用，其余功能不受影响）")
 	} else if inject, reason := shouldInjectSupervisor(
@@ -2334,6 +2396,28 @@ type reactModelFactory struct {
 // 返回：该角色对应的 agent.ModelProvider，或获取过程中的错误。
 func (f *reactModelFactory) GetBladesProvider(ctx context.Context, roleID string) (agent.ModelProvider, error) {
 	return f.inner.GetBladesProvider(ctx, roleID)
+}
+
+// 以下方法转发实例级覆盖/备胎链能力（Dispatcher 用接口断言发现）。
+// 缺任何一个都会让生产路径静默退回 GetBladesProvider：set_agent_model 不生效、
+// Worker 主模型故障不降级（2026-12-19 端到端实测踩中）。
+func (f *reactModelFactory) GetBladesProviderForAgent(ctx context.Context, roleID, agentID string) (agent.ModelProvider, error) {
+	return f.inner.GetBladesProviderForAgent(ctx, roleID, agentID)
+}
+
+func (f *reactModelFactory) ClearAgentModel(agentID string) {
+	f.inner.ClearAgentModel(agentID)
+}
+
+func (f *reactModelFactory) SetAgentModel(ctx context.Context, agentID, roleID, modelID, thinking string) (types.AgentModelConfig, error) {
+	return f.inner.SetAgentModel(ctx, agentID, roleID, modelID, thinking)
+}
+
+func (f *reactModelFactory) GetBladesProviderForAgentWithFallback(
+	ctx context.Context, roleID, agentID string,
+	observe func(roleID, from, to, errorKind, errText string),
+) (agent.ModelProvider, error) {
+	return f.inner.GetBladesProviderForAgentWithFallback(ctx, roleID, agentID, observe)
 }
 
 // newIntentArbiter 构造 TODO #39 L2 意图仲裁器：轻量模型对灰区输入四分类

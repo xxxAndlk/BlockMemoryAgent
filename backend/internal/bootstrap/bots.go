@@ -16,6 +16,7 @@ import (
 
 	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/internal/store"
 )
 
@@ -156,7 +157,7 @@ func nonNil(v []string) []string {
 //
 // 播种失败**不阻断启动**：Bot 名册缺失只影响派工，不影响已有会话与页面。
 // 但会明确告警——把它当"可降级"而非"可忽略"。
-func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *role.Registry, catalog bot.ToolCatalog, owner string) (bot.Roster, *botStoreAdapter, error) {
+func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *role.Registry, catalog bot.ToolCatalog, owner string, modelFactory ...*model.ModelFactory) (bot.Roster, *botStoreAdapter, error) {
 	if pgStore == nil {
 		return nil, nil, fmt.Errorf("bot roster: pg store is nil")
 	}
@@ -187,7 +188,7 @@ func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *
 		return nil, nil, fmt.Errorf("bot roster: reload: %w", err)
 	}
 	// 注册 bot:<id> 运行时角色。**必须在 Reload 之后**：名册这时才完整。
-	if err := registerBotRoles(roster, roleReg, catalog); err != nil {
+	if err := registerBotRoles(roster, roleReg, catalog, modelFactory...); err != nil {
 		// 注册失败不阻断启动：单个 Bot 的岗位配置有问题不该让整个后端起不来。
 		// 但要点名是哪些 Bot——否则派工失败时只能看到"角色不存在"这种间接症状。
 		log.Printf("[bootstrap] [WARN] Bot 运行时角色注册不完整（这些 Bot 派工会失败）: %v", err)
@@ -203,7 +204,11 @@ func buildBotRoster(ctx context.Context, pgStore *store.PostgresStore, roleReg *
 //
 // 逐个注册而不是全体失败：一个 Bot 的工具面引用了不存在的工具，
 // 不该让它连累其他 Bot 派不了工。聚合错误一起告警。
-func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.ToolCatalog) error {
+func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.ToolCatalog, modelFactory ...*model.ModelFactory) error {
+	var mf *model.ModelFactory
+	if len(modelFactory) > 0 {
+		mf = modelFactory[0]
+	}
 	if roleReg == nil {
 		return fmt.Errorf("role registry is nil")
 	}
@@ -223,12 +228,21 @@ func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.Too
 			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
 			continue
 		}
-		// 已注册过就跳过：热重载会重复走到这里，不该因此报错。
+		// 已注册过就替换（Bot 规格可能已变：模型/工具/职责）；否则注册。
 		if roleReg.Get(def.ID) != nil {
+			if err := roleReg.Replace(def); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
+				continue
+			}
+		} else if err := roleReg.Register(def); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
 			continue
 		}
-		if err := roleReg.Register(def); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", spec.ID, err))
+		// Bot 的 model_id 是合成角色的 ModelConfig.ModelRef。不登记到 ModelFactory
+		// 的 dynamicConfigs，工厂会按动态角色回退 domain 模型——Bot 页切换模型
+		// 看着成功、派工仍用旧模型（2026-12-19 实测的"改了不生效"根因）。
+		if mf != nil {
+			mf.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
 		}
 	}
 	if len(errs) > 0 {

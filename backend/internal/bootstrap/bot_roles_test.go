@@ -16,6 +16,7 @@ import (
 
 	"github.com/blockmemory/agent/backend/internal/bot"
 	"github.com/blockmemory/agent/backend/internal/domain/role"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/config"
 	"github.com/blockmemory/agent/backend/pkg/enums"
 	"github.com/blockmemory/agent/backend/pkg/types"
@@ -424,5 +425,55 @@ func TestRuntimeBotRoleRegistration(t *testing.T) {
 	}
 	if !slices.Contains(got.Parents, botRouterRoleIDForTest) {
 		t.Errorf("Parents = %v，缺路由（派工会被 CanCall 拒）", got.Parents)
+	}
+}
+
+// TestRegisterBotRoles_SyncsModelConfig Bot 的 model_id 必须进 ModelFactory 的
+// dynamicConfigs——否则合成角色虽然带 ModelConfig，派工时工厂仍按 domain 模型跑，
+// 页面“切换成功”但 Worker 不变（2026-12-19 实测根因）。同时锁住热重载 Replace 生效。
+func TestRegisterBotRoles_SyncsModelConfig(t *testing.T) {
+	reg := newBotRoleTestRegistry()
+	roster := bot.NewRoster("u1", nil)
+	spec := someBot("bot_scout", "小侦", "ReadFile")
+	spec.ModelID = "bot-model-a"
+	roster.Put(spec)
+
+	cfg := &config.RoleConfigFile{DomainAgent: domainAgentConfigForTest()}
+	mf := model.NewModelFactory(cfg)
+	regPath := filepath.Join(t.TempDir(), "models.json")
+	store, err := config.NewRegistryStore(regPath)
+	if err != nil {
+		t.Fatalf("registry store: %v", err)
+	}
+	for _, id := range []string{"bot-model-a", "bot-model-b"} {
+		if err := store.Add(types.ModelEntry{ID: id, Provider: "openai", Model: id + "-x", APIKey: "k"}); err != nil {
+			t.Fatalf("add %s: %v", id, err)
+		}
+	}
+	mf.SetRegistry(store)
+	catalog := bot.ToolCatalogFunc(func(string) bool { return true })
+	if err := registerBotRoles(roster, reg, catalog, mf); err != nil {
+		t.Fatalf("registerBotRoles: %v", err)
+	}
+	st, err := mf.CurrentModelInfo("bot:bot_scout")
+	if err != nil {
+		t.Fatalf("CurrentModelInfo: %v", err)
+	}
+	if st.ModelID != "bot-model-a" || st.Model != "bot-model-a-x" {
+		t.Fatalf("Bot 模型未进入工厂 dynamicConfigs: %+v", st)
+	}
+
+	// 热更新：Bot 换模型后再次注册（等价于 SyncRole）→ 角色与 dynamicConfigs 都换。
+	spec.ModelID = "bot-model-b"
+	roster.Put(spec)
+	if err := registerBotRoles(roster, reg, catalog, mf); err != nil {
+		t.Fatalf("registerBotRoles replace: %v", err)
+	}
+	st, err = mf.CurrentModelInfo("bot:bot_scout")
+	if err != nil {
+		t.Fatalf("CurrentModelInfo after replace: %v", err)
+	}
+	if st.ModelID != "bot-model-b" || st.Model != "bot-model-b-x" {
+		t.Fatalf("Bot 换模型未生效: %+v", st)
 	}
 }

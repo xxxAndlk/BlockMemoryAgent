@@ -103,6 +103,8 @@ const menuGroups = [
     title: '系统',
     items: [
       { path: '/dag', title: '定时任务', icon: 'AlarmClock' },
+      // 模型配置（2026-12-19）：模型清单/测试连接/角色备胎/Bot 模型。
+      { path: '/models', title: '模型配置', icon: 'Cpu' },
       // 工作流量产（2026-10-16）：原底部 Beta 占位项转正进菜单；详情页 /workflow/runs/:id
       // 经 activePath 前缀匹配保持高亮。
       { path: '/workflow', title: '工作流编排', icon: 'SetUp' },

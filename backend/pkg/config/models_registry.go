@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -120,6 +121,19 @@ func (f *ModelsRegistryFile) Validate() error {
 		if b.ModelID == "" {
 			return fmt.Errorf("role_bindings[%s]: model_id 为空", roleID)
 		}
+		seenFB := make(map[string]bool, len(b.Fallback))
+		for _, id := range b.Fallback {
+			if id == "" {
+				return fmt.Errorf("role_bindings[%s]: fallback 含空条目", roleID)
+			}
+			if id == b.ModelID {
+				return fmt.Errorf("role_bindings[%s]: fallback 不能与主模型 %q 相同", roleID, id)
+			}
+			if seenFB[id] {
+				return fmt.Errorf("role_bindings[%s]: fallback 条目 %q 重复", roleID, id)
+			}
+			seenFB[id] = true
+		}
 	}
 	return nil
 }
@@ -166,14 +180,14 @@ func (f *ModelsRegistryFile) Save(path string) error {
 // RegistryStore 注册表运行时持有者：内存数据 + mtime 热更新检查。
 // 并发安全：全部方法走内部 RWMutex。由 bootstrap 构造注入 ModelFactory。
 type RegistryStore struct {
-	mu        sync.RWMutex
-	path      string
-	lastMod   time.Time
-	lastSize  int64
-	loaded    bool
-	file      *ModelsRegistryFile
-	bindings  map[string]RoleBinding
-	byID      map[string]types.ModelEntry
+	mu       sync.RWMutex
+	path     string
+	lastMod  time.Time
+	lastSize int64
+	loaded   bool
+	file     *ModelsRegistryFile
+	bindings map[string]RoleBinding
+	byID     map[string]types.ModelEntry
 }
 
 // NewRegistryStore 构造并立即加载注册表。文件不存在时得到空注册表
@@ -298,7 +312,23 @@ func (s *RegistryStore) persistLocked() error {
 }
 
 // SetBinding 写入/清除（modelID 为空串）角色绑定并落盘。
+//
+// 保留已配置的备胎链：换主模型不应清掉 fallback（2026-12-19 修复——此前 UI 每次
+// 切换主模型都会重建 RoleBinding，手改的 fallback 被静默抹掉，降级链永远不生效）。
+// 要显式修改/清空备胎链请用 SetBindingWithFallback。
 func (s *RegistryStore) SetBinding(roleID, modelID, thinking string) error {
+	return s.setBinding(roleID, modelID, thinking, nil, false)
+}
+
+// SetBindingWithFallback 写入角色绑定并**显式替换**备胎链（nil/空 = 清空）。
+// 用于模型配置页保存备胎；不改变主模型的连通性语义（调用方负责是否探测）。
+func (s *RegistryStore) SetBindingWithFallback(roleID, modelID, thinking string, fallback []string) error {
+	return s.setBinding(roleID, modelID, thinking, fallback, true)
+}
+
+// setBinding 绑定写入的统一实现。replaceFallback=false 时沿用旧 fallback；
+// true 时用传入列表替换（已做 trim/去空/去重，保持声明顺序）。
+func (s *RegistryStore) setBinding(roleID, modelID, thinking string, fallback []string, replaceFallback bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.file == nil {
@@ -310,8 +340,26 @@ func (s *RegistryStore) SetBinding(roleID, modelID, thinking string) error {
 	if modelID == "" {
 		delete(s.file.RoleBindings, roleID)
 	} else {
+		existing := s.file.RoleBindings[roleID]
+		if !replaceFallback {
+			// 换主模型时保留备胎，但新主模型不能继续留在备胎链里（否则 Validate
+			// 会以"备胎与主模型相同"拒绝整个绑定）。自动摘掉它，其余顺序不变。
+			fallback = existing.Fallback
+			kept := make([]string, 0, len(fallback))
+			for _, id := range fallback {
+				if id != modelID {
+					kept = append(kept, id)
+				}
+			}
+			fallback = kept
+		}
 		now := time.Now().UTC()
-		s.file.RoleBindings[roleID] = RoleBinding{ModelID: modelID, Thinking: thinking, AppliedAt: &now}
+		s.file.RoleBindings[roleID] = RoleBinding{
+			ModelID:   modelID,
+			Thinking:  thinking,
+			Fallback:  normalizeFallbackIDs(fallback),
+			AppliedAt: &now,
+		}
 	}
 	if err := s.file.Validate(); err != nil {
 		return fmt.Errorf("binding invalid, not saved: %w", err)
@@ -321,6 +369,28 @@ func (s *RegistryStore) SetBinding(roleID, modelID, thinking string) error {
 	}
 	s.rebuildIndexLocked()
 	return nil
+}
+
+// normalizeFallbackIDs 备胎条目 ID 的落盘归一：去空白、去空项、去重，保持顺序。
+// 不校验条目是否存在（注册表可先于条目落盘；工厂在解析/保存时校验）。
+func normalizeFallbackIDs(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Add 新增模型条目并落盘；id 冲突报错。

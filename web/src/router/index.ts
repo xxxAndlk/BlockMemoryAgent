@@ -151,6 +151,13 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: '定时任务', icon: 'AlarmClock' }
       },
       {
+        // 模型配置模块（2026-12-19）：模型清单 / 测试连接 / 角色备胎链 / Bot 模型。
+        path: 'models',
+        name: 'Models',
+        component: () => import('@/views/models/index.vue'),
+        meta: { title: '模型配置', icon: 'Cpu' }
+      },
+      {
         path: 'settings',
         name: 'Settings',
         component: () => import('@/views/settings/index.vue'),

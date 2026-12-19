@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -44,6 +45,14 @@ type BotHandler struct {
 	Catalog bot.ToolCatalog
 	// Owner 默认归属；单用户部署下为空表示默认 owner。
 	Owner string
+	// SyncRole 在 Bot 行写入/名册更新后重新合成运行时角色，并同步 ModelFactory 的
+	// dynamicConfigs（Bot 的 model_id 就是合成角色的 ModelConfig.ModelRef）。
+	// bootstrap 注入；nil 时跳过（独立测试/无 SuperAgent 装配）。
+	SyncRole func(ctx context.Context, spec bot.BotSpec) error
+	// SyncModel 只同步模型配置（模型页专用）：不重校验/重建工具面，避免把历史
+	// 工具名已下线的 Bot 重新注册成可派工状态。角色不存在时返回错误，提示先去
+	// 花名册修复工具面。
+	SyncModel func(ctx context.Context, spec bot.BotSpec) error
 }
 
 // NewBotHandler 构造处理器。
@@ -55,6 +64,7 @@ func (h *BotHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/bots/catalog", h.CatalogHandler)
 	rg.POST("/bots", h.Create)
 	rg.PUT("/bots/:id", h.Update)
+	rg.PUT("/bots/:id/model", h.UpdateModel)
 	rg.DELETE("/bots/:id", h.Delete)
 	rg.POST("/bots/reload", h.Reload)
 }
@@ -153,6 +163,10 @@ func (h *BotHandler) Create(c *gin.Context) {
 	if h.Roster != nil {
 		h.Roster.Put(spec)
 	}
+	if err := h.syncRole(c.Request.Context(), spec); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"bot": spec})
 }
 
@@ -199,6 +213,63 @@ func (h *BotHandler) Update(c *gin.Context) {
 	if h.Roster != nil {
 		h.Roster.Put(spec)
 	}
+	if err := h.syncRole(c.Request.Context(), spec); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"bot": spec})
+}
+
+// UpdateModel PUT /api/bots/:id/model —— 只改 Bot 的模型/思考档。
+//
+// 与 Update 的区别：不重新校验工具目录。存量 Bot 可能引用了已下线的工具名
+// （启动日志里的 "tools reference unknown tools"），用整份 Update 改模型会被
+// 那批历史工具卡住——而用户此刻要做的只是把失效模型切走。这里只做结构校验，
+// 工具面的既有问题留给花名册编辑页处理。
+func (h *BotHandler) UpdateModel(c *gin.Context) {
+	if !h.guard(c) {
+		return
+	}
+	id := c.Param("id")
+	cur, found, err := h.Store.GetBot(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if !found {
+		c.JSON(botErrStatus(errBotNotFound), gin.H{"error": errBotNotFound.Error()})
+		return
+	}
+	var req struct {
+		ModelID  string `json:"model_id"`
+		Thinking string `json:"thinking"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json: " + err.Error()})
+		return
+	}
+	spec, err := rowToSpec(*cur)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	spec.ModelID = strings.TrimSpace(req.ModelID)
+	spec.Thinking = strings.TrimSpace(req.Thinking)
+	if err := spec.Validate(); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := h.Store.UpsertBot(c.Request.Context(), specToRow(spec)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if h.Roster != nil {
+		h.Roster.Put(spec)
+	}
+	if err := h.syncModel(c.Request.Context(), spec); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"bot": spec})
 }
 
@@ -241,6 +312,28 @@ func (h *BotHandler) Reload(c *gin.Context) {
 // ---- 内部 ----
 
 func (h *BotHandler) owner() string { return h.Owner }
+
+// syncRole 同步完整运行时角色；未注入时 no-op。
+func (h *BotHandler) syncRole(ctx context.Context, spec bot.BotSpec) error {
+	if h.SyncRole == nil {
+		return nil
+	}
+	if err := h.SyncRole(ctx, spec); err != nil {
+		return fmt.Errorf("同步运行时角色失败（Bot 已保存，重试保存或重启服务）: %w", err)
+	}
+	return nil
+}
+
+// syncModel 只同步模型配置；优先 SyncModel，未注入时回落 SyncRole 以兼容旧装配。
+func (h *BotHandler) syncModel(ctx context.Context, spec bot.BotSpec) error {
+	if h.SyncModel != nil {
+		if err := h.SyncModel(ctx, spec); err != nil {
+			return fmt.Errorf("同步 Bot 模型失败: %w", err)
+		}
+		return nil
+	}
+	return h.syncRole(ctx, spec)
+}
 
 // validate 结构校验 + 工具目录校验。
 //

@@ -843,6 +843,25 @@ func (st *reactSessionStore) addEventDetail(session *reactInternalSession, event
 	st.addEventDebug(session, eventType, agentName, message, kind, tool, toolPath, toolOutput, toolError, success, "", 0, 0, 0, 0, detailJSON)
 }
 
+// addEventDetailByID 按会话 ID 找**真实**会话指针后追加事件并增量落库。
+//
+// ForwardLiveEvent 给 handleLiveEvent 的是 snapshotSessionByID 的浅拷贝：直接往
+// 拷贝上 addEvent 会写进一个马上被丢弃的对象（stillLive 也因指针不同判死），
+// Worker 的事件既不进内存也不落库。凡"Worker 侧必须留痕"的事件走本入口。
+func (st *reactSessionStore) addEventDetailByID(sessionID, eventType, agentName, message, kind, tool, toolPath, toolOutput, toolError string, success bool, detailJSON string) {
+	if sessionID == "" {
+		return
+	}
+	st.mu.RLock()
+	session := st.sessions[sessionID]
+	st.mu.RUnlock()
+	if session == nil {
+		return
+	}
+	st.addEventDetail(session, eventType, agentName, message, kind, tool, toolPath, toolOutput, toolError, success, detailJSON)
+	st.persistEventsIncremental(session)
+}
+
 // setStreamingText 更新会话当前正在流式生成的累积文本；传空串表示流式结束。
 func (st *reactSessionStore) setStreamingText(session *reactInternalSession, text string) {
 	st.mu.Lock()

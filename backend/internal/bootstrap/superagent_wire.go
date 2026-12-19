@@ -26,6 +26,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/domain/role"
 	"github.com/blockmemory/agent/backend/internal/domain/subagent"
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
+	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/superagent"
 	"github.com/blockmemory/agent/backend/internal/team"
@@ -106,6 +107,7 @@ func wireSuperAgent(
 	disp *subagent.Dispatcher,
 	toolRegistry *tool.Registry,
 	roleRegistry *role.Registry,
+	modelFactory *model.ModelFactory,
 	owner string,
 	workersRoot string,
 ) *superagentWiring {
@@ -291,9 +293,16 @@ func wireSuperAgent(
 			// 此前只有启动时的 buildBotRoster → registerBotRoles 会注册，运行时新建的
 			// Bot 要等下一次重启才生效。用户看到的现象就是：新建 Worker → 派工 → 失败
 			// （unknown role）→ reroll → 再失败，空转十几轮。
-			if def != nil && roleRegistry.Get(def.ID) == nil {
-				if rerr := roleRegistry.Register(def); rerr != nil {
-					return fmt.Errorf("注册 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
+			if def != nil {
+				if roleRegistry.Get(def.ID) == nil {
+					if rerr := roleRegistry.Register(def); rerr != nil {
+						return fmt.Errorf("注册 Bot 运行时角色失败（这个 Worker 派不了工）: %w", rerr)
+					}
+				}
+				// Bot 的 model_id 保存在合成角色的 ModelConfig；必须同步到 ModelFactory
+				// 的 dynamicConfigs，否则派工仍按 domain 模型跑（2026-12-19 修复）。
+				if modelFactory != nil {
+					modelFactory.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
 				}
 			}
 			return nil

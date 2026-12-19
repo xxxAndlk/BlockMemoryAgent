@@ -870,6 +870,12 @@ function openAddModel() {
   modelDialogVisible.value = true
 }
 
+/** 跳独立模型配置页：测试连接 / 备胎链 / Bot 模型都在那里（对话栏只留快捷切换）。 */
+function openModelsPage() {
+  modelPopoverVisible.value = false
+  router.push('/models')
+}
+
 function openEditModel(m: ModelEntryView) {
   editingId.value = m.id
   editingModel.value = m
@@ -1332,8 +1338,11 @@ function onKeydown(e: KeyboardEvent) {
                 </div>
                 <div v-if="!catalog?.roles?.length && !modelsLoading" class="py-2 text-center text-ink-3">角色目录加载失败，重开弹层重试</div>
               </div>
-              <div class="flex items-center justify-between pt-2">
-                <el-button link type="primary" size="small" @click="openAddModel">＋ 新增模型</el-button>
+              <div class="flex items-center justify-between gap-2 pt-2 flex-wrap">
+                <div class="flex items-center gap-2">
+                  <el-button link type="primary" size="small" @click="openAddModel">＋ 新增模型</el-button>
+                  <el-button link type="primary" size="small" @click="openModelsPage">测试 / 备胎</el-button>
+                </div>
                 <span class="text-[10px] text-ink-3">切换含连通性探测，失败自动回滚</span>
               </div>
             </div>

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/blockmemory/agent/backend/internal/model"
 	"github.com/blockmemory/agent/backend/pkg/types"
@@ -66,6 +67,8 @@ type RoleModelStatus struct {
 	Thinking string `json:"thinking,omitempty"`
 	// Bound 是否存在运行时绑定（models.json role_bindings）。
 	Bound bool `json:"bound"`
+	// Fallback 已配置的备胎链（role_bindings[].fallback，按降级顺序）。
+	Fallback []string `json:"fallback,omitempty"`
 }
 
 // ListModels 实现 ModelManager。
@@ -102,6 +105,7 @@ func (s *ReactService) ListModels(ctx context.Context) (*ModelCatalog, error) {
 			ModelID:  st.ModelID,
 			Thinking: st.Thinking,
 			Bound:    st.Bound,
+			Fallback: append([]string(nil), st.Fallback...),
 		})
 	}
 	return catalog, nil
@@ -125,4 +129,27 @@ func (s *ReactService) UpdateModelEntry(entry types.ModelEntry) error {
 // ApplyModelToAllRoles 实现 ModelManager，委托工厂（探测一次 fail-closed + 逐角色结果）。
 func (s *ReactService) ApplyModelToAllRoles(ctx context.Context, modelID, thinking string) ([]model.RoleApplyResult, error) {
 	return s.modelFactory.ApplyModelToAllRoles(ctx, modelID, thinking)
+}
+
+// TestModel 测试模型条目的连通性（模型配置页"测试连接"）。
+// 不写入绑定、不影响缓存；失败也返回结果而不是 error。
+func (s *ReactService) TestModel(ctx context.Context, modelID, roleID string) model.ModelTestResult {
+	if s.modelFactory == nil {
+		return model.ModelTestResult{
+			ModelID:   modelID,
+			RoleID:    roleID,
+			Error:     "model factory not available",
+			ErrorKind: model.ModelErrorConfig,
+			Hint:      model.ModelErrorHint(model.ModelErrorConfig),
+		}
+	}
+	return s.modelFactory.ProbeModelEntry(ctx, modelID, roleID)
+}
+
+// SetRoleFallback 保存角色的备胎链（不探测主模型，主模型故障时也能配置降级）。
+func (s *ReactService) SetRoleFallback(ctx context.Context, roleID string, fallback []string) error {
+	if s.modelFactory == nil {
+		return fmt.Errorf("model factory not available")
+	}
+	return s.modelFactory.SetRoleFallback(ctx, roleID, fallback)
 }

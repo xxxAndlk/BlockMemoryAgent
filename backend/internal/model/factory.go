@@ -69,7 +69,7 @@ func GenerateWithTemperature(ctx context.Context, c LLMClient, prompt string, te
 // cachedClient 缓存条目：客户端 + 构造时使用的生效配置。
 // cfg 用于热更新比对：models.json 变更后重算生效配置，变化才失效重建。
 // roleID/thinkingOverride 记录构造来源：会话级思考强度覆盖走组合缓存键
-//（roleID+thinkingCacheKeySep+thinking），热更新比对时按 roleID 重算再套 override，
+// （roleID+thinkingCacheKeySep+thinking），热更新比对时按 roleID 重算再套 override，
 // 避免组合键无法反解角色。
 type cachedClient struct {
 	client           LLMClient
@@ -115,6 +115,9 @@ type ModelFactory struct {
 	// probeHook 切换前的连通性探测钩子；nil 用默认实现（MaxTokens=1 临时客户端
 	// + probeLLM，60s 超时）。测试注入 fake 以免真实网络调用。
 	probeHook func(ctx context.Context, cfg types.AgentModelConfig) error
+	// entryProbeHook 模型配置页"测试连接"的钩子；nil 用真实客户端单次 Generate。
+	// 与 probeHook 分开：切换/启动保持 retry 语义，测试按钮要快速返回单次结果。
+	entryProbeHook func(ctx context.Context, cfg types.AgentModelConfig) error
 
 	// agentOvMu / agentOverrides：实例级模型覆盖（key: agentID）。独立于角色缓存 models——
 	// role_bindings 变更 / invalidateChangedClients / checkRegistryReload 均不触碰覆盖
@@ -274,6 +277,40 @@ func (f *ModelFactory) GetBladesProviderForAgent(ctx context.Context, roleID, ag
 	return f.GetBladesProvider(ctx, roleID)
 }
 
+// GetBladesProviderForAgentWithFallback 解析子 Agent/Worker 的 provider，并带上角色
+// 备胎链（2026-12-19）。实例级覆盖仍最优先且不走备胎（用户显式选定，出错直报）；
+// 无覆盖时按角色当前生效思考档 + role_bindings[].fallback 构造。
+//
+// observer 用纯字符串参数，供 subagent 包（不依赖 model 包）把降级事件经
+// ForwardLiveEvent 写回会话事件流；nil 时只落工厂日志（fallbackProvider 自身日志）。
+func (f *ModelFactory) GetBladesProviderForAgentWithFallback(
+	ctx context.Context, roleID, agentID string,
+	observe func(roleID, from, to, errorKind, errText string),
+) (blades.ModelProvider, error) {
+	if agentID != "" {
+		f.agentOvMu.RLock()
+		ov, ok := f.agentOverrides[agentID]
+		f.agentOvMu.RUnlock()
+		if ok {
+			if bc, isBC := ov.client.(*BladesClient); isBC {
+				return bc.Provider(), nil
+			}
+			return nil, fmt.Errorf("blades provider unavailable for agent %s", agentID)
+		}
+	}
+	st, err := f.CurrentModelInfo(roleID)
+	if err != nil {
+		return nil, err
+	}
+	var obs FallbackObserver
+	if observe != nil {
+		obs = func(ev FallbackEvent) {
+			observe(ev.RoleID, ev.From, ev.To, ev.ErrorKind, ev.Err)
+		}
+	}
+	return f.GetBladesProviderWithThinking(ctx, roleID, st.Thinking, obs)
+}
+
 // GetBladesProviderForEntry 按模型条目 ID 解析 provider（2026-10-19 会话级模型覆盖）：
 // 生效配置 = 角色基础配置 + 条目连接参数（同备胎条目构造口径，但不做连通性探测——
 // 错误在 LLM 调用现场自然上浮）；客户端按 roleID+entryID+thinking 组合键缓存于 models
@@ -347,8 +384,27 @@ func (f *ModelFactory) GetBladesProviderWithFallback(ctx context.Context, roleID
 
 // fallbackChainFor 读 models.json role_bindings[roleID].fallback（热更新感知），
 // 过滤空项。注册表未注入或绑定不存在时返回 nil。
+//
+// 动态角色（典型是 bot_xxx 合成角色）没有自己的绑定/配置页：继承 domain 的备胎链，
+// 否则 Worker 继承 domain 主模型后仍然"无降级"——用户只能逐个 Bot 手动切。
+// 固定角色（meta/domain/lightweight/fixed_roles）不自动继承，避免把某个模型的
+// selectable_roles 白名单绕过到别的角色。
 func (f *ModelFactory) fallbackChainFor(roleID string) []string {
 	f.checkRegistryReload()
+	if f.registry == nil {
+		return nil
+	}
+	if ids := f.ownFallbackChain(roleID); len(ids) > 0 {
+		return ids
+	}
+	if roleID != "domain" && !f.isSwitchableRole(roleID) {
+		return f.ownFallbackChain("domain")
+	}
+	return nil
+}
+
+// ownFallbackChain 只读该角色自己的绑定，不做继承。
+func (f *ModelFactory) ownFallbackChain(roleID string) []string {
 	if f.registry == nil {
 		return nil
 	}
@@ -393,11 +449,17 @@ func (f *ModelFactory) GetBladesProviderWithThinking(ctx context.Context, roleID
 // 永久标记本档不可用）。生效配置 = 角色基础配置 + 条目连接参数（同 SetAgentModel
 // 的构造口径，但不做连通性探测——备胎启用时机在故障现场，预探测会拖慢每次解析）。
 func (f *ModelFactory) buildFallbackProvider(roleID, entryID string) (blades.ModelProvider, error) {
-	return f.buildFallbackProviderWithThinking(roleID, entryID, "")
+	// 主模型走 role_bindings[].thinking 覆盖时，备胎沿用同一档位；否则备胎会
+	// 按角色角色级默认档运行，同一个会话里两档不一致。
+	thinking := ""
+	if b, ok := f.bindingFor(roleID); ok {
+		thinking = b.Thinking
+	}
+	return f.buildFallbackProviderWithThinking(roleID, entryID, thinking)
 }
 
 // buildFallbackProviderWithThinking 同 buildFallbackProvider，附加会话思考强度覆盖
-//（thinking 非空时覆盖条目生效档；空则与 buildFallbackProvider 完全一致）。
+// （thinking 非空时覆盖条目生效档；空则与 buildFallbackProvider 完全一致）。
 func (f *ModelFactory) buildFallbackProviderWithThinking(roleID, entryID, thinking string) (blades.ModelProvider, error) {
 	entry, ok := f.entryByID(entryID)
 	if !ok {
@@ -415,6 +477,148 @@ func (f *ModelFactory) buildFallbackProviderWithThinking(roleID, entryID, thinki
 		return nil, err
 	}
 	return client.Provider(), nil
+}
+
+// maxFallbackChain 单个角色可配置的备胎上限。备胎越多，故障时逐一试错越慢；
+// 3 个足够覆盖"主模型故障 → 同类备用 → 跨供应商兜底"。
+const maxFallbackChain = 3
+
+// ProbeModelEntry 测试单个模型条目的连通性（模型配置页"测试连接"）。
+//
+// 与 SwitchModel 的探测区别：
+//   - 单次调用（不跑 retryGenerate 的 3 轮），20s 总超时——测试按钮要快速给结论；
+//   - 失败不返回 error，而是 ModelTestResult{OK:false, ErrorKind, Hint}，让页面
+//     区分"模型不可用"与"接口本身坏了"；
+//   - 不写绑定、不动缓存、不影响运行中的会话。
+//
+// roleID 只用于取该角色的行为参数（temperature/max_tokens 等）；空串按 domain。
+func (f *ModelFactory) ProbeModelEntry(ctx context.Context, entryID, roleID string) ModelTestResult {
+	result := ModelTestResult{ModelID: entryID, RoleID: roleID, TestedAt: time.Now().UTC()}
+	if strings.TrimSpace(roleID) == "" {
+		roleID = "domain"
+		result.RoleID = roleID
+	}
+	f.checkRegistryReload()
+	entry, ok := f.entryByID(entryID)
+	if !ok {
+		result.Error = fmt.Sprintf("模型条目 %q 不在注册表中", entryID)
+		result.ErrorKind = ModelErrorConfig
+		result.Hint = ModelErrorHint(result.ErrorKind)
+		return result
+	}
+	result.Provider, result.Model = entry.Provider, entry.Model
+	cfg := applyModelEntry(f.resolveBaseConfig(roleID), entry)
+	if cfg.APIKey == "" {
+		result.Error = fmt.Sprintf("模型条目 %q 未配置 api_key", entryID)
+		result.ErrorKind = ModelErrorConfig
+		result.Hint = ModelErrorHint(result.ErrorKind)
+		return result
+	}
+	probeCfg := cfg
+	probeCfg.MaxTokens = 1
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	var err error
+	if f.entryProbeHook != nil {
+		err = f.entryProbeHook(probeCtx, probeCfg)
+	} else {
+		client, cerr := NewBladesClient(probeCtx, probeCfg)
+		if cerr != nil {
+			err = cerr
+		} else {
+			_, err = client.Generate(probeCtx, probePrompt)
+		}
+	}
+	result.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		result.Error = err.Error()
+		result.ErrorKind = ClassifyModelError(err)
+		result.Hint = ModelErrorHint(result.ErrorKind)
+		return result
+	}
+	result.OK = true
+	return result
+}
+
+// SetRoleFallback 保存角色的备胎链（不探测主模型）。
+//
+// 为什么单独一条路径而不是复用 SwitchModel：主模型已经坏掉时，SwitchModel 的
+// 连通性探测会 fail-closed，用户就永远保存不了备胎——而"主模型坏掉"正是最需要
+// 配降级的时候。这里只校验条目存在、角色白名单、API Key 非空，不探测网络；
+// 主模型的切换仍走 SwitchModel（含探测）。
+//
+// 角色尚未有运行时绑定时，用当前生效模型（binding 或 model_ref）补一条绑定，
+// 使备胎链有落点；内联配置无 ModelID 时拒绝并提示先建绑定。
+func (f *ModelFactory) SetRoleFallback(ctx context.Context, roleID string, fallback []string) error {
+	_ = ctx
+	roleID = strings.TrimSpace(roleID)
+	if roleID == "" {
+		return fmt.Errorf("role 不能为空")
+	}
+	f.switchMu.Lock()
+	defer f.switchMu.Unlock()
+	if f.registry == nil {
+		return fmt.Errorf("模型注册表未启用")
+	}
+	if !f.isSwitchableRole(roleID) {
+		return fmt.Errorf("role %q 不支持模型绑定配置", roleID)
+	}
+	f.checkRegistryReload()
+	modelID, thinking := "", ""
+	if b, ok := f.bindingFor(roleID); ok {
+		modelID, thinking = b.ModelID, b.Thinking
+	} else {
+		st, err := f.CurrentModelInfo(roleID)
+		if err != nil {
+			return fmt.Errorf("角色 %q 当前没有可用的主模型，无法挂备胎: %w", roleID, err)
+		}
+		modelID, thinking = st.ModelID, st.Thinking
+	}
+	if modelID == "" {
+		return fmt.Errorf("角色 %q 的主模型来自内联配置，无法挂备胎；请先在模型配置页为主模型建立绑定", roleID)
+	}
+	normalized, err := f.validateFallbackChain(roleID, modelID, fallback)
+	if err != nil {
+		return err
+	}
+	if err := f.registry.SetBindingWithFallback(roleID, modelID, thinking, normalized); err != nil {
+		return fmt.Errorf("持久化备胎链失败: %w", err)
+	}
+	f.invalidateChangedClients()
+	return nil
+}
+
+// validateFallbackChain 校验并归一备胎链：去空/去重/保持顺序，上限 maxFallbackChain；
+// 每档必须存在、对该角色可切换、且配置了 API Key（否则故障时必然再失败一档）。
+func (f *ModelFactory) validateFallbackChain(roleID, primaryID string, fallback []string) ([]string, error) {
+	if len(fallback) > maxFallbackChain {
+		return nil, fmt.Errorf("备胎最多 %d 个，当前 %d 个", maxFallbackChain, len(fallback))
+	}
+	out := make([]string, 0, len(fallback))
+	seen := make(map[string]bool, len(fallback))
+	for _, raw := range fallback {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id == primaryID {
+			return nil, fmt.Errorf("备胎不能与主模型 %q 相同", primaryID)
+		}
+		entry, ok := f.entryByID(id)
+		if !ok {
+			return nil, fmt.Errorf("备胎 %q 不在模型注册表中", id)
+		}
+		if !entry.SwitchableFor(roleID) {
+			return nil, fmt.Errorf("备胎 %q 仅限角色 %v 使用，角色 %q 不可选用", id, entry.SelectableRoles, roleID)
+		}
+		if entry.APIKey == "" {
+			return nil, fmt.Errorf("备胎 %q 未配置 api_key", id)
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // SetAgentModel 为单个 Agent 实例覆盖模型（set_agent_model 工具核心）。
@@ -563,14 +767,21 @@ func (f *ModelFactory) isSwitchableRole(roleID string) bool {
 func (f *ModelFactory) RegisterDynamicModelConfig(roleDefID string, cfg types.AgentModelConfig) {
 	// 加独立写锁保护 dynamicConfigs（与 f.mu 分离，resolveConfig 在 f.mu 写锁内读取此 map）
 	f.dynMu.Lock()
-	// 退出时释放写锁
-	defer f.dynMu.Unlock()
-	// 防御性初始化 map
 	if f.dynamicConfigs == nil {
 		f.dynamicConfigs = make(map[string]types.AgentModelConfig)
 	}
-	// 注册动态角色配置
 	f.dynamicConfigs[roleDefID] = cfg
+	f.dynMu.Unlock()
+
+	// 动态角色改模型（Bot 换 model_id）必须让旧客户端缓存失效：否则下一次派工
+	// 仍用旧 model_ref，页面显示"已切换"但 Worker 没变。组合键（思考覆盖）也清。
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key, c := range f.models {
+		if key == roleDefID || c.roleID == roleDefID {
+			delete(f.models, key)
+		}
+	}
 }
 
 // GetMetaModel 获取 MetaAgent 的模型。
@@ -1131,11 +1342,12 @@ func (f *ModelFactory) LightweightResolution() (cfg types.AgentModelConfig, sour
 
 // ModelStatus 角色当前生效模型的状态摘要（目录展示用，不含 api_key）。
 type ModelStatus struct {
-	Provider string // 连接供应方
-	Model    string // 模型名
-	ModelID  string // 生效来源条目 ID（绑定或 model_ref）；内联配置为空
-	Thinking string // 生效思考档位（原始值）
-	Bound    bool   // 是否存在运行时绑定（role_bindings）
+	Provider string   // 连接供应方
+	Model    string   // 模型名
+	ModelID  string   // 生效来源条目 ID（绑定或 model_ref）；内联配置为空
+	Thinking string   // 生效思考档位（原始值）
+	Bound    bool     // 是否存在运行时绑定（role_bindings）
+	Fallback []string // 已配置的备胎链（无绑定/未配置为空）
 }
 
 // SwitchableRoles 返回可动态切换模型的角色 ID 列表：
@@ -1162,6 +1374,7 @@ func (f *ModelFactory) CurrentModelInfo(roleID string) (ModelStatus, error) {
 	st := ModelStatus{Provider: cfg.Provider, Model: cfg.Model, Thinking: cfg.Thinking, Bound: bound}
 	if b, ok := f.bindingFor(roleID); ok {
 		st.ModelID = b.ModelID
+		st.Fallback = append([]string(nil), b.Fallback...)
 	} else if cfg.ModelRef != "" {
 		st.ModelID = cfg.ModelRef
 	}

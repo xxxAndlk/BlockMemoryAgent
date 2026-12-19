@@ -243,3 +243,56 @@ func TestRegistryFileJSONShape(t *testing.T) {
 		t.Fatal("顶层缺 models 键")
 	}
 }
+
+// TestRegistryStoreSetBindingPreservesFallback 换主模型不得清掉备胎链
+// （2026-12-19：UI 每次切模型都会重建 RoleBinding，手改 fallback 被静默抹掉）。
+func TestRegistryStoreSetBindingPreservesFallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	store, err := NewRegistryStore(path)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	if err := store.SetBindingWithFallback("meta", "a", "high", []string{"b", " c ", "b", ""}); err != nil {
+		t.Fatalf("set binding+fallback: %v", err)
+	}
+	b, ok := store.Binding("meta")
+	if !ok || len(b.Fallback) != 2 || b.Fallback[0] != "b" || b.Fallback[1] != "c" {
+		t.Fatalf("fallback 归一/落盘错误: %+v", b)
+	}
+	// 只换主模型：fallback 必须原样保留。
+	if err := store.SetBinding("meta", "d", "low"); err != nil {
+		t.Fatalf("switch primary: %v", err)
+	}
+	b, _ = store.Binding("meta")
+	if b.ModelID != "d" || b.Thinking != "low" || len(b.Fallback) != 2 || b.Fallback[0] != "b" || b.Fallback[1] != "c" {
+		t.Fatalf("换主模型后 fallback 丢了: %+v", b)
+	}
+	// 显式清空备胎。
+	if err := store.SetBindingWithFallback("meta", "d", "low", nil); err != nil {
+		t.Fatalf("clear fallback: %v", err)
+	}
+	b, _ = store.Binding("meta")
+	if len(b.Fallback) != 0 {
+		t.Fatalf("备胎应清空: %+v", b)
+	}
+}
+
+// TestRegistryValidateFallback 备胎条目不能等于主模型、不能重复。
+func TestRegistryValidateFallback(t *testing.T) {
+	base := ModelsRegistryFile{Models: []types.ModelEntry{
+		{ID: "a", Provider: "p", Model: "m1"},
+		{ID: "b", Provider: "p", Model: "m2"},
+	}}
+	base.RoleBindings = map[string]RoleBinding{"meta": {ModelID: "a", Fallback: []string{"a"}}}
+	if err := base.Validate(); err == nil {
+		t.Fatal("fallback 与主模型相同应报错")
+	}
+	base.RoleBindings["meta"] = RoleBinding{ModelID: "a", Fallback: []string{"b", "b"}}
+	if err := base.Validate(); err == nil {
+		t.Fatal("fallback 重复应报错")
+	}
+	base.RoleBindings["meta"] = RoleBinding{ModelID: "a", Fallback: []string{"b"}}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("合法 fallback 不应报错: %v", err)
+	}
+}

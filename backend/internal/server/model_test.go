@@ -32,6 +32,11 @@ type modelManagerStub struct {
 	applyResults []model.RoleApplyResult
 	models       []agent.ModelEntryView
 	roles        []agent.RoleModelStatus
+	tested       []string
+	testResult   model.ModelTestResult
+	fallbackRole string
+	fallbackIDs  []string
+	fallbackErr  error
 }
 
 func (m *modelManagerStub) ListModels(ctx context.Context) (*agent.ModelCatalog, error) {
@@ -70,6 +75,22 @@ func (m *modelManagerStub) ApplyModelToAllRoles(ctx context.Context, modelID, th
 	return m.applyResults, nil
 }
 
+func (m *modelManagerStub) TestModel(ctx context.Context, modelID, roleID string) model.ModelTestResult {
+	m.tested = append(m.tested, modelID+"@"+roleID)
+	res := m.testResult
+	res.ModelID, res.RoleID = modelID, roleID
+	return res
+}
+
+func (m *modelManagerStub) SetRoleFallback(ctx context.Context, roleID string, fallback []string) error {
+	if m.fallbackErr != nil {
+		return m.fallbackErr
+	}
+	m.fallbackRole = roleID
+	m.fallbackIDs = append([]string(nil), fallback...)
+	return nil
+}
+
 func newModelTestRouter(h *APIHandler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -79,6 +100,8 @@ func newModelTestRouter(h *APIHandler) *gin.Engine {
 	r.POST("/api/models", h.AddModelHandler)
 	r.PUT("/api/models/:id", h.UpdateModelHandler)
 	r.POST("/api/models/apply-all", h.ApplyModelToAllHandler)
+	r.POST("/api/models/test", h.TestModelHandler)
+	r.POST("/api/models/fallback", h.SetRoleFallbackHandler)
 	return r
 }
 
@@ -292,7 +315,7 @@ func TestModelAPIApplyAll(t *testing.T) {
 		t.Fatalf("applied = %v", mgr.applied)
 	}
 	var resp struct {
-		Status  string                 `json:"status"`
+		Status  string                  `json:"status"`
 		Results []model.RoleApplyResult `json:"results"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
@@ -335,5 +358,55 @@ func TestModelAPIWithoutManager(t *testing.T) {
 	rec = postJSON(t, r, "/api/models", `{"provider":"p","model":"m"}`)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("无 manager add 应 503，got %d", rec.Code)
+	}
+}
+
+// TestModelAPITestAndFallback 模型配置模块：测试连接返回分类结果（失败仍 200），
+// 备胎保存透传 role/fallback，缺参数 400。
+func TestModelAPITestAndFallback(t *testing.T) {
+	mgr := &modelManagerStub{
+		testResult: model.ModelTestResult{
+			OK: false, Error: "InvalidSubscription", ErrorKind: model.ModelErrorSubscription, Hint: "换 Key",
+		},
+	}
+	api := NewAPIHandler(nil)
+	api.SetModelManager(mgr)
+	r := newModelTestRouter(api)
+
+	rec := postJSON(t, r, "/api/models/test", `{"model_id":"ark-glm","role":"domain"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(mgr.tested) != 1 || mgr.tested[0] != "ark-glm@domain" {
+		t.Fatalf("tested = %v", mgr.tested)
+	}
+	var testResp model.ModelTestResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &testResp); err != nil {
+		t.Fatalf("test json: %v", err)
+	}
+	if testResp.OK || testResp.ErrorKind != model.ModelErrorSubscription || testResp.ModelID != "ark-glm" {
+		t.Fatalf("test 结果错误: %+v", testResp)
+	}
+
+	rec = postJSON(t, r, "/api/models/fallback", `{"role":"meta","fallback":["a","b"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fallback: %d %s", rec.Code, rec.Body.String())
+	}
+	if mgr.fallbackRole != "meta" || len(mgr.fallbackIDs) != 2 || mgr.fallbackIDs[1] != "b" {
+		t.Fatalf("fallback 透传错误: %q %v", mgr.fallbackRole, mgr.fallbackIDs)
+	}
+
+	rec = postJSON(t, r, "/api/models/test", `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺 model_id 应 400, got %d", rec.Code)
+	}
+	rec = postJSON(t, r, "/api/models/fallback", `{"fallback":[]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺 role 应 400, got %d", rec.Code)
+	}
+	mgr.fallbackErr = &mockSwitchErr{}
+	rec = postJSON(t, r, "/api/models/fallback", `{"role":"meta","fallback":["a"]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("fallback 上游错误应 400, got %d", rec.Code)
 	}
 }

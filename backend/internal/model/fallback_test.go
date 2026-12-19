@@ -74,6 +74,9 @@ func TestFallbackProvider_PrimaryFailsSwitchesBackup(t *testing.T) {
 	if len(events) != 1 || events[0].From != "primary" || events[0].To != "fb" || !strings.Contains(events[0].Err, "primary down") {
 		t.Fatalf("降级事件不符: %+v", events)
 	}
+	if events[0].ErrorKind != ModelErrorUnknown {
+		t.Fatalf("降级事件应带稳定错误分类: %+v", events[0])
+	}
 }
 
 // TestFallbackProvider_AllFailReturnsLastError 全部档位失败：返回最后一次错误，
