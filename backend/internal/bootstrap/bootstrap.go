@@ -267,14 +267,26 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// 角色绑定（上次运行期切换的持久化结果）+ mtime 热更新。
 	// 必须先于 WarmUp：启动预热针对绑定后的模型。
 	modelsJSONPath := filepath.Join(filepath.Dir(paths.RolePath), "models.json")
-	registry, err := pkgconfig.NewRegistryStore(modelsJSONPath)
-	if err != nil {
-		// 注册表损坏（JSON 写坏）不再让模型页失去写能力：改用空注册表继续运行，
-		// 用户新增/切换模型时 Save 会原子重建该文件（模型页即“修复入口”）。
-		// JSON 损坏的原文不丢：启动日志已打印具体 parse 错误，可在升级前手工备份。
-		log.Printf("[bootstrap] [WARN] 模型注册表 %s 读取失败（改用空注册表继续，模型页新增/切换会重写该文件）: %v",
-			modelsJSONPath, err)
-		registry = pkgconfig.NewEmptyRegistryStore(modelsJSONPath)
+	var registry *pkgconfig.RegistryStore
+	if pgStore != nil {
+		// 模型注册表落库（2026-12-20）：模型条目 + 角色绑定/备胎链统一进 PostgreSQL，
+		// 不再把明文 Key 与运行时切换结果留在安装目录。首次启动把旧 models.json
+		// 导入一次并打标，之后文件只作为历史备份，不再读写。
+		dbModels := store.NewModelRegistryStore(pgStore.DB(), botOwner)
+		importLegacyModelsRegistry(ctx, dbModels, modelsJSONPath)
+		registry, err = pkgconfig.NewRegistryStoreWithBackend(dbModels)
+		if err != nil {
+			log.Printf("[bootstrap] [WARN] 数据库模型注册表读取失败（改用空注册表继续，模型页写入仍落库）: %v", err)
+			registry = pkgconfig.NewEmptyRegistryStoreWithBackend(dbModels)
+		}
+	} else {
+		// 无 PG 的测试/降级路径保留文件注册表（严格启动下正常部署不会走到这里）。
+		registry, err = pkgconfig.NewRegistryStore(modelsJSONPath)
+		if err != nil {
+			log.Printf("[bootstrap] [WARN] 模型注册表 %s 读取失败（改用空注册表继续，模型页新增/切换会重写该文件）: %v",
+				modelsJSONPath, err)
+			registry = pkgconfig.NewEmptyRegistryStore(modelsJSONPath)
+		}
 	}
 	modelFactory.SetRegistry(registry)
 	for _, warn := range registryStartupWarnings(registry) {
@@ -1639,6 +1651,19 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	if botErr != nil {
 		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)
 	} else {
+		// 删除模型前的引用检查要把“禁用中的 Bot”也算上：它们不在 dynamicConfigs 里，
+		// 仅靠角色注册表会漏判，删完再启用就成了悬空 model_id。
+		if modelFactory != nil {
+			modelFactory.SetModelUsageHook(func(modelID string) []string {
+				var users []string
+				for _, spec := range botRoster.List() {
+					if spec.ModelID == modelID {
+						users = append(users, fmt.Sprintf("Bot %s（%s）", spec.Name, spec.ID))
+					}
+				}
+				return users
+			})
+		}
 		botHandler = server.NewBotHandler(botStore)
 		botHandler.Roster = botRoster
 		botHandler.Catalog = &botToolCatalog{reg: toolRegistry}
@@ -2348,6 +2373,7 @@ func ensureSchemas(ctx context.Context, pgStore *store.PostgresStore, expectedDi
 		"dag":                    store.EnsureDAGSchema,
 		"memory":                 store.EnsureInitialMemorySchema,
 		"agent_tree":             store.EnsureAgentTreeSchema,
+		"model_registry":         store.EnsureModelRegistrySchema,
 		"learned_skills":         store.EnsureLearnedSkillsSchema,
 		"mailbox_messages":       store.EnsureMailboxSchema,
 		"session_boards":         store.EnsureBoardSchema,
@@ -2583,6 +2609,61 @@ func scheduleTaskSummary(verb, id string, spec tool.ScheduleTaskSpec, nextFire t
 	}
 	sb.WriteString("。用户可在「定时任务」页面查看/暂停/删除/手动触发。")
 	return sb.String()
+}
+
+// importLegacyModelsRegistry 把旧 config/models.json 一次性导入数据库（2026-12-20）。
+//
+// 触发条件（三者同时满足）：
+//   - model_registry_meta 里没有 legacy_imported 标记；
+//   - model_entries + model_role_bindings 为空（老库升级后第一次启动）；
+//   - 旧文件存在且能解析。
+//
+// 导入成功才打标；解析/写入失败不打标，下次启动重试。若导入前数据库已有数据
+// （例如上次导入后用户又通过模型页新增），只补标记，绝不覆盖。
+func importLegacyModelsRegistry(ctx context.Context, backend *store.ModelRegistryStore, legacyPath string) {
+	if backend == nil {
+		return
+	}
+	imported, err := backend.LegacyImported()
+	if err != nil {
+		log.Printf("[bootstrap] [WARN] 读取模型注册表迁移标记失败（继续尝试导入）: %v", err)
+	}
+	if imported {
+		if _, statErr := os.Stat(legacyPath); statErr == nil {
+			log.Printf("[bootstrap] 模型注册表已迁移到数据库，%s 不再读写（修改请用模型配置页）", legacyPath)
+		}
+		return
+	}
+	count, err := backend.Count()
+	if err != nil {
+		log.Printf("[bootstrap] [WARN] 统计数据库模型注册表失败（跳过 models.json 导入）: %v", err)
+		return
+	}
+	if count > 0 {
+		if err := backend.MarkLegacyImported("existing-database"); err != nil {
+			log.Printf("[bootstrap] [WARN] 写入模型注册表迁移标记失败: %v", err)
+		}
+		return
+	}
+	legacy, err := pkgconfig.LoadModelsRegistry(legacyPath)
+	if err != nil {
+		// 文件损坏不阻断启动，也不打标：用户可能还想手工修好它再迁。
+		log.Printf("[bootstrap] [WARN] 旧模型注册表 %s 解析失败（不导入，模型页仍可用）: %v", legacyPath, err)
+		return
+	}
+	if legacy != nil && (len(legacy.Models) > 0 || len(legacy.RoleBindings) > 0) {
+		if err := backend.Save(legacy); err != nil {
+			log.Printf("[bootstrap] [WARN] 旧模型注册表导入数据库失败（下次启动重试）: %v", err)
+			return
+		}
+		log.Printf("[bootstrap] 旧模型注册表已迁移到数据库：%d 个模型、%d 个角色绑定（%s 保留为历史备份，不再读写）",
+			len(legacy.Models), len(legacy.RoleBindings), legacyPath)
+	} else {
+		log.Printf("[bootstrap] 旧模型注册表为空，跳过导入（后续模型配置直接落库）")
+	}
+	if err := backend.MarkLegacyImported(legacyPath); err != nil {
+		log.Printf("[bootstrap] [WARN] 写入模型注册表迁移标记失败（下次启动可能重新检查）: %v", err)
+	}
 }
 
 func registryStartupWarnings(reg *pkgconfig.RegistryStore) []string {

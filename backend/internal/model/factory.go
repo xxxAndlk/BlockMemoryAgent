@@ -6,6 +6,7 @@ package model
 
 import (
 	"context" // 上下文传递
+	"errors"  // 删除模型的哨兵错误
 	"fmt"     // 错误格式化
 	"log"     // 启动期模型解析报告（LogStartupResolution）
 	"sort"    // 实例覆盖清单排序（展示稳定）
@@ -98,6 +99,39 @@ type AgentOverrideInfo struct {
 	Thinking string // 生效思考档位
 }
 
+// ModelRegistry 是 ModelFactory 需要的注册表能力（文件 RegistryStore 或数据库
+// ModelRegistryStore 都实现）。抽成接口后，持久化后端可以替换而不改工厂。
+type ModelRegistry interface {
+	Models() []types.ModelEntry
+	ModelByID(id string) (types.ModelEntry, bool)
+	Binding(roleID string) (config.RoleBinding, bool)
+	Bindings() map[string]config.RoleBinding
+	SetBinding(roleID, modelID, thinking string) error
+	SetBindingWithFallback(roleID, modelID, thinking string, fallback []string) error
+	Add(entry types.ModelEntry) error
+	Update(entry types.ModelEntry) error
+	Delete(id string) error
+	MaybeReload() (bool, error)
+}
+
+// ErrModelNotFound 删除/查找模型条目不存在（HTTP 层映射 404）。
+var ErrModelNotFound = errors.New("model not found")
+
+// ModelInUseError 模型仍被角色/Bot/实例覆盖引用，拒绝删除。
+// Users 是人类可读的引用来源（角色主模型/备胎、Bot 独立模型、实例覆盖），
+// HTTP 层把它作为 409 的 used_by 返回，页面直接告诉用户先改哪里。
+type ModelInUseError struct {
+	ID    string
+	Users []string
+}
+
+func (e *ModelInUseError) Error() string {
+	if e == nil {
+		return "model in use"
+	}
+	return fmt.Sprintf("模型 %q 正在被使用，不能删除：%s", e.ID, strings.Join(e.Users, "、"))
+}
+
 // ModelFactory 模型工厂，按角色缓存模型实例。
 // 设计意图：避免重复构造 provider（连接池/鉴权开销），按角色复用。
 type ModelFactory struct {
@@ -107,9 +141,12 @@ type ModelFactory struct {
 	dynMu          sync.RWMutex                      // 独立锁保护 dynamicConfigs（resolveConfig 会在 f.mu 写锁内被调用，不可重入）
 	dynamicConfigs map[string]types.AgentModelConfig // 运行时动态角色的模型配置（P3-4）
 
-	// registry 模型注册表（config/models.json）：连接参数来源 + 角色绑定 +
-	// mtime 热更新。bootstrap 启动期注入；nil 时走纯内联配置（测试桩场景）。
-	registry *config.RegistryStore
+	// registry 模型注册表（数据库或 models.json 文件）：连接参数来源 + 角色绑定 +
+	// 热更新。bootstrap 启动期注入；nil 时走纯内联配置（测试桩场景）。
+	registry ModelRegistry
+	// usageHook 可选：宿主补充模型引用来源（典型是 Bot 名册里未启用的 Bot）。
+	// DeleteModel 在没有该钩子时只能看到已注册动态角色，会漏掉禁用中的 Bot。
+	usageHook func(modelID string) []string
 	// switchMu 串行化 SwitchModel（TUI 与 server 双入口共享同进程工厂）。
 	switchMu sync.Mutex
 	// probeHook 切换前的连通性探测钩子；nil 用默认实现（MaxTokens=1 临时客户端
@@ -223,8 +260,143 @@ func (f *ModelFactory) getModel(ctx context.Context, roleDefID, thinking string)
 
 // SetRegistry 注入模型注册表（config/models.json）。由 bootstrap 启动期调用一次；
 // 注入前解析走内联配置（注册表未就绪时 model_ref 无法解析）。
-func (f *ModelFactory) SetRegistry(store *config.RegistryStore) {
+func (f *ModelFactory) SetRegistry(store ModelRegistry) {
 	f.registry = store
+}
+
+// SetModelUsageHook 注入“模型被谁引用”的补充来源（2026-12-20）。
+// bootstrap 用 Bot 名册实现，覆盖未启用/未注册运行时角色的 Bot 独立模型。
+func (f *ModelFactory) SetModelUsageHook(fn func(modelID string) []string) {
+	f.usageHook = fn
+}
+
+// DeleteModel 删除模型条目（2026-12-20）。
+//
+// 删除策略把“显式选择”和“可自动回退的引用”分开：
+//   - 硬引用（拒绝删除，返回 ModelInUseError）：角色主模型绑定、Bot 独立 model_id、
+//     实例级覆盖——这些删掉会直接改变正在工作的选择；
+//   - 备胎链：自动从每个角色的 fallback 中摘掉后继续删除（备胎少一个不会打断主模型）；
+//   - roles.yaml 的 model_ref：不阻塞（resolveConfig 对缺失 model_ref 已有“视为未设置、
+//     自动跟随 meta/唯一模型”的降级语义），只记日志提醒。
+//
+// 这样用户把角色切走后就能清掉旧模型，不必先手改 roles.yaml 或逐个清备胎。
+func (f *ModelFactory) DeleteModel(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("模型 id 不能为空")
+	}
+	f.switchMu.Lock()
+	defer f.switchMu.Unlock()
+	f.checkRegistryReload()
+	if f.registry == nil {
+		return fmt.Errorf("模型注册表未启用")
+	}
+	if _, ok := f.entryByID(id); !ok {
+		return fmt.Errorf("%w: %s", ErrModelNotFound, id)
+	}
+	if users := f.modelUsage(id); len(users) > 0 {
+		return &ModelInUseError{ID: id, Users: users}
+	}
+	if err := f.dropFallbackRefs(id); err != nil {
+		return fmt.Errorf("清理备胎链失败，模型未删除: %w", err)
+	}
+	if n := f.staticModelRefCount(id); n > 0 {
+		log.Printf("[model] 删除 %s：roles.yaml 仍有 %d 处 model_ref；下次解析不到会自动跟随 meta/唯一模型", id, n)
+	}
+	if err := f.registry.Delete(id); err != nil {
+		return err
+	}
+	f.invalidateChangedClients()
+	return nil
+}
+
+// dropFallbackRefs 从所有角色备胎链中摘掉即将删除的条目。
+// 主模型不在此清理（主模型引用已在 modelUsage 里硬拒绝）。
+func (f *ModelFactory) dropFallbackRefs(modelID string) error {
+	if f.registry == nil {
+		return nil
+	}
+	for roleID, b := range f.registry.Bindings() {
+		kept := make([]string, 0, len(b.Fallback))
+		changed := false
+		for _, id := range b.Fallback {
+			if id == modelID {
+				changed = true
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if !changed {
+			continue
+		}
+		if err := f.registry.SetBindingWithFallback(roleID, b.ModelID, b.Thinking, kept); err != nil {
+			return fmt.Errorf("角色 %s: %w", roleID, err)
+		}
+	}
+	return nil
+}
+
+// staticModelRefCount 统计 roles.yaml 里指向该条目的 model_ref（仅用于删除日志）。
+func (f *ModelFactory) staticModelRefCount(modelID string) int {
+	if f.cfg == nil {
+		return 0
+	}
+	n := 0
+	check := func(cfg types.AgentModelConfig) {
+		if cfg.ModelRef == modelID {
+			n++
+		}
+	}
+	check(f.cfg.MetaAgent.ModelConfig)
+	check(f.cfg.DomainAgent.ModelConfig)
+	check(f.cfg.LightweightModel)
+	check(f.cfg.DecisionModel)
+	for _, role := range f.cfg.FixedRoles {
+		check(role.ModelConfig)
+	}
+	return n
+}
+
+// modelUsage 收集模型条目的硬引用来源（稳定排序，便于直接展示）。
+// 备胎链与 roles.yaml model_ref 由 DeleteModel 自动处理，不算硬引用。
+func (f *ModelFactory) modelUsage(modelID string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(label string) {
+		if label == "" || seen[label] {
+			return
+		}
+		seen[label] = true
+		out = append(out, label)
+	}
+	if f.registry != nil {
+		for roleID, b := range f.registry.Bindings() {
+			if b.ModelID == modelID {
+				add(fmt.Sprintf("角色 %s（主模型）", roleID))
+			}
+		}
+	}
+	// meta 是其余角色的最终兜底：如果 meta 只靠 roles.yaml model_ref 指向该条目、
+	// 又没有自己的绑定，删掉后整个应用没有可用模型——这属于硬引用。
+	if f.registry != nil && f.cfg != nil && f.cfg.MetaAgent.ModelConfig.ModelRef == modelID {
+		if _, bound := f.registry.Binding("meta"); !bound {
+			add("meta（roles.yaml model_ref，且未绑定其他模型）")
+		}
+	}
+	f.agentOvMu.RLock()
+	for agentID, ov := range f.agentOverrides {
+		if ov.modelID == modelID {
+			add(fmt.Sprintf("Agent %s（实例覆盖）", agentID))
+		}
+	}
+	f.agentOvMu.RUnlock()
+	if f.usageHook != nil {
+		for _, label := range f.usageHook(modelID) {
+			add(label)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // GetBladesProvider 获取指定角色的底层 blades.ModelProvider（用于工具循环路径）。
@@ -938,6 +1110,9 @@ func (f *ModelFactory) resolveBaseConfig(roleDefID string) types.AgentModelConfi
 // 两者皆无则保持 0（provider 省略/回退端点默认）。调用方（探活）在合并后覆写
 // MaxTokens=1，勿把本函数移到探活赋值之后。
 func applyModelEntry(base types.AgentModelConfig, e types.ModelEntry) types.AgentModelConfig {
+	// 数据库注册表保留 ${ENV} 原文（避免明文 Key 落库），每次构造客户端前解析；
+	// 文件注册表加载期已解析，重复解析无副作用。
+	e = config.ResolveModelEntryEnv(e)
 	base.Provider = e.Provider
 	base.Model = e.Model
 	base.APIKey = e.APIKey

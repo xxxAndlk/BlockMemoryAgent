@@ -94,6 +94,14 @@ export function updateModel(id: string, req: UpdateModelRequest): Promise<{ stat
   })
 }
 
+/** 删除模型条目；仍被角色/Bot 引用时后端 409（message 里列出引用来源）。 */
+export function deleteModel(id: string): Promise<{ status: string; id: string }> {
+  return fetchJson(`/models/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    timeoutMs: 15000,
+  })
+}
+
 /** 一键把全部可切换角色绑定到同一模型（含思考档覆盖）：
  *  后端探测一次 fail-closed（失败全部保持原绑定），逐角色返回 ok/skipped/error；
  *  探测最长 60s，前端超时放宽到 100s。 */

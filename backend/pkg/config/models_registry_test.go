@@ -296,3 +296,32 @@ func TestRegistryValidateFallback(t *testing.T) {
 		t.Fatalf("合法 fallback 不应报错: %v", err)
 	}
 }
+
+func TestRegistryStoreDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	store, err := NewRegistryStore(path)
+	if err != nil {
+		t.Fatalf("NewRegistryStore: %v", err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if err := store.Add(types.ModelEntry{ID: id, Provider: "openai", Model: id, APIKey: "k"}); err != nil {
+			t.Fatalf("add %s: %v", id, err)
+		}
+	}
+	if err := store.Delete("a"); err != nil {
+		t.Fatalf("delete a: %v", err)
+	}
+	if _, ok := store.ModelByID("a"); ok {
+		t.Fatal("a should be gone from memory")
+	}
+	disk, err := LoadModelsRegistry(path)
+	if err != nil {
+		t.Fatalf("load disk: %v", err)
+	}
+	if len(disk.Models) != 1 || disk.Models[0].ID != "b" {
+		t.Fatalf("disk models = %+v", disk.Models)
+	}
+	if err := store.Delete("a"); err == nil {
+		t.Fatal("delete missing should error")
+	}
+}

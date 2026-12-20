@@ -9,9 +9,11 @@ package model
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/blockmemory/agent/backend/pkg/config"
 	"github.com/blockmemory/agent/backend/pkg/types"
 )
 
@@ -156,5 +158,101 @@ func TestFallbackChainDynamicRoleInheritsDomain(t *testing.T) {
 	f.cfg.FixedRoles = append(f.cfg.FixedRoles, types.RoleDefinition{ID: "fixed_x", Name: "x"})
 	if chain := f.fallbackChainFor("fixed_x"); len(chain) != 0 {
 		t.Fatalf("固定角色不应继承 domain 备胎: %v", chain)
+	}
+}
+
+func TestDeleteModelRejectsReferencesAndDeletesUnused(t *testing.T) {
+	f, _, _ := newSwitchTestFactory(t)
+	addModelEntry(t, f, types.ModelEntry{ID: "unused", Provider: "openai", Model: "unused", APIKey: "k-u"})
+	f.probeHook = func(ctx context.Context, cfg types.AgentModelConfig) error { return nil }
+
+	if err := f.DeleteModel("missing"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("missing model error = %v, want ErrModelNotFound", err)
+	}
+	if err := f.DeleteModel("unused"); err != nil {
+		t.Fatalf("delete unused: %v", err)
+	}
+	if _, ok := f.registry.ModelByID("unused"); ok {
+		t.Fatal("unused model should be removed")
+	}
+
+	// 主模型绑定属于引用：拒绝删除并给出角色名。
+	if _, err := f.SwitchModel(context.Background(), "meta", "glm-flash", ""); err != nil {
+		t.Fatalf("switch meta: %v", err)
+	}
+	err := f.DeleteModel("glm-flash")
+	var inUse *ModelInUseError
+	if !errors.As(err, &inUse) {
+		t.Fatalf("primary binding delete error = %v, want ModelInUseError", err)
+	}
+	if !strings.Contains(err.Error(), "角色 meta（主模型）") {
+		t.Fatalf("in-use users = %v", inUse.Users)
+	}
+	if _, ok := f.registry.ModelByID("glm-flash"); !ok {
+		t.Fatal("in-use model must not be deleted")
+	}
+
+	// 备胎链是软引用：删除时自动从链里摘掉，不阻塞（否则用户要先逐个清备胎）。
+	if err := f.SetRoleFallback(context.Background(), "meta", []string{"deepseek"}); err != nil {
+		t.Fatalf("set fallback: %v", err)
+	}
+	if err := f.DeleteModel("deepseek"); err != nil {
+		t.Fatalf("delete fallback-only model: %v", err)
+	}
+	st, _ := f.CurrentModelInfo("meta")
+	if len(st.Fallback) != 0 {
+		t.Fatalf("deleted model must be removed from fallback chain: %+v", st)
+	}
+
+	// 宿主补充钩子（典型是禁用中的 Bot）也算引用。
+	addModelEntry(t, f, types.ModelEntry{ID: "bot-only", Provider: "openai", Model: "bot-only", APIKey: "k-b"})
+	f.SetModelUsageHook(func(modelID string) []string {
+		if modelID == "bot-only" {
+			return []string{"Bot 文本统计专员（bot_805d40915525）"}
+		}
+		return nil
+	})
+	if err := f.DeleteModel("bot-only"); !errors.As(err, &inUse) || !strings.Contains(err.Error(), "Bot 文本统计专员") {
+		t.Fatalf("bot usage delete error = %v", err)
+	}
+}
+
+func TestDeleteModelAllowsStaticModelRef(t *testing.T) {
+	f, _, _ := newSwitchTestFactory(t)
+	// ref_role 只有 roles.yaml model_ref，没有主绑定；删除后 resolveConfig 应自动
+	// 跟随剩余唯一模型（deepseek），而不是让角色因悬空引用失效。
+	if err := f.DeleteModel("glm-flash"); err != nil {
+		t.Fatalf("delete model_ref-only entry: %v", err)
+	}
+	if _, ok := f.registry.ModelByID("glm-flash"); ok {
+		t.Fatal("glm-flash should be deleted")
+	}
+	cfg, err := f.resolveConfig("ref_role")
+	if err != nil {
+		t.Fatalf("resolveConfig(ref_role) after delete: %v", err)
+	}
+	if cfg.Model != "deepseek-v4" {
+		t.Fatalf("ref_role should fall back to remaining sole model, got %+v", cfg)
+	}
+}
+
+func TestDeleteModelProtectsMetaOnlyModelRef(t *testing.T) {
+	cfg := &config.RoleConfigFile{
+		MetaAgent:   config.MetaAgentConfig{ModelConfig: types.AgentModelConfig{ModelRef: "only-model"}},
+		DomainAgent: config.DomainAgentConfig{ModelConfig: types.AgentModelConfig{Provider: "openai", Model: "domain", APIKey: "k"}},
+	}
+	f := NewModelFactory(cfg)
+	store, err := config.NewRegistryStore(filepath.Join(t.TempDir(), "models.json"))
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	if err := store.Add(types.ModelEntry{ID: "only-model", Provider: "openai", Model: "only", APIKey: "k"}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	f.SetRegistry(store)
+	err = f.DeleteModel("only-model")
+	var inUse *ModelInUseError
+	if !errors.As(err, &inUse) || !strings.Contains(err.Error(), "meta（roles.yaml model_ref") {
+		t.Fatalf("meta-only model_ref should be hard protected, got %v", err)
 	}
 }

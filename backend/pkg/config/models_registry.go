@@ -45,6 +45,16 @@ type ModelsRegistryFile struct {
 	RoleBindings map[string]RoleBinding `json:"role_bindings,omitempty"`
 }
 
+// ResolveModelEntryEnv 展开条目连接字段里的 ${ENV} / ${ENV:"default"}。
+// 文件注册表在加载期调用；数据库注册表保留原文（避免把解析后的明文 Key 写回），
+// 由 ModelFactory.applyModelEntry 在每次构造客户端前解析。
+func ResolveModelEntryEnv(e types.ModelEntry) types.ModelEntry {
+	e.Model = resolveEnv(e.Model)
+	e.APIKey = resolveEnv(e.APIKey)
+	e.BaseURL = resolveEnv(e.BaseURL)
+	return e
+}
+
 // LoadModelsRegistry 从指定路径加载模型注册表。
 //
 // 文件不存在返回 (nil, nil)（角色走 model_ref/内联配置时无影响，仅绑定不可用）；
@@ -70,10 +80,7 @@ func LoadModelsRegistry(path string) (*ModelsRegistryFile, error) {
 		return nil, fmt.Errorf("unmarshal models registry %s: %w", path, err)
 	}
 	for i := range f.Models {
-		e := &f.Models[i]
-		e.Model = resolveEnv(e.Model)
-		e.APIKey = resolveEnv(e.APIKey)
-		e.BaseURL = resolveEnv(e.BaseURL)
+		f.Models[i] = ResolveModelEntryEnv(f.Models[i])
 	}
 	// 单条不合法（典型：model 写成 ${某环境变量} 而该变量没配）**不废掉整份注册表**——
 	// 否则一个占位条目会让所有角色都"模型不在注册表中"。这里剔除坏条目并告警。
@@ -177,7 +184,22 @@ func (f *ModelsRegistryFile) Save(path string) error {
 	return nil
 }
 
-// RegistryStore 注册表运行时持有者：内存数据 + mtime 热更新检查。
+// RegistryBackend 注册表持久化后端（2026-12-20）。
+//
+// 默认后端是 models.json 文件（RegistryStore 自带 mtime 热更新）；携带 PostgreSQL
+// 的部署改用 store.ModelRegistryStore 实现本接口，模型与角色绑定落库。
+// 接口放在 pkg/config 是为了不反向依赖 internal/store（pkg 不得 import internal）。
+type RegistryBackend interface {
+	// Load 返回完整快照；不存在/空注册表返回空结构，不要返回 nil。
+	Load() (*ModelsRegistryFile, error)
+	// Save 持久化完整快照（DB 后端应在事务内替换该 owner 的全部行）。
+	Save(*ModelsRegistryFile) error
+	// Reload 报告外部是否改动了持久层。DB 单进程模式无外部写者，返回 false；
+	// 文件后端由 RegistryStore 自己的 mtime 逻辑处理。
+	Reload() (bool, error)
+}
+
+// RegistryStore 注册表运行时持有者：内存数据 + 持久化后端（文件或数据库）。
 // 并发安全：全部方法走内部 RWMutex。由 bootstrap 构造注入 ModelFactory。
 type RegistryStore struct {
 	mu       sync.RWMutex
@@ -185,6 +207,7 @@ type RegistryStore struct {
 	lastMod  time.Time
 	lastSize int64
 	loaded   bool
+	backend  RegistryBackend
 	file     *ModelsRegistryFile
 	bindings map[string]RoleBinding
 	byID     map[string]types.ModelEntry
@@ -200,6 +223,29 @@ func NewRegistryStore(path string) (*RegistryStore, error) {
 	return s, nil
 }
 
+// NewRegistryStoreWithBackend 用数据库等外部后端构造注册表（2026-12-20）。
+//
+// 与 NewRegistryStore 的区别：不从文件读、不做 mtime 热更新；内存态由后端 Load
+// 初始化，写操作经后端 Save 持久化。RegisterStore 仍是唯一并发入口。
+func NewRegistryStoreWithBackend(backend RegistryBackend) (*RegistryStore, error) {
+	if backend == nil {
+		return nil, fmt.Errorf("models registry: backend is nil")
+	}
+	file, err := backend.Load()
+	if err != nil {
+		return nil, err
+	}
+	if file == nil {
+		file = &ModelsRegistryFile{}
+	}
+	if err := file.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid models registry from backend: %w", err)
+	}
+	s := &RegistryStore{backend: backend, loaded: true, file: file}
+	s.rebuildIndexLocked()
+	return s, nil
+}
+
 // NewEmptyRegistryStore 构造一个空注册表（文件缺失/损坏时的兜底）：loaded=true、索引为空，
 // 后续 Add/Bind 经 Save 原子落盘重建文件。用途是"注册表坏了也不能失去写能力"——
 // 模型页可以新增模型把文件修回来（bootstrap 在读取失败时用它代替 nil）。
@@ -209,9 +255,38 @@ func NewEmptyRegistryStore(path string) *RegistryStore {
 	return s
 }
 
+// NewEmptyRegistryStoreWithBackend 同 NewEmptyRegistryStore，但为空内存态绑定外部后端，
+// 后续写入落库（DB 读取失败时仍保留模型页写能力）。
+func NewEmptyRegistryStoreWithBackend(backend RegistryBackend) *RegistryStore {
+	s := &RegistryStore{backend: backend, loaded: true, file: &ModelsRegistryFile{}}
+	s.rebuildIndexLocked()
+	return s
+}
+
 // MaybeReload 检查文件 mtime/size，变化则重载并重建索引。
 // 返回是否发生了重载。文件被删除视为清空（回到无注册表状态）。
 func (s *RegistryStore) MaybeReload() (bool, error) {
+	// 数据库后端：本进程的写操作已经同步内存，没有外部写者；无需每次调用查库。
+	// 文件后端保留原有 mtime 逻辑（手改 models.json 即时生效）。
+	if s.backend != nil {
+		changed, err := s.backend.Reload()
+		if err != nil || !changed {
+			return false, err
+		}
+		file, err := s.backend.Load()
+		if err != nil {
+			return false, err
+		}
+		if file == nil {
+			file = &ModelsRegistryFile{}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.loaded = true
+		s.file = file
+		s.rebuildIndexLocked()
+		return true, nil
+	}
 	info, err := os.Stat(s.path)
 	if err != nil && !os.IsNotExist(err) {
 		return false, fmt.Errorf("stat models registry %s: %w", s.path, err)
@@ -299,8 +374,16 @@ func (s *RegistryStore) Bindings() map[string]RoleBinding {
 	return out
 }
 
-// persistLocked 将内存态写回磁盘并刷新 mtime 基线（调用方持写锁）。
+// persistLocked 将内存态写回持久层（调用方持写锁）。
+// 文件模式刷新 mtime 基线；数据库后端由 backend 事务写入。
 func (s *RegistryStore) persistLocked() error {
+	if s.backend != nil {
+		if err := s.backend.Save(s.file); err != nil {
+			return err
+		}
+		s.loaded = true
+		return nil
+	}
 	if err := s.file.Save(s.path); err != nil {
 		return err
 	}
@@ -337,10 +420,11 @@ func (s *RegistryStore) setBinding(roleID, modelID, thinking string, fallback []
 	if s.file.RoleBindings == nil {
 		s.file.RoleBindings = make(map[string]RoleBinding)
 	}
+	oldBinding, hadOld := s.file.RoleBindings[roleID]
 	if modelID == "" {
 		delete(s.file.RoleBindings, roleID)
 	} else {
-		existing := s.file.RoleBindings[roleID]
+		existing := oldBinding
 		if !replaceFallback {
 			// 换主模型时保留备胎，但新主模型不能继续留在备胎链里（否则 Validate
 			// 会以"备胎与主模型相同"拒绝整个绑定）。自动摘掉它，其余顺序不变。
@@ -361,10 +445,21 @@ func (s *RegistryStore) setBinding(roleID, modelID, thinking string, fallback []
 			AppliedAt: &now,
 		}
 	}
+	// 持久化失败必须回滚内存：否则 API 返回“保存失败”，下一次 LLM 调用却已经
+	// 用了未落库的新绑定（DB 后端的事务失败尤其明显）。
+	rollback := func() {
+		if hadOld {
+			s.file.RoleBindings[roleID] = oldBinding
+		} else {
+			delete(s.file.RoleBindings, roleID)
+		}
+	}
 	if err := s.file.Validate(); err != nil {
+		rollback()
 		return fmt.Errorf("binding invalid, not saved: %w", err)
 	}
 	if err := s.persistLocked(); err != nil {
+		rollback()
 		return err
 	}
 	s.rebuildIndexLocked()
@@ -450,6 +545,43 @@ func (s *RegistryStore) Update(entry types.ModelEntry) error {
 	}
 	if err := s.persistLocked(); err != nil {
 		s.file.Models[idx] = old
+		return err
+	}
+	s.rebuildIndexLocked()
+	return nil
+}
+
+// Delete 删除模型条目并持久化；不存在报错。
+//
+// 引用检查在 ModelFactory.DeleteModel 里做（角色绑定/model_ref/Bot 名册），
+// 本层只负责条目本身；直接调用本方法可能留下悬空绑定，业务入口不要绕过工厂。
+func (s *RegistryStore) Delete(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("模型 id 不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		s.file = &ModelsRegistryFile{}
+	}
+	idx := -1
+	for i, e := range s.file.Models {
+		if e.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("模型 id %q 不存在", id)
+	}
+	old := s.file.Models[idx]
+	s.file.Models = append(s.file.Models[:idx], s.file.Models[idx+1:]...)
+	if err := s.file.Validate(); err != nil {
+		s.file.Models = append(s.file.Models, old)
+		return fmt.Errorf("删除模型校验失败: %w", err)
+	}
+	if err := s.persistLocked(); err != nil {
+		s.file.Models = append(s.file.Models, old)
 		return err
 	}
 	s.rebuildIndexLocked()

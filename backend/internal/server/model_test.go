@@ -37,6 +37,8 @@ type modelManagerStub struct {
 	fallbackRole string
 	fallbackIDs  []string
 	fallbackErr  error
+	deleted      []string
+	deleteErr    error
 }
 
 func (m *modelManagerStub) ListModels(ctx context.Context) (*agent.ModelCatalog, error) {
@@ -56,6 +58,14 @@ func (m *modelManagerStub) AddModelEntry(entry types.ModelEntry) error {
 		return m.addErr
 	}
 	m.added = append(m.added, entry)
+	return nil
+}
+
+func (m *modelManagerStub) DeleteModelEntry(id string) error {
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	m.deleted = append(m.deleted, id)
 	return nil
 }
 
@@ -99,6 +109,7 @@ func newModelTestRouter(h *APIHandler) *gin.Engine {
 	r.POST("/api/models/switch", h.SwitchModelHandler)
 	r.POST("/api/models", h.AddModelHandler)
 	r.PUT("/api/models/:id", h.UpdateModelHandler)
+	r.DELETE("/api/models/:id", h.DeleteModelHandler)
 	r.POST("/api/models/apply-all", h.ApplyModelToAllHandler)
 	r.POST("/api/models/test", h.TestModelHandler)
 	r.POST("/api/models/fallback", h.SetRoleFallbackHandler)
@@ -408,5 +419,27 @@ func TestModelAPITestAndFallback(t *testing.T) {
 	rec = postJSON(t, r, "/api/models/fallback", `{"role":"meta","fallback":["a"]}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("fallback 上游错误应 400, got %d", rec.Code)
+	}
+}
+
+// TestModelAPIDelete 验证删除成功与“仍被引用”的 409（带 used_by）。
+func TestModelAPIDelete(t *testing.T) {
+	mgr := &modelManagerStub{}
+	api := NewAPIHandler(nil)
+	api.SetModelManager(mgr)
+	r := newModelTestRouter(api)
+
+	rec := doJSON(t, r, http.MethodDelete, "/api/models/unused")
+	if rec.Code != http.StatusOK || len(mgr.deleted) != 1 || mgr.deleted[0] != "unused" {
+		t.Fatalf("delete unused: code=%d body=%s deleted=%v", rec.Code, rec.Body.String(), mgr.deleted)
+	}
+
+	mgr.deleteErr = &model.ModelInUseError{ID: "glm-flash", Users: []string{"角色 meta（主模型）"}}
+	rec = doJSON(t, r, http.MethodDelete, "/api/models/glm-flash")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete in use: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "used_by") || !strings.Contains(rec.Body.String(), "角色 meta（主模型）") {
+		t.Fatalf("409 body missing used_by: %s", rec.Body.String())
 	}
 }

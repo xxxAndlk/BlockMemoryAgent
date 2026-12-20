@@ -1,13 +1,14 @@
 package server
 
 // 模型动态切换 API：GET /api/models（目录）+ POST /api/models/switch（切换）
-// + POST /api/models（新增条目）。逻辑全部委托 agent.ModelManager
+// + POST /api/models（新增条目）+ PUT/DELETE /api/models/:id。逻辑全部委托 agent.ModelManager
 // （ReactService → ModelFactory），本层只做 HTTP 编解码与超时控制；
 // TUI 不走此端点（进程内直调同一接口）。
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -88,7 +89,7 @@ func (h *APIHandler) SwitchModelHandler(c *gin.Context) {
 	})
 }
 
-// AddModelHandler 处理 POST /api/models — 新增模型条目（落 config/models.json）。
+// AddModelHandler 处理 POST /api/models — 新增模型条目（落数据库 model_entries）。
 // body {name?, provider, model, api_key, base_url, max_output_tokens?, description?,
 // selectable_roles?, thinking_levels?}；id 缺省由 model 名 slug 化生成，冲突时追加 -2/-3 后缀。
 func (h *APIHandler) AddModelHandler(c *gin.Context) {
@@ -192,6 +193,38 @@ func (h *APIHandler) UpdateModelHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, map[string]any{"status": "ok", "id": entry.ID})
+}
+
+// DeleteModelHandler 处理 DELETE /api/models/{id} — 删除模型条目（2026-12-20）。
+// 仍被角色主模型/备胎/Bot 独立模型/实例覆盖引用时返回 409 + used_by，
+// 页面据此提示“先切走再删”，而不是删出悬空引用。
+func (h *APIHandler) DeleteModelHandler(c *gin.Context) {
+	if h.modelMgr == nil {
+		c.String(http.StatusServiceUnavailable, "model manager not initialized")
+		return
+	}
+	id := strings.TrimSpace(c.Param("id"))
+	if id == "" {
+		c.String(http.StatusBadRequest, "model id is required")
+		return
+	}
+	if err := h.modelMgr.DeleteModelEntry(id); err != nil {
+		var inUse *model.ModelInUseError
+		switch {
+		case errors.As(err, &inUse):
+			c.JSON(http.StatusConflict, gin.H{
+				"message": err.Error(),
+				"error":   err.Error(),
+				"used_by": inUse.Users,
+			})
+		case errors.Is(err, model.ErrModelNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"message": err.Error(), "error": err.Error()})
+		default:
+			c.String(http.StatusInternalServerError, "%s", err.Error())
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "id": id})
 }
 
 // ApplyModelToAllHandler 处理 POST /api/models/apply-all — 一键把全部可切换角色

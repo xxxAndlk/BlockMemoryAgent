@@ -9,9 +9,10 @@
 // 4) Worker/Bot 自己的 model_id（它优先于角色绑定，最容易漏）
 // 放在同一屏里。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   addModel,
+  deleteModel,
   listModels,
   setRoleFallback,
   switchModel,
@@ -122,11 +123,17 @@ function fallbackOptions(roleId: string): ModelEntryView[] {
   const primary = roleDrafts[roleId]?.model_id || ''
   return modelsForRole(roleId).filter((m) => m.id !== primary)
 }
-function primaryRolesOf(modelId: string): string[] {
-  return roles.value.filter((r) => r.model_id === modelId).map((r) => r.role_id)
+function boundRolesOf(modelId: string): string[] {
+  return roles.value.filter((r) => r.bound && r.model_id === modelId).map((r) => r.role_id)
+}
+function followRolesOf(modelId: string): string[] {
+  return roles.value.filter((r) => !r.bound && r.model_id === modelId).map((r) => r.role_id)
 }
 function fallbackRolesOf(modelId: string): string[] {
   return roles.value.filter((r) => (r.fallback || []).includes(modelId)).map((r) => r.role_id)
+}
+function botUsersOf(modelId: string): string[] {
+  return bots.value.filter((b) => b.model_id === modelId).map((b) => b.name)
 }
 function fmtTokens(n?: number): string {
   if (!n) return '默认'
@@ -246,6 +253,26 @@ function openEditModel(m: ModelEntryView) {
   editingModel.value = m
   modelDialogVisible.value = true
 }
+async function onDeleteModel(m: ModelEntryView) {
+  try {
+    await ElMessageBox.confirm(
+      `确认删除模型 ${m.id}？删除后无法恢复。仍被角色或 Bot 引用时会被拒绝，并列出引用来源。`,
+      '删除模型',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await deleteModel(m.id)
+    delete testResults[m.id]
+    ElMessage.success(`已删除 ${m.id}`)
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
+
 async function onSaveModel(req: AddModelRequest) {
   modelSaving.value = true
   try {
@@ -280,6 +307,7 @@ onMounted(loadAll)
             <p class="text-xs text-ink-3 mt-1 leading-5">
               测连接 → 切角色主模型 → 配降级备胎。模型不可用时先看这里，不用改配置文件。
               Worker 自己的 <span class="font-mono">model_id</span> 优先于角色绑定，失效时到「Bot 模型」页改。
+              模型与绑定已存入数据库（PostgreSQL）；旧 <span class="font-mono">models.json</span> 只在升级后首次启动导入一次。
             </p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
@@ -339,9 +367,11 @@ onMounted(loadAll)
                     <div>输出 {{ fmtTokens(m.max_output_tokens) }}</div>
                   </div>
                   <div class="text-[11px] leading-5">
-                    <div v-if="primaryRolesOf(m.id).length" class="text-ink-2">主：{{ primaryRolesOf(m.id).join(', ') }}</div>
+                    <div v-if="boundRolesOf(m.id).length" class="text-ink-2">绑定：{{ boundRolesOf(m.id).join(', ') }}</div>
+                    <div v-if="followRolesOf(m.id).length" class="text-ink-3">跟随：{{ followRolesOf(m.id).join(', ') }}</div>
                     <div v-if="fallbackRolesOf(m.id).length" class="text-ink-3">备：{{ fallbackRolesOf(m.id).join(', ') }}</div>
-                    <div v-if="!primaryRolesOf(m.id).length && !fallbackRolesOf(m.id).length" class="text-ink-3">未绑定</div>
+                    <div v-if="botUsersOf(m.id).length" class="text-ink-3">Bot：{{ botUsersOf(m.id).join(', ') }}</div>
+                    <div v-if="!boundRolesOf(m.id).length && !followRolesOf(m.id).length && !fallbackRolesOf(m.id).length && !botUsersOf(m.id).length" class="text-ink-3">未绑定</div>
                   </div>
                   <div>
                     <el-tag v-if="testing[m.id]" size="small" type="info">测试中…</el-tag>
@@ -353,6 +383,7 @@ onMounted(loadAll)
                   <div class="flex items-center gap-1">
                     <el-button link type="primary" size="small" :loading="testing[m.id]" @click="runTest(m.id, 'domain')">测试</el-button>
                     <el-button link size="small" @click="openEditModel(m)">编辑</el-button>
+                    <el-button link type="danger" size="small" @click="onDeleteModel(m)">删除</el-button>
                   </div>
                 </div>
                 <div v-if="!models.length && !loading" class="py-10 text-center text-sm text-ink-3">

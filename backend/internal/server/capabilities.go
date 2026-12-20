@@ -67,7 +67,7 @@ func (h *APIHandler) capabilityLLM() CapabilityItem {
 	st, err := h.modelFactory.CurrentModelInfo("meta")
 	if err != nil {
 		return CapabilityItem{Name: "llm", OK: false, Detail: err.Error(),
-			Hint: "检查 config/models.json 的 api_key/base_url 与 roles.yaml 模型绑定，改后无需重启（下一轮生效）或在模型页切换模型"}
+			Hint: "到模型配置页检查 api_key/base_url、测试连接并切换角色/Bot 模型；配置已落数据库，改后无需重启（下一轮生效）"}
 	}
 	// 启动不做连通性探测（模型可在应用内切换），“可用”仅指配置可解析。
 	return CapabilityItem{Name: "llm", OK: true,
