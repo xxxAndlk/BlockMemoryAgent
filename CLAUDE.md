@@ -194,6 +194,24 @@ Agent 产出的图/视频/音频/HTML 原型可直接在对话栏渲染（效果
 - **媒体配置单点（2026-10-14）**：生图/生视频的模型/网关/key **唯一定义处 = 仓库根 `.env` 媒体段**（四通道模板：聚合网关=图+视频一个入口 / Google 官方=仅图像 / 方舟 / **MiniMax（通道 D，2026-10-23）**），改完运行 `bash docker/bma-plugin.sh media`（重写 daemon 配置 + 换 keeper）即生效，**无需重启后端**——桥在 env 未显式设置时向 daemon 探测默认模型（`providers.<槽>.model` 非空=选定通道；配置优先型渲染器真实模型恒从 daemon 配置来）。部署目录 `.env` 不参与媒体配置；daemon Web UI 只作查看/临时测（容器重建会被 `.env` 覆盖）。桥 env（OD_DEFAULT_MODEL/OD_VIDEO_*）为逃生舱，显式设置仍最优先。
 - **MiniMax 适配桥（通道 D，2026-10-23）**：daemon 无 MiniMax 视频渲染器、其原生 MiniMax 图像渲染器又把 host 钉死在国际站且与 TTS 抢同一 model 槽，故新增独立服务 `docker/minimax-media`（compose 服务 `minimax-media`，容器间地址 `http://minimax-media:8787`，宿主调试口 `127.0.0.1:8787/health`，零第三方依赖单文件 Node）：把 `/v1/image_generation`（base64）与 `/v1/video_generation`（task_id → query → files/retrieve）翻译成 **daemon 已在用的两种形状**——`custom-image` 的 OpenAI `/images/generations` 与 `grok` 线的 `/videos/generations` + 轮询，因此 **daemon 与 ui_design 桥零改动**，切换只在 `.env`。要点：Key 用请求头 Bearer（= `IMAGE_KEY`/`VIDEO_KEY`），`MINIMAX_API_KEY` 仅兜底；区域靠 `MINIMAX_BASE_URL`（国内站 `api.minimaxi.com` 默认）；视频模型 `MINIMAX_VIDEO_MODEL` 现配 `MiniMax-H3`（走 `/v2` 端点，2026-10-23 用 M Plan 订阅 Key 实测通过，官方文档那句「H3 需按量付费」并未拦住订阅 Key）；`MINIMAX_VIDEO_DURATION=4` 钉死下限省额度（**H3 最短 4s、H3-Max 5s，1~3s 不支持**）；H3 分辨率仅 768P/2K（480P 只有 H3-Max），且文生视频的 `ratio` 必填不能为 adaptive、图生视频恒 adaptive——适配桥按模型/场景自动纠正，别在 `.env` 里写不合法的组合；i2i 由 `subject_reference`（人物参考）承载，非通用重绘。v1 端点（`MiniMax-Hailuo-2.3`）仍是 6/10s，作为省钱备选。
 
+## 首页 / 花名册（2026-12-21，设计稿 G/I 屏）
+
+- **花名册 = Worker 运营视图**（不是联系人详情）：列表按状态（运行中/执行中/空闲/已停用）、
+  **项目数**（Bot 工单里不同 `project_key`，空回退 `work_dir`）和最近派活展示；右侧是
+  名册构成/领域分布/近 7 天派活。点行进 `/workers/chat?bot=`，行尾 `⋯` 编辑/复制/归档。
+  数据由 `/api/bots` + `/api/tickets`（limit 200）前端聚合，不新增表。
+- **首页 = 概览，不再是发任务入口**：四指标卡 + Token 趋势 + 最近活动 + 右栏会话/环境。
+  新建会话跳 `/router?new=1`，Router 读到后清空工作台并 `replace` 掉 query（刷新不会二次清空）。
+- **`GET /api/overview`**（`server/overview.go`）是首页数字的唯一口径：sessions 来自
+  `session_history`，tasks 来自 `tickets`，today/yesterday tokens 来自 `session_logs`
+  （**不要**再用只扫内存事件的 `/metrics/timeline` 做首页 Token），pass_rate =
+  `attempt_no<=1` 且 done / (done+failed)，token_trend 为 12 个小时桶（generate_series）。
+- **`config.dashboard.daily_token_budget`**（默认 5M，负数隐藏）只驱动首页预算条，
+  不参与熔断；真正预算仍是 `agent.team_token_budget`。新增 `PageHead.vue` 作为 G–V
+  页头统一组件（标题 22px / 副标题 / 右侧动作）。
+- 工单列表上限 200：花名册的项目数/近 7 天派活按已加载数据聚合；数据量变大后需要
+  后端汇总端点（当前 27 条，未触发）。
+
 ## 对话栏子 Agent 列表与运行中干预
 
 - **子 Agent 列表**：`kind=sub_agent_dispatch` 事件（后端 `handleLiveEvent`，单派发/批量逐项落事件）→ `Turn.subAgents` → `SubAgentList.vue`（一人一行：领域名 + 任务摘要 + 实时状态）。状态来自 `agents` 接口实例（每 3s 刷新），旧事件无领域名时按"任务 ↔ 实例 goal 最长公共前缀"匹配且要求唯一。**派发事件必须走 `sub_agent_dispatch` 分类**——未知 kind 会跌进思考链（`turns.ts` 陷阱）。

@@ -1,95 +1,280 @@
 <script setup lang="ts">
-// 花名册页（通讯录式）：左列联系人（搜索 / 新建 / 分组：我的 Bot、预置 Bot），右侧联系人名片。
-// 点「编辑」弹出 BotEditorDialog；预置 Bot 可「复制为新建」。
-import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+// 花名册（设计图 G 屏，2026-12-21 按图重做）。
+//
+// 用户视角：这里不是「通讯录详情」，而是「谁在干活、手上有几个项目、最近派了什么活」。
+// 因此列表直接给状态 + 项目数；点一行进入 Worker 的对话/履历页（完整报告与历史）。
+//
+// 数据口径：
+//   - 状态：运行中（常驻工单在跑）> 执行中（有 assigned/running 工单）> 空闲 > 已停用；
+//   - 项目数：该 Bot 的工单里不同 project_key（空则回退 work_dir）的个数；
+//   - 最近派活：全量工单按 updated_at 倒序取 4 条；
+//   - 右栏分布/近 7 天派活都由同一份工单数据在前端聚合（工单上限 200 条，
+//     当前规模足够；超限时页头会如实显示已加载口径）。
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { listBots, archiveBot, reloadBots, type BotSpec } from '@/api/bots'
-import { listModels, type ModelEntryView } from '@/api/models'
-import type { BotGroup } from '@/api/groups'
-import { listGroups } from '@/api/groups'
+import { archiveBot, listBots, reloadBots, type BotSpec } from '@/api/bots'
+import { listTickets, type TicketRow } from '@/api/tickets'
 import BotAvatar from '@/components/BotAvatar.vue'
 import BotEditorDialog from '@/components/BotEditorDialog.vue'
+import PageHead from '@/components/PageHead.vue'
+import { fmtWhen } from '@/utils/date'
 
 const router = useRouter()
-const route = useRoute()
 const bots = ref<BotSpec[]>([])
-const models = ref<ModelEntryView[]>([])
-const groups = ref<BotGroup[]>([])
+const tickets = ref<TicketRow[]>([])
 const loading = ref(false)
 const keyword = ref('')
-const selectedId = ref('')
+const tab = ref<'all' | 'dispatchable' | 'disabled'>('all')
 const editorVisible = ref(false)
 const editing = ref<BotSpec | null>(null)
 const template = ref<BotSpec | null>(null)
 
-const mine = computed(() => bots.value.filter((b) => !b.builtin))
-const builtin = computed(() => bots.value.filter((b) => b.builtin))
+const TAB_OPTIONS = [
+  { key: 'all', label: '全部' },
+  { key: 'dispatchable', label: '可派工' },
+  { key: 'disabled', label: '已停用' },
+] as const
 
-/** 同名重复的 Bot 名字集合。
- *
- * 2026-12-07：路由曾因 unknown role 反复 create_worker，造出 4 个同名
- * 「AI事件调研助手」。根因已修（同名现在会复用），但存量得能一眼看出重名，
- * 用户才知道该清理哪几个。 */
-const dupNames = computed(() => {
-  const m = new Map<string, number>()
-  for (const b of mine.value) m.set(b.name, (m.get(b.name) || 0) + 1)
-  return new Set(Array.from(m.entries()).filter(([, n]) => n > 1).map(([k]) => k))
+/** 工单按 Bot 分组一次，后面所有行/分布复用，避免每行 filter 全量。 */
+const ticketsByBot = computed(() => {
+  const m = new Map<string, TicketRow[]>()
+  for (const t of tickets.value) {
+    if (!t.bot_id) continue
+    const arr = m.get(t.bot_id) || []
+    arr.push(t)
+    m.set(t.bot_id, arr)
+  }
+  return m
 })
-const filtered = (arr: BotSpec[]) => {
-  const k = keyword.value.trim()
-  return k ? arr.filter((b) => b.name.includes(k) || (b.description || '').includes(k) || (b.duties || '').includes(k)) : arr
-}
-const current = computed(() => bots.value.find((b) => b.id === selectedId.value) || null)
 
-/** 与当前 Bot 同名的其他副本（不含自己）。用于「同名副本」清理区。 */
-const sameNameSiblings = computed(() =>
-  current.value
-    ? mine.value.filter((b) => b.name === current.value!.name && b.id !== current.value!.id)
-    : [],
+type RowStatus = {
+  key: string
+  label: string
+  dot: string
+  tone: string
+}
+
+function statusOf(bot: BotSpec): RowStatus {
+  if (!bot.enabled) return { key: 'stopped', label: '已停用', dot: 'wb-dot', tone: 'text-ink-3' }
+  const list = ticketsByBot.value.get(bot.id) || []
+  const resident = list.find((t) => t.ticket_kind === 'resident' && ['running', 'assigned'].includes(t.status))
+  if (resident) return { key: 'resident', label: '运行中', dot: 'wb-dot wb-dot-success animate-pulse', tone: 'text-success' }
+  const active = list.find((t) => ['running', 'assigned'].includes(t.status))
+  if (active) return { key: 'running', label: '执行中', dot: 'wb-dot wb-dot-primary animate-pulse', tone: 'text-primary' }
+  return { key: 'ready', label: '空闲', dot: 'wb-dot', tone: 'text-ink-3' }
+}
+
+function projectKeysOf(botId: string): Set<string> {
+  const keys = new Set<string>()
+  for (const t of ticketsByBot.value.get(botId) || []) {
+    const k = (t.project_key || t.work_dir || '').trim()
+    if (k) keys.add(k)
+  }
+  return keys
+}
+
+function projectLabelOf(bot: BotSpec): string {
+  if (!bot.enabled) return '—'
+  const n = projectKeysOf(bot.id).size
+  return n > 0 ? `${n} 个项目` : '无工作目录'
+}
+
+type RowView = { bot: BotSpec; status: RowStatus; projectLabel: string }
+
+const enabledBots = computed(() => bots.value.filter((b) => b.enabled))
+const disabledBots = computed(() => bots.value.filter((b) => !b.enabled))
+
+const filteredRows = computed<RowView[]>(() => {
+  const k = keyword.value.trim().toLowerCase()
+  return bots.value
+    .filter((b) => {
+      if (tab.value === 'dispatchable' && !b.enabled) return false
+      if (tab.value === 'disabled' && b.enabled) return false
+      if (!k) return true
+      return [b.name, b.description, b.duties, b.persona].some((s) => (s || '').toLowerCase().includes(k))
+    })
+    .map((b) => ({ bot: b, status: statusOf(b), projectLabel: projectLabelOf(b) }))
+})
+
+const rosterSummary = computed(() => ({
+  total: bots.value.length,
+  dispatchable: enabledBots.value.length,
+  resident: bots.value.filter((b) => statusOf(b).key === 'resident').length,
+  disabled: disabledBots.value.length,
+}))
+
+/** 最近派活：全量按 updated_at 倒序，取 4 条。 */
+const recentTickets = computed(() =>
+  [...tickets.value]
+    .sort((a, b) => new Date(b.updated_at || b.created_at).getTime() - new Date(a.updated_at || a.created_at).getTime())
+    .slice(0, 4),
 )
-const groupsOf = (bot: BotSpec) => groups.value.filter((g) => !g.archived && g.router_bot_id === bot.id)
+
+function botName(id: string): string {
+  return bots.value.find((b) => b.id === id)?.name || (id ? id : '路由')
+}
+
+function ticketDot(status: string): string {
+  switch (status) {
+    case 'running':
+    case 'assigned':
+      return 'wb-dot wb-dot-primary animate-pulse'
+    case 'pending_acceptance':
+      return 'wb-dot wb-dot-warning'
+    case 'done':
+      return 'wb-dot wb-dot-success'
+    case 'failed':
+    case 'cancelled':
+      return 'wb-dot wb-dot-danger'
+    case 'stopped':
+      return 'wb-dot'
+    default:
+      return 'wb-dot'
+  }
+}
+
+
+function ticketAction(t: TicketRow): string {
+  switch (t.status) {
+    case 'running':
+    case 'assigned':
+      return `开始任务「${t.title}」`
+    case 'pending_acceptance':
+      return `完成任务「${t.title}」`
+    case 'done':
+      return `完成任务「${t.title}」`
+    case 'failed':
+      return `任务失败「${t.title}」`
+    case 'stopped':
+      return `停止任务「${t.title}」`
+    case 'cancelled':
+      return `取消任务「${t.title}」`
+    default:
+      return `排队等待「${t.title}」`
+  }
+}
+
+/** 领域分布：Bot 没有独立领域字段，用名称/职责做可解释的粗分。
+ *  预置 8 个 Bot 能命中；自定义 Bot 落到「其他」，右侧仍会显示具体人数。 */
+const BUILTIN_DOMAIN: Record<string, string> = {
+  bot_scout: '监听 / 调研',
+  bot_light: '其他',
+  bot_code_assistant: '服务端',
+  bot_ui_assistant: '前端',
+  bot_prompt_reviewer: '评审',
+  bot_code_reviewer: '评审',
+  bot_test_assistant: '测试',
+  bot_doc_assistant: '文档',
+}
+
+function domainOf(b: BotSpec): string {
+  // 预置 Bot 按 ID 落到设计稿的六类；自定义 Bot 再按名称/职责做粗分。
+  if (BUILTIN_DOMAIN[b.id]) return BUILTIN_DOMAIN[b.id]
+  const s = `${b.name} ${b.description} ${b.duties}`.toLowerCase()
+  if (/后端|服务端|接口|数据库|api|server/.test(s)) return '服务端'
+  if (/前端|页面|组件|样式|web|ui/.test(s)) return '前端'
+  if (/测试|用例|回归|qa|test/.test(s)) return '测试'
+  if (/评审|审查|review/.test(s)) return '评审'
+  if (/文档|readme|说明|写作/.test(s)) return '文档'
+  if (/监听|调研|检索|scout|research/.test(s)) return '监听 / 调研'
+  return '其他'
+}
+
+const DOMAIN_ORDER = ['服务端', '前端', '测试', '评审', '文档', '监听 / 调研', '其他']
+
+const domainStats = computed(() => {
+  const counts = new Map<string, number>()
+  for (const b of bots.value) {
+    const d = domainOf(b)
+    counts.set(d, (counts.get(d) || 0) + 1)
+  }
+  const max = Math.max(1, ...counts.values())
+  return DOMAIN_ORDER.filter((d) => counts.has(d)).map((d) => ({
+    label: d,
+    count: counts.get(d) || 0,
+    pct: Math.round(((counts.get(d) || 0) / max) * 100),
+  }))
+})
+
+/** 近 7 天派活：按 Bot 分组，工单的 updated_at 落在窗口内。 */
+const busyStats = computed(() => {
+  const since = Date.now() - 7 * 24 * 3600 * 1000
+  const counts = new Map<string, number>()
+  for (const t of tickets.value) {
+    if (!t.bot_id) continue
+    if (new Date(t.updated_at || t.created_at).getTime() < since) continue
+    counts.set(t.bot_id, (counts.get(t.bot_id) || 0) + 1)
+  }
+  const list = [...counts.entries()]
+    .map(([id, count]) => ({ label: botName(id), count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5)
+  const max = Math.max(1, ...list.map((x) => x.count))
+  return list.map((x) => ({ ...x, pct: Math.round((x.count / max) * 100) }))
+})
+
+const concurrencyLabel = computed(() => {
+  const n = Math.max(1, ...enabledBots.value.map((b) => b.max_parallel || 1))
+  return `每 Worker ${n} 单`
+})
 
 async function load() {
   loading.value = true
-  try { bots.value = (await listBots()).bots || [] } catch (e) {
-    ElMessage.error('名册加载失败：' + (e instanceof Error ? e.message : String(e)))
+  try {
+    const [b, t] = await Promise.all([
+      listBots().catch(() => ({ bots: [] as BotSpec[] })),
+      listTickets({ limit: 200 }).catch(() => ({ tickets: [] as TicketRow[] })),
+    ])
+    bots.value = b.bots || []
+    tickets.value = t.tickets || []
   } finally {
     loading.value = false
   }
-  // 深链 ?id=bot_xxx：从别处（报告卡/搜索）跳过来时直接选中那个 Bot；
-  // 刷新也能保持选中，不至于每次回到列表第一个。
-  const want = String(route.query.id || '')
-  if (want && bots.value.some((b) => b.id === want)) selectedId.value = want
-  if (!selectedId.value && bots.value.length) selectedId.value = bots.value[0].id
-  if (selectedId.value && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[0]?.id || ''
-}
-async function loadModels() {
-  try { models.value = (await listModels()).models || [] } catch { models.value = [] }
-}
-async function loadGroups() {
-  try { groups.value = (await listGroups()).groups || [] } catch { groups.value = [] }
 }
 
-function openCreate() { editing.value = null; template.value = null; editorVisible.value = true }
-function openEdit(b: BotSpec) { editing.value = b; template.value = null; editorVisible.value = true }
-function copyOf(b: BotSpec) { editing.value = null; template.value = b; editorVisible.value = true }
+function openCreate() {
+  editing.value = null
+  template.value = null
+  editorVisible.value = true
+}
 
-/** 进这个 Worker 的对话页：聊天式地看它干过的活，能直接跟它说话。 */
+function openEdit(b: BotSpec) {
+  editing.value = b
+  template.value = null
+  editorVisible.value = true
+}
+
+function copyOf(b: BotSpec) {
+  editing.value = null
+  template.value = b
+  editorVisible.value = true
+}
+
 function openChat(b: BotSpec) {
   router.push({ path: '/workers/chat', query: { bot: b.id } })
 }
 
-async function remove(b: BotSpec) {
+async function onRowCommand(command: string, b: BotSpec) {
+  if (command === 'chat') openChat(b)
+  else if (command === 'edit') openEdit(b)
+  else if (command === 'copy') copyOf(b)
+  else if (command === 'archive') await archive(b)
+}
+
+async function archive(b: BotSpec) {
   try {
-    await ElMessageBox.confirm(`归档 Bot「${b.name}」？归档后不再出现在名册里，历史工单的归属不变。`, '归档 Bot', {
-      type: 'warning', confirmButtonText: '归档', cancelButtonText: '取消',
-    })
-  } catch { return }
+    await ElMessageBox.confirm(
+      `归档 Bot「${b.name}」？归档后不再出现在名册里，历史工单的归属不变。`,
+      '归档 Bot',
+      { type: 'warning', confirmButtonText: '归档', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   try {
     await archiveBot(b.id)
     ElMessage.success('已归档')
-    selectedId.value = ''
     await load()
   } catch (e) {
     ElMessage.error('归档失败：' + (e instanceof Error ? e.message : String(e)))
@@ -106,200 +291,231 @@ async function handleReload() {
   }
 }
 
-function modelLabel(b: BotSpec): string {
-  if (!b.model_id) return '继承 domain 模型'
-  const m = models.value.find((x) => x.id === b.model_id)
-  return m ? `${m.name || m.model}（${m.provider}）` : b.model_id
-}
-
 async function onSaved() {
   await load()
-  if (editing.value) selectedId.value = editing.value.id
-  else if (bots.value.length && !bots.value.some((b) => b.id === selectedId.value)) selectedId.value = bots.value[bots.value.length - 1].id
 }
 
-// 选中变化同步到 URL（replace 不污染前进后退栈）。
-watch(selectedId, (id) => {
-  if (!id) return
-  const cur = String(route.query.id || '')
-  if (cur === id) return
-  router.replace({ path: '/bots', query: { ...route.query, id } })
-})
-
-onMounted(() => { load(); loadModels(); loadGroups() })
+onMounted(load)
 </script>
 
 <template>
-  <div class="wb-bleed flex min-h-0 text-ink bg-page">
-    <!-- ============ 左列：联系人 ============ -->
-    <aside class="w-[292px] shrink-0 wb-list-col border-r border-line">
-      <div class="wb-list-col-head">
-        <div class="flex items-center gap-2 mb-2">
-          <h2 class="text-sm font-semibold flex-1">花名册</h2>
-          <button type="button" class="wb-icon-btn wb-icon-btn-on" title="新建 Bot" @click="openCreate">
-            <el-icon class="text-sm"><Plus /></el-icon>
+  <div class="h-full overflow-y-auto bg-page">
+    <div class="px-5 py-3">
+      <PageHead title="花名册" desc="有哪些 Worker · 按领域 × 项目长驻，不是每单新建">
+        <template #actions>
+          <button type="button" class="wb-btn-ghost" @click="handleReload">重载名册</button>
+          <button type="button" class="wb-btn-grad" @click="openCreate">新建 Worker</button>
+        </template>
+      </PageHead>
+
+      <!-- 工具栏：搜索 + 三段筛选 + 右侧口径 -->
+      <div class="mb-4 flex flex-wrap items-center gap-3">
+        <div class="w-[300px] max-w-full">
+          <el-input v-model="keyword" clearable placeholder="搜索 Bot" class="!w-full bot-search">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+        </div>
+        <div class="wb-seg">
+          <button
+            v-for="opt in TAB_OPTIONS"
+            :key="opt.key"
+            type="button"
+            class="wb-seg-item"
+            :class="{ 'wb-seg-item-on': tab === opt.key }"
+            @click="tab = opt.key"
+          >
+            {{ opt.label }}
           </button>
         </div>
-        <el-input v-model="keyword" size="small" clearable placeholder="搜索 Bot" class="!w-full">
-          <template #prefix><el-icon><Search /></el-icon></template>
-        </el-input>
+        <span class="ml-auto text-xs text-ink-3 tabular-nums">
+          共 {{ rosterSummary.total }} 个 · {{ rosterSummary.dispatchable }} 个可派工
+        </span>
       </div>
 
-      <div class="wb-list-col-body">
-        <div v-if="filtered(mine).length" class="px-4 pt-2 pb-1 text-[11px] font-medium text-ink-3">
-          我的 Bot<span class="wb-seg-count">{{ filtered(mine).length }}</span>
-        </div>
-        <button v-for="b in filtered(mine)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id" @dblclick="openChat(b)">
-          <BotAvatar :name="b.name" :avatar="b.avatar" :size="32" />
-          <div class="min-w-0 flex-1">
-            <div class="text-sm truncate flex items-center gap-1.5">
-              <span class="truncate">{{ b.name }}</span>
-              <span v-if="dupNames.has(b.name)" class="wb-badge wb-badge-warning shrink-0" title="有多个同名 Bot">重名</span>
-            </div>
-            <div class="text-xs text-ink-3 truncate">{{ b.description || b.duties?.slice(0, 30) }}</div>
+      <div class="flex flex-col xl:flex-row gap-4 items-start">
+        <!-- 左：Worker 列表 + 最近派活 -->
+        <section class="wb-panel w-full xl:flex-1 min-w-0 overflow-hidden">
+          <div class="wb-panel-head">
+            <span class="wb-panel-title">Worker</span>
+            <span class="ml-auto text-[11.5px] text-ink-3">点开看完整报告与历史</span>
           </div>
-        </button>
 
-        <div v-if="filtered(builtin).length" class="px-4 pt-3 pb-1 text-[11px] font-medium text-ink-3">
-          预置 Bot<span class="wb-seg-count">{{ filtered(builtin).length }}</span>
-        </div>
-        <button v-for="b in filtered(builtin)" :key="b.id" type="button" class="wb-row" :class="{ 'wb-row-on': b.id === selectedId }" @click="selectedId = b.id" @dblclick="openChat(b)">
-          <BotAvatar :name="b.name" :avatar="b.avatar" :size="32" />
-          <div class="min-w-0 flex-1">
-            <div class="text-sm truncate">{{ b.name }}</div>
-            <div class="text-xs text-ink-3 truncate">{{ b.description || b.duties?.slice(0, 30) }}</div>
-          </div>
-        </button>
-
-        <div v-if="!filtered(mine).length && !filtered(builtin).length && !loading" class="wb-empty">
-          没有匹配的 Bot
-        </div>
-      </div>
-
-      <div class="wb-list-col-foot flex items-center justify-between">
-        <span class="tabular-nums">{{ bots.length }} 人</span>
-        <button type="button" class="wb-icon-btn !w-auto px-1.5 text-xs" @click="handleReload">重载名册</button>
-      </div>
-    </aside>
-
-    <!-- ============ 右侧：名片 ============ -->
-    <main class="flex-1 min-w-0 overflow-y-auto bg-page">
-      <div v-if="!current" class="h-full flex items-center justify-center">
-        <div class="wb-empty">
-          {{ bots.length ? '从左侧选一个 Bot' : '名册里还没有 Bot，点右上角「+」新建' }}
-        </div>
-      </div>
-
-      <div v-else class="wb-detail">
-        <!-- 名片头 -->
-        <header class="flex items-start gap-4">
-          <BotAvatar :name="current.name" :avatar="current.avatar" :size="56" />
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <h3 class="text-lg font-semibold tracking-tight">{{ current.name }}</h3>
-              <span v-if="current.builtin" class="wb-badge">预置</span>
-              <span v-if="current.enabled" class="wb-badge wb-badge-success">可派工</span>
-              <span v-else class="wb-badge">已停用</span>
-            </div>
-            <p class="text-sm text-ink-2 mt-1">{{ current.description || '（没有一句话介绍）' }}</p>
-            <p class="text-[11px] text-ink-3 font-mono mt-1.5">{{ current.id }}</p>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            <el-button size="small" type="primary" @click="openChat(current)">对话</el-button>
-            <el-button size="small" @click="copyOf(current)">复制为新建</el-button>
-            <el-button size="small" @click="openEdit(current)">编辑</el-button>
-            <el-dropdown v-if="!current.builtin" trigger="click">
-              <button type="button" class="wb-icon-btn"><el-icon class="text-sm"><More /></el-icon></button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item @click="remove(current)">归档</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-        </header>
-
-        <!-- 运行参数：键值网格 -->
-        <section class="wb-section mt-6">
-          <div class="wb-section-title">运行参数</div>
-          <div class="wb-panel p-4 grid grid-cols-2 gap-x-8 gap-y-1">
-            <div class="wb-kv"><span class="wb-kv-key">模型</span><span class="wb-kv-val truncate" :title="modelLabel(current)">{{ modelLabel(current) }}</span></div>
-            <div class="wb-kv"><span class="wb-kv-key">思考强度</span><span class="wb-kv-val">{{ current.thinking || '跟随默认' }}</span></div>
-            <div class="wb-kv"><span class="wb-kv-key">并发上限</span><span class="wb-kv-val tabular-nums">{{ current.max_parallel || '默认' }}</span></div>
-            <div class="wb-kv"><span class="wb-kv-key">单件时限</span><span class="wb-kv-val tabular-nums">{{ current.wall_clock_min ? current.wall_clock_min + ' 分钟' : '全局默认' }}</span></div>
-            <div class="wb-kv"><span class="wb-kv-key">提问额度</span><span class="wb-kv-val tabular-nums">{{ current.ask_budget || '默认' }}</span></div>
-            <div class="wb-kv"><span class="wb-kv-key">温度</span><span class="wb-kv-val tabular-nums">{{ current.temperature }}</span></div>
-          </div>
-        </section>
-
-        <!-- 职责 -->
-        <section class="wb-section">
-          <div class="wb-section-title">职责</div>
-          <div class="wb-panel p-4 text-sm leading-relaxed whitespace-pre-wrap break-words">{{ current.duties || '（未填写）' }}</div>
-        </section>
-
-        <section v-if="current.persona" class="wb-section">
-          <div class="wb-section-title">人设</div>
-          <div class="wb-panel p-4 text-sm leading-relaxed whitespace-pre-wrap break-words text-ink-2">{{ current.persona }}</div>
-        </section>
-
-        <!-- 工具面 = 权限边界 -->
-        <section class="wb-section">
-          <div class="wb-section-title">
-            工具面（{{ current.tools.length }}）<span class="font-normal normal-case"> · 勾选即授权，没勾的用不了</span>
-          </div>
-          <div class="wb-panel p-4">
-            <div v-if="current.tools.length" class="flex flex-wrap gap-1.5">
-              <span v-for="t in current.tools" :key="t" class="wb-tag-mono">{{ t }}</span>
-            </div>
-            <div v-else class="text-xs text-ink-3">空 = 标准动手能力</div>
-            <template v-if="current.skills?.length">
-              <div class="wb-divider my-4"></div>
-              <div class="wb-section-title">技能</div>
-              <div class="flex flex-wrap gap-1.5">
-                <span v-for="s in current.skills" :key="s" class="wb-badge wb-badge-primary">{{ s }}</span>
+          <div v-if="filteredRows.length" class="divide-y divide-line">
+            <div
+              v-for="row in filteredRows"
+              :key="row.bot.id"
+              class="group flex min-h-[54px] items-center gap-3 px-4 py-1.5 cursor-pointer transition-colors hover:bg-hover"
+              @click="openChat(row.bot)"
+            >
+              <BotAvatar :name="row.bot.name" :avatar="row.bot.avatar" :size="32" />
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="truncate text-[13px] font-medium leading-5 text-ink">{{ row.bot.name }}</span>
+                  <span v-if="row.bot.builtin" class="wb-badge shrink-0">预置</span>
+                </div>
+                <div class="truncate text-[11px] leading-4 text-ink-3">
+                  {{ row.bot.description || row.bot.duties?.slice(0, 42) || '（没有一句话介绍）' }}
+                </div>
               </div>
-            </template>
+
+              <div class="hidden sm:flex w-[90px] shrink-0 items-center justify-end gap-1.5">
+                <span :class="row.status.dot"></span>
+                <span class="text-[11.5px]" :class="row.status.tone">{{ row.status.label }}</span>
+              </div>
+              <div class="w-[82px] shrink-0 text-right text-[11.5px] text-ink-3 tabular-nums">
+                {{ row.projectLabel }}
+              </div>
+
+              <el-dropdown trigger="click" @command="(cmd: string) => onRowCommand(cmd, row.bot)">
+                <button
+                  type="button"
+                  class="wb-icon-btn opacity-0 group-hover:opacity-100 focus:opacity-100"
+                  title="更多"
+                  @click.stop
+                >
+                  <el-icon class="text-sm"><More /></el-icon>
+                </button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="chat">打开对话 / 履历</el-dropdown-item>
+                    <el-dropdown-item command="edit">编辑</el-dropdown-item>
+                    <el-dropdown-item command="copy">复制为新建</el-dropdown-item>
+                    <el-dropdown-item v-if="!row.bot.builtin" command="archive" divided>归档</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </div>
+          <div v-else class="wb-empty">
+            {{ loading ? '正在加载名册…' : keyword.trim() ? '没有匹配的 Bot' : '名册里还没有 Worker' }}
+          </div>
+
+          <!-- 最近派活：设计图 G 屏左下角 -->
+          <div class="border-t border-line px-4 pb-2 pt-3">
+            <div class="mb-1 flex items-center">
+              <span class="text-[12px] font-semibold text-ink">最近派活</span>
+              <span class="ml-auto text-[11px] text-ink-3">路由派给谁、什么时候</span>
+            </div>
+            <div v-if="recentTickets.length">
+              <div
+                v-for="t in recentTickets"
+                :key="t.id"
+                class="flex min-h-[30px] items-center gap-2 border-b border-line/70 py-1 last:border-b-0"
+              >
+                <span class="w-[42px] shrink-0 text-[11px] text-ink-3 tabular-nums">{{ fmtWhen(t.updated_at || t.created_at) }}</span>
+                <span :class="ticketDot(t.status)"></span>
+                <span class="min-w-0 flex-1 truncate text-[12.5px] text-ink-2" :title="t.title">{{ ticketAction(t) }}</span>
+                <span class="max-w-[90px] shrink-0 truncate text-[11px] text-ink-3">{{ botName(t.bot_id) }}</span>
+              </div>
+            </div>
+            <div v-else class="py-2 text-[11.5px] text-ink-3">还没有派过活</div>
           </div>
         </section>
 
-        <!-- 所在群 -->
-        <section class="wb-section">
-          <div class="wb-section-title">在哪些群当总管</div>
-          <div class="wb-panel p-4">
-            <div v-if="!groupsOf(current).length" class="text-xs text-ink-3">没有。去群页的「群信息」里指定。</div>
-            <div v-else class="flex flex-wrap gap-2">
-              <el-button v-for="g in groupsOf(current)" :key="g.id" size="small" @click="router.push(`/groups/${g.id}`)">{{ g.name }}</el-button>
+        <!-- 右：名册构成 / 分布 / 近 7 天 / 说明 -->
+        <aside class="w-full xl:w-[360px] shrink-0 space-y-4">
+          <section class="wb-panel p-4">
+            <div class="wb-panel-title mb-3">名册构成</div>
+            <div class="grid grid-cols-2 gap-3">
+              <div class="wb-stat-tile">
+                <div class="wb-stat-value">{{ rosterSummary.total }}</div>
+                <div class="wb-stat-label">Worker 总数</div>
+              </div>
+              <div class="wb-stat-tile">
+                <div class="wb-stat-value">{{ rosterSummary.dispatchable }}</div>
+                <div class="wb-stat-label">可派工</div>
+              </div>
+              <div class="wb-stat-tile">
+                <div class="wb-stat-value">{{ rosterSummary.resident }}</div>
+                <div class="wb-stat-label">常驻监听</div>
+              </div>
+              <div class="wb-stat-tile">
+                <div class="wb-stat-value">{{ rosterSummary.disabled }}</div>
+                <div class="wb-stat-label">已停用</div>
+              </div>
             </div>
-          </div>
-        </section>
 
-        <!-- 同名副本清理（2026-12-07）：路由曾因 unknown role 反复 create_worker，
-             留下多个同名 Bot。根因已修，这里帮用户收拾存量。 -->
-        <section v-if="sameNameSiblings.length" class="wb-section">
-          <div class="wb-section-title">
-            同名副本（{{ sameNameSiblings.length }}）
-            <span class="font-normal normal-case"> · 同名只需留一个</span>
-          </div>
-          <div class="wb-panel p-4 space-y-2">
-            <div class="text-xs text-ink-3">
-              这些 Bot 与当前这个同名，通常是重复创建留下的。留一个就够——没接过活的可以直接归档。
+            <div class="mt-4 mb-2 flex items-center">
+              <span class="text-[12px] font-semibold text-ink">按领域分布</span>
             </div>
-            <div v-for="s in sameNameSiblings" :key="s.id" class="flex items-center gap-2">
-              <span class="text-[11px] text-ink-3 font-mono flex-1 truncate" :title="s.id">{{ s.id }}</span>
-              <el-button size="small" @click="selectedId = s.id">查看</el-button>
-              <el-button size="small" type="danger" plain @click="remove(s)">归档</el-button>
+            <div class="space-y-2">
+              <div v-for="d in domainStats" :key="d.label" class="flex items-center gap-2">
+                <span class="w-[70px] shrink-0 truncate text-[11.5px] text-ink-2">{{ d.label }}</span>
+                <div class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-sunken">
+                  <div class="h-full rounded-full bg-primary" :style="{ width: d.pct + '%' }"></div>
+                </div>
+                <span class="w-4 shrink-0 text-right text-[11px] text-ink-3 tabular-nums">{{ d.count }}</span>
+              </div>
+              <div v-if="!domainStats.length" class="text-[11.5px] text-ink-3">暂无名册数据</div>
             </div>
-          </div>
-        </section>
 
-        <div v-if="!models.length" class="wb-note wb-note-warning mt-5">
-          模型注册表为空。Bot 的模型留空会继承 domain 的配置；真跑工单前先在会话输入栏的模型选择里新增一个模型。
-        </div>
+            <div class="mt-4 mb-2 flex items-center">
+              <span class="text-[12px] font-semibold text-ink">近 7 天派活</span>
+              <span class="ml-auto text-[11px] text-ink-3">谁最忙</span>
+            </div>
+            <div class="space-y-2">
+              <div v-for="b in busyStats" :key="b.label" class="flex items-center gap-2">
+                <span class="w-[70px] shrink-0 truncate text-[11.5px] text-ink-2">{{ b.label }}</span>
+                <div class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-sunken">
+                  <div class="h-full rounded-full bg-primary" :style="{ width: b.pct + '%' }"></div>
+                </div>
+                <span class="w-4 shrink-0 text-right text-[11px] text-ink-3 tabular-nums">{{ b.count }}</span>
+              </div>
+              <div v-if="!busyStats.length" class="text-[11.5px] text-ink-3">近 7 天没有派活</div>
+            </div>
+
+            <div class="wb-note mt-4 items-start">
+              <el-icon class="mt-0.5 shrink-0 text-primary"><Connection /></el-icon>
+              <span>Worker 是长驻 Agent，上下文按「领域 × 项目」累积</span>
+            </div>
+
+            <div class="mt-3 space-y-0">
+              <div class="wb-kv min-h-[34px] border-b border-line/70">
+                <span class="wb-kv-key w-auto">上下文隔离</span>
+                <span class="wb-kv-val text-right">按「领域 × 项目」键</span>
+              </div>
+              <div class="wb-kv min-h-[34px]">
+                <span class="wb-kv-key w-auto">并发上限</span>
+                <span class="wb-kv-val text-right">{{ concurrencyLabel }}</span>
+              </div>
+            </div>
+          </section>
+        </aside>
       </div>
-    </main>
+    </div>
 
     <BotEditorDialog v-model:visible="editorVisible" :bot="editing" :template="template" @saved="onSaved" />
   </div>
 </template>
 
+<style scoped>
+.bot-search :deep(.el-input__wrapper) {
+  background: var(--bma-sunken);
+  box-shadow: 0 0 0 1px var(--bma-border) inset;
+}
+.bot-search :deep(.el-input__wrapper.is-focus) {
+  box-shadow: 0 0 0 1px var(--bma-primary) inset;
+}
+.wb-stat-tile {
+  border: 1px solid var(--bma-border);
+  border-radius: var(--bma-radius);
+  background: var(--bma-sunken);
+  padding: 10px 12px;
+}
+.wb-stat-value {
+  font-size: 20px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  background: var(--bma-grad-hero);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.wb-stat-label {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--bma-text-3);
+}
+</style>

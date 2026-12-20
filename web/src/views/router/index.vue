@@ -15,7 +15,7 @@
 // 为什么不是"实时全量对话"：那是 /session 的职责（含思考链/工具调用/监控）。
 // 路由页只留两端——路由是工作台，不是日志。
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { createSession, streamSession, sendMessage, getSession, listSessions } from '@/api/session'
 import { listSessionEvents, type StoredSessionEvent } from '@/api/history'
@@ -25,6 +25,7 @@ import { useRouterTurns } from '@/composables/useRouterTurns'
 import RouterTurn from './RouterTurn.vue'
 
 const router = useRouter()
+const route = useRoute()
 const { recentTurns } = useRouterTurns()
 
 const text = ref('')
@@ -400,6 +401,14 @@ async function restoreSession(sessionId: string): Promise<boolean> {
 onMounted(async () => {
   await nextTick()
   inputRef.value?.focus()
+
+  // 首页「新建会话」带 ?new=1 进来：显式清空当前工作台，回到空白输入态。
+  // 只认一次（replace 掉 query），否则刷新页面会再次清掉刚恢复的会话。
+  if (String(route.query.new || '') === '1') {
+    startNew()
+    void router.replace({ path: '/router' })
+    return
+  }
 
   let saved = ''
   try { saved = localStorage.getItem(ACTIVE_KEY) || '' } catch { /* 隐私模式 */ }

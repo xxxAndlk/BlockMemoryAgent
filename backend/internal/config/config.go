@@ -30,6 +30,17 @@ type Config struct {
 	Workflow    WorkflowConfig    `yaml:"workflow"`     // 工作流量产流水线（2026-10-16）
 	Flow        FlowConfig        `yaml:"flow"`         // 可视化编排（扣子/Dify 式节点图，2026-10-18）
 	Goal        GoalConfig        `yaml:"goal"`         // 会话指令模式：goal 目标 / loop 循环（2026-10-18）
+	Dashboard   DashboardConfig   `yaml:"dashboard"`    // 首页概览展示参数（2026-12-21，设计图 I 屏）
+}
+
+// DashboardConfig 首页概览的展示参数。
+//
+// 注意：DailyTokenBudget **只用于首页「今日预算」进度条的参考值**，不参与任何
+// 强制熔断——真正的会话级预算在 agent.team_token_budget。把它放在这里是为了
+// 让「首页显示多少预算」可配置，而不是在前端写死一个 5M 的假数字。
+type DashboardConfig struct {
+	// DailyTokenBudget 今日 Token 预算（token）；0=默认 5,000,000，负数=不显示预算条。
+	DailyTokenBudget int64 `yaml:"daily_token_budget"`
 }
 
 // BlockMemoryConfig 块记忆库（global_knowledge type=block_memory）治理配置。
@@ -404,17 +415,17 @@ type AgentConfig struct {
 	// 空 = 回落 <BMA_HOME>/workers（**不回落进程 cwd** —— 专用区必须在安装目录下，
 	// 否则换台机器/换个启动目录就写飞了）。bootstrap 启动时 MkdirAll，见
 	// resolveWorkersRoot。
-	WorkersRoot                string `yaml:"workers_root"`
+	WorkersRoot string `yaml:"workers_root"`
 	// WorkerHotResident 工单 Worker 走热驻槽（S3，2026-12-06）：true = 同一
 	// (bot_id, project_key) 复用同一实例、上下文跨任务累积；false = 一单一隔离（默认）。
 	// 依赖 domain_hot_resident_enabled 同时为 true（热驻池本身要先建起来）。
-	WorkerHotResident          bool   `yaml:"worker_hot_resident"`
-	ContextWindow              int    `yaml:"context_window"`                 // Agent 上下文窗口（token 数），用于 Watchdog / 装配预算
-	ReadFileMaxChars           int    `yaml:"read_file_max_chars"`            // ReadFile / SearchInFiles 输出截断字符数
-	RunCommandMaxOutput        int    `yaml:"run_command_max_output"`         // RunCommand 输出截断字符数
-	RunCommandTimeoutSec       int    `yaml:"run_command_timeout_sec"`        // RunCommand 最大允许超时（秒）
-	ToolExecMaxBytes           int    `yaml:"tool_exec_max_bytes"`            // Execute 入参 JSON 摘要截断字节数
-	SearchBlockMemoryMaxTokens int    `yaml:"search_block_memory_max_tokens"` // 块记忆检索摘要 token 上限
+	WorkerHotResident          bool `yaml:"worker_hot_resident"`
+	ContextWindow              int  `yaml:"context_window"`                 // Agent 上下文窗口（token 数），用于 Watchdog / 装配预算
+	ReadFileMaxChars           int  `yaml:"read_file_max_chars"`            // ReadFile / SearchInFiles 输出截断字符数
+	RunCommandMaxOutput        int  `yaml:"run_command_max_output"`         // RunCommand 输出截断字符数
+	RunCommandTimeoutSec       int  `yaml:"run_command_timeout_sec"`        // RunCommand 最大允许超时（秒）
+	ToolExecMaxBytes           int  `yaml:"tool_exec_max_bytes"`            // Execute 入参 JSON 摘要截断字节数
+	SearchBlockMemoryMaxTokens int  `yaml:"search_block_memory_max_tokens"` // 块记忆检索摘要 token 上限
 	// DispatchRetryCount 叶子助手 kind=error 失败的自动重派次数（TODO #23，最小一档）。
 	// 默认 1：失败自动重跑一次（同任务同前缀）；domain/timeout/killed/loop_guard 不自动重试。
 	// 与 LLM 调用层重试（retry_count）正交：那层重试模型调用本身，这层重跑整个子 Agent。
@@ -707,7 +718,15 @@ func (c *Config) applyDefaults() error {
 	c.applyWorkflowDefaults()
 	c.applyFlowDefaults()
 	c.applyGoalDefaults()
+	c.applyDashboardDefaults()
 	return nil
+}
+
+// applyDashboardDefaults 首页预算条默认 5M；负数显式关闭（前端隐藏预算条）。
+func (c *Config) applyDashboardDefaults() {
+	if c.Dashboard.DailyTokenBudget == 0 {
+		c.Dashboard.DailyTokenBudget = 5_000_000
+	}
 }
 
 // WorkflowConfig 工作流量产流水线配置（2026-10-16，开发文档 §10）。

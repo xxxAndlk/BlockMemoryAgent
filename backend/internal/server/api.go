@@ -105,6 +105,9 @@ type APIHandler struct {
 	// defaultWorkDir 进程默认工作目录（bootstrap 注入）：work_dir 参数为空时
 	// tester-config 等工作目录级配置的回落目录（与 ReactService.workDir 同源）。
 	defaultWorkDir string
+	// dailyTokenBudget 首页「今日预算」进度条的参考上限（bootstrap 注入；<=0 隐藏）。
+	// 只做展示，不参与强制熔断——强制预算仍是 agent.team_token_budget。
+	dailyTokenBudget int64
 	// acceptanceCtl 验收控制面（2026-11-24 WP0）：tester-config 保存 off 时立即
 	// 取消该工作目录内活跃验收并阻止新派发；未注入时只写文件（旧行为）。
 	acceptanceCtl *acceptctl.Controller
@@ -178,6 +181,11 @@ func (h *APIHandler) SetModelFactory(mf *model.ModelFactory) {
 // SetDefaultWorkDir 注入进程默认工作目录（work_dir 参数为空时的回落目录）。
 func (h *APIHandler) SetDefaultWorkDir(dir string) {
 	h.defaultWorkDir = dir
+}
+
+// SetDailyTokenBudget 注入首页今日 Token 预算参考值（<=0 表示不展示预算条）。
+func (h *APIHandler) SetDailyTokenBudget(n int64) {
+	h.dailyTokenBudget = n
 }
 
 // SetAcceptanceControl 注入验收控制面（2026-11-24 WP0）：tester-config 保存 mode=off

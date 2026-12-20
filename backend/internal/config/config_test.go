@@ -252,3 +252,22 @@ func TestContextManifestModeDefaults(t *testing.T) {
 		t.Fatalf("illegal mode should fallback shadow, got %q", c.Agent.ContextManifestMode)
 	}
 }
+
+// TestApplyDefaults_DashboardBudget 首页今日预算条：0 → 5M；负数显式关闭保留。
+func TestApplyDefaults_DashboardBudget(t *testing.T) {
+	c := &Config{}
+	if err := c.applyDefaults(); err != nil {
+		t.Fatalf("applyDefaults failed: %v", err)
+	}
+	if c.Dashboard.DailyTokenBudget != 5_000_000 {
+		t.Fatalf("Dashboard.DailyTokenBudget 默认应为 5000000，got %d", c.Dashboard.DailyTokenBudget)
+	}
+	c2 := &Config{}
+	c2.Dashboard.DailyTokenBudget = -1
+	if err := c2.applyDefaults(); err != nil {
+		t.Fatalf("applyDefaults failed: %v", err)
+	}
+	if c2.Dashboard.DailyTokenBudget != -1 {
+		t.Fatalf("负数应保留（前端隐藏预算条），got %d", c2.Dashboard.DailyTokenBudget)
+	}
+}
