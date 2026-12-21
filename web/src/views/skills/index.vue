@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listLearnedSkills,
   getLearnedSkill,
@@ -17,8 +17,10 @@ import {
 } from '@/api/learned'
 import { listSkills } from '@/api/skills'
 import type { Skill } from '@/types'
+import PageHead from '@/components/PageHead.vue'
 
-const activeTab = ref('skills')
+const activeTab = ref<'all' | 'builtin' | 'scripts' | 'disabled' | 'log'>('all')
+const search = ref('')
 const skills = ref<LearnedSkill[]>([])
 const entries = ref<EvolutionLogEntry[]>([])
 const loading = ref(false)
@@ -27,6 +29,31 @@ const mutating = ref<string | null>(null)
 const builtinSkills = ref<Skill[]>([])
 const builtinLoading = ref(false)
 
+/** 当前 tab 下的经验技能（搜索框只过滤技能名/标题/适用场景）。 */
+const visibleSkills = computed(() => {
+  const k = search.value.trim().toLowerCase()
+  return skills.value.filter((s) => {
+    if (activeTab.value === 'scripts' && !s.has_tools) return false
+    if (activeTab.value === 'disabled' && s.enabled) return false
+    if (!k) return true
+    return `${s.name} ${s.title} ${s.when_to_use}`.toLowerCase().includes(k)
+  })
+})
+
+const visibleBuiltin = computed(() => {
+  const k = search.value.trim().toLowerCase()
+  if (!k) return builtinSkills.value
+  return builtinSkills.value.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(k))
+})
+
+const tabCounts = computed(() => ({
+  all: skills.value.length,
+  builtin: builtinSkills.value.length,
+  scripts: skills.value.filter((s) => s.has_tools).length,
+  disabled: skills.value.filter((s) => !s.enabled).length,
+  log: entries.value.length,
+}))
+
 const consolidating = ref(false)
 
 // 多选批量删除：selected 存技能 name（技能名唯一）；列表刷新后按现存项修剪。
@@ -34,7 +61,7 @@ const selected = ref<Set<string>>(new Set())
 const batchDeleting = ref(false)
 const selectedNames = computed(() => skills.value.filter(s => selected.value.has(s.name)).map(s => s.name))
 const selectedCount = computed(() => selectedNames.value.length)
-const allSelected = computed(() => skills.value.length > 0 && selectedCount.value === skills.value.length)
+const allSelected = computed(() => visibleSkills.value.length > 0 && visibleSkills.value.every((s) => selected.value.has(s.name)))
 const someSelected = computed(() => selectedCount.value > 0 && !allSelected.value)
 
 function toggleSelect(name: string, checked: boolean) {
@@ -45,7 +72,7 @@ function toggleSelect(name: string, checked: boolean) {
 }
 
 function toggleSelectAll(checked: boolean) {
-  selected.value = checked ? new Set(skills.value.map(s => s.name)) : new Set()
+  selected.value = checked ? new Set(visibleSkills.value.map(s => s.name)) : new Set()
 }
 
 function clearSelection() {
@@ -328,6 +355,36 @@ function fmtTime(t: string) {
   return t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : ''
 }
 
+/** 卡片 ⋯ 菜单：编辑 / 重铸 / 删除（删除与重铸都先确认）。 */
+async function onCardCommand(cmd: string, s: LearnedSkill) {
+  if (mutating.value) return
+  if (cmd === 'edit') {
+    await openEdit(s)
+    return
+  }
+  if (cmd === 'reforge') {
+    try {
+      await ElMessageBox.confirm(
+        `用 decision 模型按当前契约重写「${s.title || s.name}」？重写不过质量门时保留旧内容，耗时约 1 分钟。`,
+        '重铸技能',
+        { confirmButtonText: '重铸', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch { return }
+    await reforge(s)
+    return
+  }
+  if (cmd === 'delete') {
+    try {
+      await ElMessageBox.confirm(
+        s.enabled ? `确定删除技能 ${s.name}？` : `技能 ${s.name} 已禁用，删除后不可恢复，确定删除？`,
+        '删除技能',
+        { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch { return }
+    await removeSkill(s)
+  }
+}
+
 onMounted(() => {
   loadSkills()
   loadLog()
@@ -336,166 +393,176 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="mb-4 flex items-start justify-between gap-4">
-      <div>
-        <h2 class="text-lg font-bold text-ink">技能库</h2>
-        <p class="text-xs text-ink-2 mt-1">
-          会话结束自动沉淀的跨项目工艺技能包；任务派发时按语义召回提示（只注一行），load_skill 取全文。
-          技能过多会稀释选择，启用数达阈值后每日自动整理（合并重复 / 归档零使用）。
-        </p>
+  <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
+    <PageHead
+      title="技能库"
+      desc="Worker 可调用的技能 · 带脚本的技能会执行代码"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" :disabled="loading" @click="loadSkills(); loadBuiltin()">
+          <el-icon :class="{ 'animate-spin': loading }"><Refresh /></el-icon>
+          刷新
+        </button>
+        <button type="button" class="wb-btn-grad" :disabled="consolidating" @click="runConsolidate">
+          <el-icon><MagicStick /></el-icon>
+          {{ consolidating ? '整理中…' : '立即整理' }}
+        </button>
+      </template>
+    </PageHead>
+
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[300px] max-w-full">
+        <el-input v-model="search" clearable placeholder="搜索技能">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
       </div>
-      <el-button plain class="!bg-transparent !border-line !text-ink shrink-0"
-                 :loading="consolidating" @click="runConsolidate">
-        <el-icon class="mr-1"><MagicStick /></el-icon> 立即整理
-      </el-button>
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': activeTab === 'all' }" @click="activeTab = 'all'">
+          全部 <span class="wb-seg-count">{{ tabCounts.all }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': activeTab === 'builtin' }" @click="activeTab = 'builtin'">
+          内置 <span class="wb-seg-count">{{ tabCounts.builtin }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': activeTab === 'scripts' }" @click="activeTab = 'scripts'">
+          带脚本 <span class="wb-seg-count">{{ tabCounts.scripts }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': activeTab === 'disabled' }" @click="activeTab = 'disabled'">
+          已禁用 <span class="wb-seg-count">{{ tabCounts.disabled }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': activeTab === 'log' }" @click="activeTab = 'log'">
+          进化日志 <span class="wb-seg-count">{{ tabCounts.log }}</span>
+        </button>
+      </div>
+      <div class="ml-auto text-xs text-ink-3 tabular-nums">
+        {{ activeTab === 'builtin' ? visibleBuiltin.length : activeTab === 'log' ? entries.length : visibleSkills.length }} 个技能
+      </div>
     </div>
 
-    <el-tabs v-model="activeTab">
-      <el-tab-pane label="经验技能" name="skills">
-        <!-- 多选工具条：勾选卡片后批量删除（沿用单条 DELETE 端点并发提交）。 -->
-        <div class="mb-3 flex items-center gap-3 flex-wrap">
-          <el-checkbox :model-value="allSelected" :indeterminate="someSelected" :disabled="!skills.length"
-                       @change="(v: string | number | boolean) => toggleSelectAll(!!v)">
-            全选
-          </el-checkbox>
-          <span v-if="selectedCount" class="text-xs text-ink-2">已选 {{ selectedCount }} 项</span>
-          <el-popconfirm :title="`确定删除选中的 ${selectedCount} 个技能？删除后不可恢复（PG 元数据 + 技能文件一并删除）`"
-                         confirm-button-text="批量删除" cancel-button-text="取消" width="300"
-                         @confirm="removeSelected">
-            <template #reference>
-              <el-button v-if="selectedCount" size="small" plain type="danger" class="!bg-transparent"
-                         :loading="batchDeleting">
-                <el-icon class="mr-1"><Delete /></el-icon> 批量删除
-              </el-button>
-            </template>
-          </el-popconfirm>
-          <el-button v-if="selectedCount" size="small" text :disabled="batchDeleting" @click="clearSelection">
-            清空选择
-          </el-button>
-        </div>
-        <div v-loading="loading" class="grid gap-3 md:grid-cols-2">
-          <el-card v-for="s in skills" :key="s.name" class="!border-line !bg-card" shadow="never">
-            <div class="flex items-start justify-between gap-3">
-              <el-checkbox class="mt-1 shrink-0" :model-value="selected.has(s.name)" :disabled="batchDeleting"
-                           @change="(v: string | number | boolean) => toggleSelect(s.name, !!v)" />
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="font-bold text-ink">{{ s.title }}</span>
-                  <el-tag size="small" effect="plain" class="!bg-transparent !border-line font-mono">{{ s.name }}</el-tag>
-                  <el-tag size="small" :type="s.enabled ? 'success' : 'info'" effect="plain">
-                    {{ s.enabled ? '启用' : '禁用' }}
-                  </el-tag>
-                  <el-tag v-if="s.outcome" size="small" :type="s.outcome === 'success' ? 'success' : 'danger'" effect="plain">
-                    源自{{ s.outcome === 'success' ? '成功' : '失败' }}会话
-                  </el-tag>
-                  <el-tag v-if="s.has_tools" size="small" type="warning" effect="plain"
-                          title="该技能携带可执行脚本" class="!cursor-help">
-                    ⚙ 带工具
-                  </el-tag>
-                </div>
-                <p class="text-xs text-ink-2 mt-2 line-clamp-2">{{ s.when_to_use }}</p>
-                <div class="mt-2 text-[11px] text-ink-3 flex gap-3">
-                  <span>使用 {{ s.use_count }} 次</span>
-                  <span>最近使用 {{ fmtLastUsed(s.last_used_at) }}</span>
-                  <span>更新于 {{ fmtTime(s.updated_at) }}</span>
-                </div>
-              </div>
-              <div class="flex flex-col items-end gap-2 shrink-0">
-                <el-switch :model-value="s.enabled" :loading="mutating === s.name"
-                           :disabled="mutating === s.name" @change="() => toggle(s)" />
-                <el-button size="small" plain class="!bg-transparent !border-line !text-ink" @click="openEdit(s)">
-                  <el-icon class="mr-1"><EditPen /></el-icon> 编辑
-                </el-button>
-                <el-popconfirm title="用 decision 模型按当前契约重写该技能正文？（重写不过质量门时保留旧内容；耗时约 1 分钟）"
-                               confirm-button-text="重铸" cancel-button-text="取消"
-                               width="280" @confirm="reforge(s)">
-                  <template #reference>
-                    <el-button size="small" plain class="!bg-transparent !border-line !text-ink"
-                               :loading="mutating === s.name">
-                      <el-icon class="mr-1"><MagicStick /></el-icon> 重铸
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-                <el-popconfirm :title="s.enabled ? `确定删除技能 ${s.name}？` : `技能 ${s.name} 已禁用，删除后不可恢复，确定删除？`"
-                               confirm-button-text="删除" cancel-button-text="取消"
-                               width="260" @confirm="removeSkill(s)">
-                  <template #reference>
-                    <el-button size="small" plain type="danger" class="!bg-transparent" :loading="mutating === s.name">
-                      <el-icon class="mr-1"><Delete /></el-icon> 删除
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-              </div>
-            </div>
-          </el-card>
-        </div>
-        <div v-if="!loading && !skills.length" class="text-center text-sm text-ink-2 py-16">
-          暂无经验技能。有价值的会话（成功或失败）结束后会自动沉淀技能包。
-        </div>
-      </el-tab-pane>
+    <div v-if="activeTab !== 'builtin' && activeTab !== 'log'" class="mb-2 flex items-center gap-3 text-[12px]">
+      <el-checkbox :model-value="allSelected" :indeterminate="someSelected" :disabled="!visibleSkills.length"
+                   @change="(v: string | number | boolean) => toggleSelectAll(!!v)">
+        全选
+      </el-checkbox>
+      <span v-if="selectedCount" class="text-ink-3">已选 {{ selectedCount }} 项</span>
+      <button v-if="selectedCount" type="button" class="wb-btn-ghost !h-7 !text-danger" :disabled="batchDeleting" @click="removeSelected">
+        <el-icon><Delete /></el-icon>批量删除
+      </button>
+      <button v-if="selectedCount" type="button" class="text-[11.5px] text-ink-3 hover:text-ink" @click="clearSelection">清空选择</button>
+    </div>
 
-      <el-tab-pane label="内置技能" name="builtin">
-        <div v-loading="builtinLoading" class="grid gap-3 md:grid-cols-2">
-          <el-card v-for="s in builtinSkills" :key="s.skill_id" shadow="never">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-bold text-ink">{{ s.name }}</span>
-              <el-tag size="small" effect="plain">{{ s.domain || '通用' }}</el-tag>
-              <el-tag v-if="s.cost" size="small" type="warning" effect="plain">cost {{ s.cost }}</el-tag>
+    <div v-if="activeTab !== 'builtin' && activeTab !== 'log'" v-loading="loading" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <article v-for="s in visibleSkills" :key="s.name" class="skill-card relative flex min-h-[178px] flex-col">
+        <span class="skill-card-top" />
+        <div class="flex items-start gap-2">
+          <el-checkbox class="mt-1 shrink-0" :model-value="selected.has(s.name)" :disabled="batchDeleting"
+                       @change="(v: string | number | boolean) => toggleSelect(s.name, !!v)" />
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="truncate text-[14px] font-semibold text-ink" :title="s.title">{{ s.title || s.name }}</span>
+              <span class="wb-badge wb-badge-primary font-mono">{{ s.name }}</span>
+              <span v-if="s.outcome" class="wb-badge" :class="s.outcome === 'success' ? 'wb-badge-success' : 'wb-badge-danger'">
+                {{ s.outcome === 'success' ? '成功' : '失败' }}会话
+              </span>
             </div>
-            <p class="text-xs text-ink-2 mt-2 line-clamp-2">{{ s.description }}</p>
-            <div v-if="s.tool_ref" class="mt-2 text-[11px] text-ink-3 font-mono break-all">工具：{{ s.tool_ref }}</div>
-            <div v-if="s.tags?.length" class="mt-2 flex flex-wrap gap-1">
-              <el-tag v-for="t in s.tags" :key="t" size="small" effect="plain" class="!text-ink-2">{{ t }}</el-tag>
-            </div>
-          </el-card>
-        </div>
-        <div v-if="!builtinLoading && !builtinSkills.length" class="text-center text-sm text-ink-3 py-16">
-          暂无内置技能（config/skills.yaml 与插件包注入）。
-        </div>
-      </el-tab-pane>
-
-      <el-tab-pane label="进化日志" name="log">
-        <el-card class="!border-line !bg-card" shadow="never">
-          <el-timeline v-if="entries.length">
-            <el-timeline-item v-for="e in entries" :key="e.id" :timestamp="fmtTime(e.created_at)" placement="top">
-              <div class="flex items-center gap-2 flex-wrap">
-                <el-tag size="small" :type="kindType(e.kind)" effect="plain">{{ kindLabel(e.kind) }}</el-tag>
-                <span class="text-sm text-ink font-bold">{{ e.target }}</span>
-                <span v-if="e.source_session" class="text-[10px] text-ink-3 font-mono">{{ e.source_session }}</span>
-              </div>
-              <p class="text-xs text-ink-2 mt-1">{{ e.summary }}</p>
-            </el-timeline-item>
-          </el-timeline>
-          <div v-else class="text-center text-sm text-ink-2 py-16">
-            暂无进化记录。
+            <p class="mt-2 line-clamp-2 min-h-[2.6em] text-[12.5px] leading-[1.55] text-ink-2">{{ s.when_to_use || '（未填写适用场景）' }}</p>
           </div>
-        </el-card>
-      </el-tab-pane>
-    </el-tabs>
+          <el-switch :model-value="s.enabled" :loading="mutating === s.name" :disabled="mutating === s.name"
+                     class="mt-1 shrink-0" @change="() => toggle(s)" />
+        </div>
+
+        <div class="mt-auto flex items-center gap-2 border-t border-line pt-2 text-[11.5px] text-ink-3">
+          <template v-if="s.has_tools">
+            <span class="wb-badge wb-badge-warning">⚙ 携带可执行脚本</span>
+          </template>
+          <template v-else>
+            <span>纯提示词技能</span>
+          </template>
+          <span class="ml-auto whitespace-nowrap">{{ s.use_count }} 次 · {{ fmtLastUsed(s.last_used_at) }}</span>
+          <el-dropdown trigger="click" :disabled="mutating === s.name" @command="(cmd: string) => onCardCommand(cmd, s)">
+            <button type="button" class="wb-icon-btn shrink-0" title="更多操作">
+              <el-icon><MoreFilled /></el-icon>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="edit">编辑</el-dropdown-item>
+                <el-dropdown-item command="reforge">重铸</el-dropdown-item>
+                <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </article>
+
+      <div v-if="!loading && !visibleSkills.length" class="wb-empty md:col-span-2 xl:col-span-3">
+        <el-icon class="wb-empty-icon"><Connection /></el-icon>
+        <div class="wb-empty-title">{{ search ? '没有匹配的技能' : '还没有经验技能' }}</div>
+        <div>{{ search ? '换个关键词试试' : '有价值的会话（成功或失败）结束后会自动沉淀技能包' }}</div>
+      </div>
+    </div>
+
+    <div v-else-if="activeTab === 'builtin'" v-loading="builtinLoading" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <article v-for="s in visibleBuiltin" :key="s.skill_id" class="skill-card relative flex min-h-[160px] flex-col">
+        <span class="skill-card-top" />
+        <div class="flex items-center gap-2">
+          <span class="wb-badge wb-badge-primary">{{ s.domain || '通用' }}</span>
+          <span class="truncate text-[14px] font-semibold text-ink">{{ s.name }}</span>
+          <span v-if="s.cost" class="wb-badge wb-badge-warning ml-auto">{{ s.cost }}</span>
+        </div>
+        <p class="mt-2 line-clamp-2 text-[12.5px] leading-[1.55] text-ink-2">{{ s.description || '—' }}</p>
+        <div class="mt-auto border-t border-line pt-2 text-[11.5px] text-ink-3">
+          <div v-if="s.tool_ref" class="truncate font-mono">工具：{{ s.tool_ref }}</div>
+          <div v-if="s.tags?.length" class="mt-1 flex flex-wrap gap-1">
+            <span v-for="t in s.tags" :key="t" class="wb-badge">{{ t }}</span>
+          </div>
+          <div v-if="!s.tool_ref && !s.tags?.length">YAML 内置技能</div>
+        </div>
+      </article>
+      <div v-if="!builtinLoading && !visibleBuiltin.length" class="wb-empty md:col-span-3">
+        <div class="wb-empty-title">暂无内置技能</div>
+        <div>config/skills.yaml 与插件包注入。</div>
+      </div>
+    </div>
+
+    <section v-else v-loading="loading" class="wb-panel p-4">
+      <el-timeline v-if="entries.length">
+        <el-timeline-item v-for="e in entries" :key="e.id" :timestamp="fmtTime(e.created_at)" placement="top">
+          <div class="flex flex-wrap items-center gap-2">
+            <el-tag size="small" :type="kindType(e.kind)" effect="plain">{{ kindLabel(e.kind) }}</el-tag>
+            <span class="text-sm font-semibold text-ink">{{ e.target }}</span>
+            <span v-if="e.source_session" class="font-mono text-[10px] text-ink-3">{{ e.source_session }}</span>
+          </div>
+          <p class="mt-1 text-xs text-ink-2">{{ e.summary }}</p>
+        </el-timeline-item>
+      </el-timeline>
+      <div v-else class="wb-empty">
+        <el-icon class="wb-empty-icon"><Clock /></el-icon>
+        <div class="wb-empty-title">暂无进化记录</div>
+        <div>技能被创建、合并、归档或删除后会写在这里。</div>
+      </div>
+    </section>
 
     <el-dialog v-model="editVisible" :title="`编辑技能：${editName}`" width="640px" top="6vh">
       <div class="space-y-3">
         <div>
-          <div class="text-xs text-ink-2 mb-1">标题</div>
+          <div class="mb-1 text-xs text-ink-2">标题</div>
           <el-input v-model="editTitle" spellcheck="false" />
         </div>
         <div>
-          <div class="text-xs text-ink-2 mb-1">适用场景（when_to_use，参与语义召回）</div>
+          <div class="mb-1 text-xs text-ink-2">适用场景（when_to_use，参与语义召回）</div>
           <el-input v-model="editWhenToUse" type="textarea" :rows="2" spellcheck="false" />
         </div>
         <div>
-          <div class="text-xs text-ink-2 mb-1">正文（步骤 / 坑点 / 验证）</div>
+          <div class="mb-1 text-xs text-ink-2">正文（步骤 / 坑点 / 验证）</div>
           <el-input v-model="editContent" type="textarea" :rows="14" spellcheck="false" class="skill-editor" />
         </div>
         <div v-if="editTools.length">
-          <div class="text-xs text-ink-2 mb-1">配套脚本（{{ editTools.length }}）</div>
+          <div class="mb-1 text-xs text-ink-2">配套脚本（{{ editTools.length }}）</div>
           <div class="rounded-md border border-line bg-page">
             <div v-for="t in editTools" :key="t.path"
-                 class="flex items-center gap-2 px-3 py-2 text-xs border-b border-line last:border-b-0">
-              <span class="font-mono text-primary shrink-0">{{ t.path }}</span>
-              <span v-if="t.desc" class="text-ink-2 shrink-0 max-w-[40%] truncate" :title="t.desc">{{ t.desc }}</span>
-              <span v-if="t.run" class="text-ink-3 truncate flex-1 text-right" :title="t.run">{{ t.run }}</span>
+                 class="flex items-center gap-2 border-b border-line px-3 py-2 text-xs last:border-b-0">
+              <span class="shrink-0 font-mono text-primary">{{ t.path }}</span>
+              <span v-if="t.desc" class="max-w-[40%] shrink-0 truncate text-ink-2" :title="t.desc">{{ t.desc }}</span>
+              <span v-if="t.run" class="flex-1 truncate text-right text-ink-3" :title="t.run">{{ t.run }}</span>
               <el-popconfirm title="从该技能中移除此脚本？（scripts/ 下对应文件将一并删除）"
                              confirm-button-text="移除" cancel-button-text="取消"
                              width="260" @confirm="editTools = editTools.filter(x => x.path !== t.path)">
@@ -505,7 +572,7 @@ onMounted(() => {
               </el-popconfirm>
             </div>
           </div>
-          <p class="text-[11px] text-ink-3 mt-1">
+          <p class="mt-1 text-[11px] text-ink-3">
             脚本由会话沉淀自动生成；移除脚本在点击「保存」后生效。新增脚本请放入
             config/skills_learned/{{ editName }}/scripts/ 后重新编辑本技能登记。
           </p>
@@ -525,6 +592,21 @@ onMounted(() => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+.skill-card {
+  padding: 14px 14px 10px;
+  border: 1px solid var(--bma-border);
+  border-radius: var(--bma-radius);
+  background: var(--bma-card);
+}
+.skill-card-top {
+  position: absolute;
+  top: 0;
+  left: 14px;
+  width: 44px;
+  height: 2px;
+  border-radius: 0 0 2px 2px;
+  background: var(--bma-grad-btn);
 }
 .skill-editor :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

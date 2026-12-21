@@ -60,6 +60,8 @@ func NewDefaultRouter(app *App) *gin.Engine {
 	// 注册全局/系统级端点。
 	api.GET("/metrics", apiHandler.MetricsHandler)            // 指标聚合（Prometheus 格式）
 	api.GET("/status", apiHandler.StatusHandler)              // 服务状态
+	api.GET("/soul", apiHandler.SoulHandler)                  // 当前人格正文（设计图 Q 屏）
+	api.POST("/soul/reload", apiHandler.SoulReloadHandler)    // 从磁盘热重载 config/soul.md
 	api.GET("/metrics/timeline", apiHandler.TimelineHandler)  // 指标时间线
 	api.GET("/activity", apiHandler.ActivityHandler)          // 活动日志
 	api.GET("/overview", apiHandler.OverviewHandler)          // 首页概览（2026-12-21，设计图 I 屏：会话/任务/Token/通过率）

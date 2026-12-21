@@ -44,6 +44,61 @@ const (
 	historyTurnsMaxLimit     = 2000
 )
 
+// HistorySessionStore 是 /api/history/sessions 的最小存储契约。
+// 单独定义而不是并进 HistoryTurnStore：老测试的 fake 只需实现轮次方法，
+// 不需要为了一个新增只读视图补空实现。
+type HistorySessionStore interface {
+	ListHistorySessions(ctx context.Context, days, limit int, keyword string) ([]store.HistorySession, error)
+	CountHistorySessions(ctx context.Context, days int) (int, error)
+}
+
+// HandleHistorySessions 处理 GET /api/history/sessions。
+//
+// 与 /history/turns 的关系：会话视图（设计图 R 默认）与轮次视图共用
+// days/limit/q 参数；任务数与 Token 由底账聚合，不接受前端传值。
+func (m *SessionManager) HandleHistorySessions(c *gin.Context) {
+	if m.historyStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "历史账本未接线（未配置 PostgreSQL 持久化）"})
+		return
+	}
+	st, ok := m.historyStore.(HistorySessionStore)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "会话历史视图未接线"})
+		return
+	}
+
+	days := historyTurnsDefaultDays
+	if q := c.Query("days"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			days = min(n, historyTurnsMaxDays)
+		}
+	}
+	limit := historyTurnsDefaultLimit
+	if q := c.Query("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = min(n, historyTurnsMaxLimit)
+		}
+	}
+	keyword := c.Query("q")
+
+	rows, err := st.ListHistorySessions(c.Request.Context(), days, limit, keyword)
+	if err != nil {
+		m.logError(c.Request.Context(), "list history sessions", err)
+		c.String(http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	total, err := st.CountHistorySessions(c.Request.Context(), days)
+	if err != nil {
+		total = len(rows)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"sessions": rows,
+		"total":    total,
+		"days":     days,
+		"limit":    limit,
+	})
+}
+
 // HandleHistoryTurns 处理 GET /api/history/turns。
 // 职责：按轮次倒序返回历史账本投影，供历史页按天分组渲染。
 //

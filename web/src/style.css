@@ -757,6 +757,53 @@ pre {
   .wb-task-line-wait  { color: var(--bma-text-2); }
   .wb-task-line-fail  { color: var(--bma-text-2); }
 
+  /* ---- 数据表：设计图 H/L/R/S 的通用表格（表头 sunken、行 42px、无竖线） ---- */
+  .wb-table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font-size: 13px;
+    color: var(--bma-text);
+  }
+  .wb-table th {
+    height: 30px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--bma-border);
+    background: var(--bma-sunken);
+    color: var(--bma-text-3);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .wb-table td {
+    height: 42px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--bma-border);
+    vertical-align: middle;
+  }
+  .wb-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .wb-table tbody tr {
+    transition: background-color 0.12s ease;
+  }
+  .wb-table tbody tr:hover {
+    background: var(--bma-hover);
+  }
+  .wb-table .wb-table-num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .wb-table .wb-table-mono {
+    font-family: var(--bma-font-mono);
+    font-size: 12px;
+    color: var(--bma-text-2);
+  }
+  .wb-table .wb-table-muted {
+    color: var(--bma-text-3);
+  }
+
   /* ---- 面板：1px 边框 + 无阴影 + 8px 圆角 ---- */
   .wb-panel {
     background: var(--bma-card);

@@ -18,9 +18,20 @@ import {
   restoreWidget,
 } from '@/api/widgets'
 import type { WidgetConnector, WidgetInfo, WidgetTrashEntry } from '@/types'
+import PageHead from '@/components/PageHead.vue'
 
 const widgets = ref<WidgetInfo[]>([])
 const loading = ref(false)
+const keyword = ref('')
+const tab = ref<'all' | 'enabled'>('all')
+const shown = computed(() => {
+  const k = keyword.value.trim().toLowerCase()
+  return widgets.value.filter((w) => {
+    if (tab.value === 'enabled' && !w.enabled) return false
+    if (!k) return true
+    return `${w.id} ${w.name || ''} ${w.description || ''}`.toLowerCase().includes(k)
+  })
+})
 const mutating = ref<string | null>(null)
 const trashOpen = ref(false)
 const trash = ref<WidgetTrashEntry[]>([])
@@ -323,27 +334,43 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4">
-      <div>
-        <h2 class="text-lg font-bold text-ink">界面部件</h2>
-        <p class="text-xs text-ink-2 mt-1">Agent 自写的渲染部件（二维码画布、美化展示卡等）与外部接件（页面 / 接口 / MCP 工具 / 回调推送），在对话栏以卡片展示。</p>
+  <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
+    <PageHead
+      title="界面部件"
+      desc="把外部数据源做成可嵌入的卡片 · 删掉的进回收站"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" :disabled="loading" @click="handleReload">
+          <el-icon :class="{ 'animate-spin': loading }"><Refresh /></el-icon>重载
+        </button>
+        <button type="button" class="wb-btn-ghost" @click="openTrash">
+          <el-icon><Delete /></el-icon>部件回收站
+        </button>
+        <button type="button" class="wb-btn-grad" @click="openCreate">
+          <el-icon><Plus /></el-icon>新建部件
+        </button>
+      </template>
+    </PageHead>
+
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[300px] max-w-full">
+        <el-input v-model="keyword" clearable placeholder="搜索部件">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
       </div>
-      <div class="flex items-center gap-2">
-        <el-button plain class="!bg-transparent !border-line !text-ink" @click="openCreate">
-          <el-icon class="mr-1"><Plus /></el-icon> 新建接件
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" @click="openTrash">
-          <el-icon class="mr-1"><Delete /></el-icon> 回收站
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="handleReload">
-          <el-icon class="mr-1"><Refresh /></el-icon> 重载部件
-        </el-button>
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'all' }" @click="tab = 'all'">
+          全部 <span class="wb-seg-count">{{ widgets.length }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'enabled' }" @click="tab = 'enabled'">
+          已启用 <span class="wb-seg-count">{{ widgets.filter((w) => w.enabled).length }}</span>
+        </button>
       </div>
+      <div class="ml-auto text-xs text-ink-3">共 {{ shown.length }} 个部件</div>
     </div>
 
-    <div class="grid gap-4 md:grid-cols-2 items-stretch">
-      <el-card v-for="w in widgets" :key="w.id" class="!border-line !bg-card widget-card" shadow="never">
+    <div class="grid gap-4 items-stretch md:grid-cols-2 xl:grid-cols-3">
+      <el-card v-for="w in shown" :key="w.id" class="widget-card !border-line !bg-card" shadow="never">
         <!-- 标题行：名称 + 徽标 + 右侧开关 -->
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0 flex-1 flex items-center gap-2 flex-wrap">
@@ -392,8 +419,10 @@ onMounted(load)
       </el-card>
     </div>
 
-    <div v-if="!loading && !widgets.length" class="text-center text-sm text-ink-2 py-16">
-      暂无界面部件。部件由 Agent 经 widget_save 创建，目录为 config.yaml 同级的 widgets/。
+    <div v-if="!loading && !shown.length" class="wb-empty">
+      <el-icon class="wb-empty-icon"><Grid /></el-icon>
+      <div class="wb-empty-title">{{ keyword ? '没有匹配的部件' : '暂无界面部件' }}</div>
+      <div>{{ keyword ? '换个关键词试试' : '部件由 Agent 经 widget_save 创建，也可从右上角新建接件。' }}</div>
     </div>
 
     <!-- 回收站抽屉：软删部件列表与恢复 -->

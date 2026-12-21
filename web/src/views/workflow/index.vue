@@ -1,22 +1,22 @@
 <template>
   <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
-      <div>
-        <h2 class="text-lg font-bold text-ink">工作流编排</h2>
-        <p class="text-xs text-ink-2 mt-1">
-          打样定标 → 配方（<code>.bma/workflows/*.yaml</code>）→ 有界单位流水线批量产出；配方库与运行记录都在这。
-        </p>
+    <PageHead
+      title="工作流编排"
+      desc="打样定标 → 配方（.bma/workflows/*.yaml）→ 有界单位流水线批量产出"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" @click="refreshKey++">
+          <el-icon><Refresh /></el-icon>刷新
+        </button>
+      </template>
+    </PageHead>
+
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <span class="text-xs text-ink-2 shrink-0">工作目录</span>
+      <div class="w-[360px] max-w-full">
+        <el-input v-model="workdir" placeholder="配方所在工作目录绝对路径" clearable @change="persistWorkdir" />
       </div>
-      <div class="flex items-center gap-2">
-        <span class="text-xs text-ink-2 shrink-0">工作目录</span>
-        <div class="w-[320px] shrink-0">
-          <el-input v-model="workdir" size="small" placeholder="配方所在工作目录绝对路径" clearable class="!w-full"
-                    @change="persistWorkdir" />
-        </div>
-        <el-button size="small" plain class="!bg-transparent !border-line !text-ink" @click="refreshKey++">
-          <el-icon class="mr-1"><Refresh /></el-icon>刷新
-        </el-button>
-      </div>
+      <span class="text-[11px] text-ink-3">配方与运行记录都按工作目录隔离</span>
     </div>
 
     <el-tabs v-model="tab">
@@ -35,6 +35,7 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import RecipeList from './RecipeList.vue'
 import RunList from './RunList.vue'
+import PageHead from '@/components/PageHead.vue'
 
 const route = useRoute()
 const router = useRouter()

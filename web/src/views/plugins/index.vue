@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -7,32 +7,73 @@ import {
   fetchDockerReport, cleanupDocker, startDocker,
   type PluginInfo, type DockerReport,
 } from '@/api/plugins'
+import PageHead from '@/components/PageHead.vue'
 
 const router = useRouter()
 const plugins = ref<PluginInfo[]>([])
 const loading = ref(false)
 const mutating = ref<string | null>(null)
+const keyword = ref('')
+const tab = ref<'all' | 'enabled' | 'disabled' | 'auth'>('all')
+const selectedId = ref('')
+
+const TAB_OPTIONS = [
+  { key: 'all', label: '全部' },
+  { key: 'enabled', label: '已启用' },
+  { key: 'disabled', label: '未启用' },
+  { key: 'auth', label: '需授权' },
+] as const
+
+function needsAuth(p: PluginInfo): boolean {
+  return !!p.missing_env?.length || !!p.last_error
+}
+
+function matchTab(p: PluginInfo, key: typeof tab.value): boolean {
+  if (key === 'enabled') return p.enabled
+  if (key === 'disabled') return !p.enabled
+  if (key === 'auth') return p.enabled && needsAuth(p)
+  return true
+}
+
+const counts = computed(() => {
+  const c: Record<string, number> = { all: plugins.value.length }
+  for (const o of TAB_OPTIONS) {
+    if (o.key === 'all') continue
+    c[o.key] = plugins.value.filter((p) => matchTab(p, o.key)).length
+  }
+  return c
+})
+
+const shown = computed(() => {
+  const k = keyword.value.trim().toLowerCase()
+  return plugins.value.filter((p) => {
+    if (!matchTab(p, tab.value)) return false
+    if (!k) return true
+    return `${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(k)
+  })
+})
+
+const current = computed(() => plugins.value.find((p) => p.id === selectedId.value) || null)
+
+function openPlugin(p: PluginInfo) {
+  selectedId.value = p.id
+}
+
+function sourceLabel(p: PluginInfo): string {
+  return kindBadge(p).label
+}
+
+function statusLabel(p: PluginInfo): string {
+  if (!p.enabled) return '已停用'
+  if (needsAuth(p)) return '需授权'
+  if (p.state === 'running' || p.state === 'enabled') return '就绪'
+  return p.state || '已启用'
+}
 // docker 依赖自检（镜像/容器状态）+ 清理状态（2026-10-28）。
 const docker = ref<DockerReport | null>(null)
 const cleaning = ref(false)
 // startingDocker：正在拉起 Docker Desktop（引擎没开时用户手动重试）。
 const startingDocker = ref(false)
-
-// 工具折叠：每卡独立展开状态（默认收起，最多展示 TOOL_COLLAPSE_LIMIT 个 chip）。
-const TOOL_COLLAPSE_LIMIT = 12
-const expanded = reactive<Record<string, boolean>>({})
-
-function isExpanded(p: PluginInfo) {
-  return !!expanded[p.id]
-}
-function toggleTools(p: PluginInfo) {
-  expanded[p.id] = !expanded[p.id]
-}
-function visibleTools(p: PluginInfo) {
-  const tools = p.tools || []
-  if (isExpanded(p) || tools.length <= TOOL_COLLAPSE_LIMIT) return tools
-  return tools.slice(0, TOOL_COLLAPSE_LIMIT)
-}
 
 async function load() {
   loading.value = true
@@ -73,21 +114,6 @@ async function handleReload() {
   } finally {
     loading.value = false
   }
-}
-
-function stateType(p: PluginInfo) {
-  if (!p.enabled) return 'info'
-  if (p.state === 'error' || p.last_error) return 'danger'
-  if (p.state === 'running' || p.state === 'enabled') return 'success'
-  return 'warning'
-}
-
-// 形态徽标约定：PluginInfo 无 transport 字段，按 id/kind 判定（spec §06）。
-function transportBadge(p: PluginInfo): { label: string; type: 'warning' | 'info' | '' } | null {
-  if (p.id === 'host_computer_use') return { label: '宿主直控', type: 'warning' }
-  if (p.id === 'computer_use') return { label: 'Docker 沙箱', type: 'info' }
-  if (p.kind === 'service') return { label: 'HTTP 服务', type: '' }
-  return null
 }
 
 // kind 徽标色系：mcp / service / bundle / process 四种形态一眼区分。
@@ -204,123 +230,190 @@ async function handleStartDocker() {
 </script>
 
 <template>
-  <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4">
-      <div>
-        <h2 class="text-lg font-bold text-ink">插件管理</h2>
-        <p class="text-xs text-ink-2 mt-1">热插拔 MCP / bundle 插件；启用/停用下一轮对话生效，无需重启服务。</p>
-      </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <!-- 外部 Agent 配置面（2026-12-06 从侧栏移入）：它与插件同属"给 Agent 装能力"，
-             低频配置，单独占一个侧栏项会把 900px 屏撑出滚动条。 -->
-        <el-button plain class="!bg-transparent !border-line !text-ink" @click="router.push('/external-agents')">
-          <el-icon class="mr-1"><Promotion /></el-icon> 外部 Agent
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="cleaning" @click="handleCleanup">
-          <el-icon class="mr-1"><Delete /></el-icon> 清理 Docker 残留
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="handleReload">
-          <el-icon class="mr-1"><Refresh /></el-icon> 重载配置
-        </el-button>
-      </div>
-    </div>
+  <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
+    <PageHead
+      title="插件"
+      desc="外部能力接入 · 关掉后 Worker 立即不可调用"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" @click="router.push('/external-agents')">
+          <el-icon><Promotion /></el-icon>外部 Agent
+        </button>
+        <button type="button" class="wb-btn-ghost" :disabled="loading" @click="handleReload">
+          <el-icon :class="{ 'animate-spin': loading }"><Refresh /></el-icon>重载配置
+        </button>
+      </template>
+    </PageHead>
 
-    <!-- docker 依赖自检条（2026-10-28）：插件容器按工作目录哈希命名，换目录会新增一套，
-         残留（已停止）与缺镜像在这里一眼可见，并提供一键清理。 -->
-    <div v-if="docker" class="mb-4 rounded border px-3 py-2 text-[11px] leading-5"
-         :class="dockerOk
-           ? 'border-line bg-card text-ink-2'
-           : 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'">
+    <!-- Docker 依赖自检条：只提示不阻塞；失败时给「启动 Docker」 -->
+    <div v-if="docker" class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border px-3 py-2 text-[11.5px] leading-5"
+         :class="dockerOk ? 'border-line bg-card text-ink-2' : 'border-warning/40 bg-warning-soft text-warning'">
       <template v-if="docker.available">
         <span class="font-mono">Docker {{ docker.version }}</span>
-        <span class="mx-2 opacity-40">|</span>
+        <span class="opacity-40">|</span>
         <span>bma 容器 {{ dockerContainerCount() }} 个（运行 {{ dockerContainerCount('running') }}）</span>
-        <span v-if="docker.missing_images?.length" class="ml-2">
-          · 缺镜像：<span class="font-mono">{{ docker.missing_images.join('、') }}</span>
-          （执行 <span class="font-mono">bash docker/bma-plugin.sh build</span>）
-        </span>
-        <span v-if="docker.stopped_containers?.length" class="ml-2">
-          · 残留停止容器 {{ docker.stopped_containers.length }} 个：
-          <span class="font-mono">{{ docker.stopped_containers.slice(0, 3).join('、') }}<template v-if="docker.stopped_containers.length > 3"> …</template></span>
-        </span>
-        <button v-if="dockerContainerCount('running') > 0"
-                class="ml-2 underline underline-offset-2 hover:opacity-80"
-                @click="handleCleanupAll">
-          全部清理（含运行中）
-        </button>
+        <span v-if="docker.missing_images?.length">· 缺镜像：<span class="font-mono">{{ docker.missing_images.join('、') }}</span></span>
+        <span v-if="docker.stopped_containers?.length">· 残留停止容器 {{ docker.stopped_containers.length }} 个</span>
+        <button type="button" class="underline underline-offset-2 hover:opacity-80" @click="handleCleanup">清理残留</button>
+        <button v-if="dockerContainerCount('running') > 0" type="button" class="underline underline-offset-2 hover:opacity-80" @click="handleCleanupAll">全部清理（含运行中）</button>
       </template>
       <template v-else>
-        Docker 不可达（Docker Desktop 未启动？）：{{ docker.error }}
-        <template v-if="docker.required">；容器类插件（ui_design / ui_preview / computer_use）不可用，其余功能不受影响。</template>
-        <template v-else>；当前没有启用中的 docker 插件，不影响使用。</template>
-        <button class="ml-2 underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
+        <span>Docker 不可达：{{ docker.error }}</span>
+        <span v-if="docker.required">；容器类插件（ui_design / ui_preview / computer_use）不可用</span>
+        <button type="button" class="ml-auto underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
                 :disabled="startingDocker" @click="handleStartDocker">
-          {{ startingDocker ? '正在启动 Docker ...' : '启动 Docker' }}
+          {{ startingDocker ? '正在启动 Docker …' : '启动 Docker' }}
         </button>
       </template>
     </div>
 
-    <div class="grid gap-4 md:grid-cols-2 items-stretch">
-      <el-card v-for="p in plugins" :key="p.id" class="!border-line !bg-card plugin-card" shadow="never">
-        <!-- 标题行：名称 + 徽标组 + 右侧开关 -->
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[300px] max-w-full">
+        <el-input v-model="keyword" clearable placeholder="搜索插件">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+      </div>
+      <div class="wb-seg">
+        <button v-for="o in TAB_OPTIONS" :key="o.key" type="button" class="wb-seg-item"
+                :class="{ 'wb-seg-item-on': tab === o.key }" @click="tab = o.key">
+          {{ o.label }} <span class="wb-seg-count">{{ counts[o.key] }}</span>
+        </button>
+      </div>
+      <div class="ml-auto text-xs text-ink-3 tabular-nums">共 {{ shown.length }} 个 · {{ counts.enabled }} 个已启用</div>
+    </div>
+
+    <section class="wb-panel overflow-hidden" v-loading="loading">
+      <div class="overflow-x-auto">
+        <table class="wb-table min-w-[900px]">
+          <colgroup>
+            <col style="width: 27%" />
+            <col style="width: 34%" />
+            <col style="width: 11%" />
+            <col style="width: 12%" />
+            <col style="width: 8%" />
+            <col style="width: 8%" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>插件</th>
+              <th>提供能力</th>
+              <th>来源</th>
+              <th>状态</th>
+              <th class="wb-table-num">工具</th>
+              <th class="text-right">启用</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in shown" :key="p.id" class="cursor-pointer" @click="openPlugin(p)">
+              <td>
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm bg-primary-soft text-primary">
+                    <el-icon class="text-[14px]"><Connection /></el-icon>
+                  </span>
+                  <span class="min-w-0">
+                    <span class="flex items-center gap-1.5">
+                      <span class="truncate font-mono text-[12.5px] font-medium" :title="p.id">{{ p.id }}</span>
+                      <span v-if="p.version" class="text-[10.5px] text-ink-3">v{{ p.version }}</span>
+                    </span>
+                    <span class="mt-0.5 block truncate text-[11px] text-ink-3">{{ p.name || p.id }}</span>
+                  </span>
+                </div>
+              </td>
+              <td class="text-[12.5px] text-ink-2">
+                <span class="line-clamp-2">{{ p.description || '—' }}</span>
+              </td>
+              <td>
+                <span class="wb-badge" :class="p.kind === 'mcp' ? 'wb-badge-primary' : ''">{{ sourceLabel(p) }}</span>
+              </td>
+              <td>
+                <span class="flex items-center gap-1.5 whitespace-nowrap">
+                  <span class="wb-dot" :class="!p.enabled ? '' : needsAuth(p) ? 'wb-dot-warning' : 'wb-dot-success'" />
+                  <span class="text-[12px]">{{ statusLabel(p) }}</span>
+                </span>
+              </td>
+              <td class="wb-table-num text-[12px] text-ink-2">{{ p.tools?.length || 0 }}</td>
+              <td class="text-right" @click.stop>
+                <el-switch :model-value="p.enabled" :loading="mutating === p.id" :disabled="mutating === p.id"
+                           @change="() => toggle(p)" />
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="!loading && !shown.length" class="wb-empty">
+        <el-icon class="wb-empty-icon"><MagicStick /></el-icon>
+        <div class="wb-empty-title">{{ keyword || tab !== 'all' ? '没有匹配的插件' : '暂无已注册插件' }}</div>
+        <div>{{ keyword || tab !== 'all' ? '换个关键词或分段试试' : '外部插件包放入 config/plugins.d/ 后点击「重载配置」' }}</div>
+      </div>
+    </section>
+
+    <div v-if="counts.auth" class="wb-note wb-note-warning mt-3">
+      <el-icon class="shrink-0"><WarningFilled /></el-icon>
+      <span>{{ counts.auth }} 个插件需要重新授权或处于错误状态，点开行看缺失的环境变量与最近错误。</span>
+    </div>
+    <div class="wb-note mt-3">
+      <el-icon class="shrink-0"><InfoFilled /></el-icon>
+      <span>插件热插拔：启停下一轮对话生效，无需重启后端；外部插件包放入 config/plugins.d/ 后点「重载配置」。</span>
+    </div>
+
+    <!-- 插件详情抽屉：工具清单、可见角色、错误，不占表格列 -->
+    <el-drawer :model-value="!!selectedId" size="560px" :title="current?.id || '插件详情'"
+               @update:model-value="(v: boolean) => { if (!v) selectedId = '' }">
+      <div v-if="current" class="space-y-4 p-5">
         <div class="flex items-start justify-between gap-3">
-          <div class="min-w-0 flex-1 flex items-center gap-2 flex-wrap">
-            <span class="font-bold text-ink truncate">{{ p.name || p.id }}</span>
-            <span class="kind-badge" :class="kindBadge(p).cls">{{ kindBadge(p).label }}</span>
-            <el-tag v-if="transportBadge(p)" size="small" :type="transportBadge(p)!.type" effect="plain">
-              {{ transportBadge(p)!.label }}
-            </el-tag>
-            <el-tag size="small" :type="stateType(p)" effect="plain">{{ p.enabled ? (p.state || 'enabled') : 'disabled' }}</el-tag>
-            <span v-if="p.version" class="text-[10px] text-ink-3 font-mono">v{{ p.version }}</span>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-base font-semibold">{{ current.name || current.id }}</span>
+              <span class="wb-badge" :class="current.kind === 'mcp' ? 'wb-badge-primary' : ''">{{ sourceLabel(current) }}</span>
+              <span class="wb-badge" :class="current.enabled ? (needsAuth(current) ? 'wb-badge-warning' : 'wb-badge-success') : ''">
+                {{ statusLabel(current) }}
+              </span>
+            </div>
+            <p class="mt-2 text-[12.5px] leading-5 text-ink-2">{{ current.description || '—' }}</p>
           </div>
-          <el-switch :model-value="p.enabled" :loading="mutating === p.id"
-                     :disabled="mutating === p.id"
-                     @change="() => toggle(p)" />
+          <el-switch :model-value="current.enabled" :loading="mutating === current.id"
+                     :disabled="mutating === current.id" @change="() => toggle(current!)" />
         </div>
 
-        <!-- 描述 -->
-        <p v-if="p.description" class="text-xs text-ink-2 mt-2 line-clamp-2 min-h-[2em]">{{ p.description }}</p>
-
-        <!-- host_computer_use 警示条 -->
-        <div v-if="p.id === 'host_computer_use'"
-             class="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+        <div v-if="current.id === 'host_computer_use'" class="wb-note wb-note-warning">
           该插件直接操作宿主机 GUI（鼠标/键盘/截屏），与沙箱版 computer_use 不要同时启用。
         </div>
 
-        <!-- 工具区：最多 12 个 chip，超出可独立展开 -->
-        <div v-if="p.tools?.length" class="mt-3">
-          <div class="text-[11px] text-ink-3 mb-1.5">工具 ({{ p.tools.length }})</div>
+        <div class="grid grid-cols-2 gap-3">
+          <div class="wb-kv"><span class="wb-kv-key">来源</span><span class="wb-kv-val">{{ current.kind }}</span></div>
+          <div class="wb-kv"><span class="wb-kv-key">版本</span><span class="wb-kv-val font-mono">{{ current.version || '—' }}</span></div>
+          <div class="wb-kv"><span class="wb-kv-key">工具数</span><span class="wb-kv-val">{{ current.tools?.length || 0 }}</span></div>
+          <div class="wb-kv"><span class="wb-kv-key">状态</span><span class="wb-kv-val">{{ current.state || '—' }}</span></div>
+        </div>
+
+        <div v-if="current.roles?.length">
+          <div class="mb-1.5 text-[11.5px] text-ink-3">可见角色</div>
           <div class="flex flex-wrap gap-1">
-            <el-tag v-for="t in visibleTools(p)" :key="t" size="small" effect="plain"
-                    class="!bg-page !border-line !text-ink-2 font-mono text-[11px]">{{ t }}</el-tag>
+            <span v-for="r in current.roles" :key="r" class="wb-badge">{{ r }}</span>
           </div>
-          <button v-if="p.tools.length > TOOL_COLLAPSE_LIMIT"
-                  class="mt-1.5 text-[11px] text-primary hover:underline"
-                  @click="toggleTools(p)">
-            {{ isExpanded(p) ? `收起 ▴` : `展开全部 ${p.tools.length} 个工具 ▾` }}
-          </button>
         </div>
-        <div v-else class="mt-3 text-[11px] text-ink-3 italic">无工具</div>
 
-        <!-- 元信息区 -->
-        <div class="mt-3 pt-2 border-t border-line space-y-1 text-[11px]">
-          <div v-if="p.roles?.length" class="text-ink-2">
-            可见角色：<span class="text-ink-2">{{ p.roles.join('、') }}</span>
+        <div>
+          <div class="mb-1.5 text-[11.5px] text-ink-3">工具（{{ current.tools?.length || 0 }}）</div>
+          <div v-if="current.tools?.length" class="flex flex-wrap gap-1">
+            <span v-for="t in current.tools" :key="t" class="wb-badge font-mono">{{ t }}</span>
           </div>
-          <div v-if="p.url" class="text-ink-2 truncate">
-            入口：<a :href="p.url" target="_blank" rel="noreferrer" class="text-blue-400 hover:underline">{{ p.url }}</a>
-          </div>
-          <div v-if="p.missing_env?.length" class="text-orange-400">
-            缺失环境变量：{{ p.missing_env.join('、') }}
-          </div>
-          <div v-if="p.last_error" class="text-red-400 break-all">最近错误：{{ p.last_error }}</div>
+          <div v-else class="text-[12px] text-ink-3">无工具</div>
         </div>
-      </el-card>
-    </div>
 
-    <div v-if="!loading && !plugins.length" class="text-center text-sm text-ink-2 py-16">
-      暂无已注册插件。外部插件包放入 config/plugins.d/ 后点击「重载配置」。
-    </div>
+        <div v-if="current.url" class="text-[12px]">
+          入口：<a :href="current.url" target="_blank" rel="noreferrer" class="text-primary hover:underline">{{ current.url }}</a>
+        </div>
+        <div v-if="current.missing_env?.length" class="wb-note wb-note-warning">
+          <el-icon><WarningFilled /></el-icon>
+          缺失环境变量：<span class="font-mono">{{ current.missing_env.join('、') }}</span>
+        </div>
+        <div v-if="current.last_error" class="wb-note wb-note-danger">
+          <el-icon><WarningFilled /></el-icon>
+          最近错误：<span class="break-all">{{ current.last_error }}</span>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -330,52 +423,5 @@ async function handleStartDocker() {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-}
-
-/* 卡片 hover：轻微阴影 + 边框高亮 */
-.plugin-card {
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
-}
-.plugin-card:hover {
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  border-color: var(--bma-primary, #409eff) !important;
-}
-
-/* kind 徽标：自定义色系（el-tag 配色受主题变量影响，这里钉死三种形态） */
-.kind-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  height: 18px;
-  border-radius: 4px;
-  font-size: 10px;
-  line-height: 18px;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-.kind-mcp {
-  color: #7c3aed;
-  background: rgba(124, 58, 237, 0.08);
-  border-color: rgba(124, 58, 237, 0.35);
-}
-.kind-service {
-  color: #0891b2;
-  background: rgba(8, 145, 178, 0.08);
-  border-color: rgba(8, 145, 178, 0.35);
-}
-.kind-bundle {
-  color: #059669;
-  background: rgba(5, 150, 105, 0.08);
-  border-color: rgba(5, 150, 105, 0.35);
-}
-.kind-process {
-  color: #d97706;
-  background: rgba(217, 119, 6, 0.08);
-  border-color: rgba(217, 119, 6, 0.35);
-}
-.kind-other {
-  color: var(--bma-text-2, #666);
-  background: var(--bma-page, #f5f5f5);
-  border-color: var(--bma-line, #ddd);
 }
 </style>

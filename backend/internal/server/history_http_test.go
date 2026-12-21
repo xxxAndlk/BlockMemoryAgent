@@ -24,9 +24,17 @@ type fakeTurnStore struct {
 	gotLimit  int
 	gotKeywrd string
 	// 按会话取底账事件（2026-12-07 新增）
-	events    []store.SessionEventRecord
-	eventsErr error
+	events      []store.SessionEventRecord
+	eventsErr   error
 	gotEventsID string
+	// 会话历史视图（设计图 R，2026-12-21）
+	sessions        []store.HistorySession
+	sessionTotal    int
+	sessionListErr  error
+	sessionCountErr error
+	gotSessionDays  int
+	gotSessionLimit int
+	gotSessionKey   string
 }
 
 func (f *fakeTurnStore) ListHistoryTurns(_ context.Context, days, limit int, keyword string) ([]store.HistoryTurn, error) {
@@ -43,11 +51,21 @@ func (f *fakeTurnStore) GetEvents(_ context.Context, sessionID string) ([]store.
 	return f.events, f.eventsErr
 }
 
+func (f *fakeTurnStore) ListHistorySessions(_ context.Context, days, limit int, keyword string) ([]store.HistorySession, error) {
+	f.gotSessionDays, f.gotSessionLimit, f.gotSessionKey = days, limit, keyword
+	return f.sessions, f.sessionListErr
+}
+
+func (f *fakeTurnStore) CountHistorySessions(_ context.Context, days int) (int, error) {
+	return f.sessionTotal, f.sessionCountErr
+}
+
 func newHistoryRouter(st HistoryTurnStore) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	m := &SessionManager{historyStore: st}
 	r.GET("/history/turns", m.HandleHistoryTurns)
+	r.GET("/history/sessions", m.HandleHistorySessions)
 	r.GET("/history/sessions/:id/events", m.HandleSessionEvents)
 	return r
 }
@@ -148,6 +166,66 @@ func TestHistoryTurns_ListError(t *testing.T) {
 	}
 }
 
+// --- 会话历史视图（设计图 R，2026-12-21）------------------------------------
+
+func TestHistorySessions_NotWired(t *testing.T) {
+	r := newHistoryRouter(nil)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503, got %d", w.Code)
+	}
+}
+
+func TestHistorySessions_OKAndDefaults(t *testing.T) {
+	st := &fakeTurnStore{
+		sessions:     []store.HistorySession{{SessionID: "s1", Goal: "目标", TaskCount: 2, Tokens: 1234}},
+		sessionTotal: 9,
+	}
+	r := newHistoryRouter(st)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions?q=abc&limit=999999", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if st.gotSessionDays != historyTurnsDefaultDays || st.gotSessionLimit != historyTurnsMaxLimit || st.gotSessionKey != "abc" {
+		t.Fatalf("params: days=%d limit=%d q=%q", st.gotSessionDays, st.gotSessionLimit, st.gotSessionKey)
+	}
+	var body struct {
+		Sessions []store.HistorySession `json:"sessions"`
+		Total    int                    `json:"total"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(body.Sessions) != 1 || body.Total != 9 || body.Sessions[0].TaskCount != 2 {
+		t.Fatalf("unexpected body: %+v", body)
+	}
+}
+
+func TestHistorySessions_CountErrorDegrades(t *testing.T) {
+	st := &fakeTurnStore{
+		sessions:        []store.HistorySession{{SessionID: "a"}, {SessionID: "b"}},
+		sessionCountErr: errors.New("boom"),
+	}
+	r := newHistoryRouter(st)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/history/sessions", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", w.Code)
+	}
+	var body struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if body.Total != 2 {
+		t.Fatalf("total not degraded: %d", body.Total)
+	}
+}
+
 // --- 会话底账事件（2026-12-07）--------------------------------------------
 
 // 未接线 → 503（TUI 本地服务无 PG）。
@@ -182,8 +260,8 @@ func TestSessionEvents_OK(t *testing.T) {
 		t.Fatalf("session id not passed through: %q", st.gotEventsID)
 	}
 	var body struct {
-		SessionID string                   `json:"session_id"`
-		Total     int                      `json:"total"`
+		SessionID string                     `json:"session_id"`
+		Total     int                        `json:"total"`
 		Events    []store.SessionEventRecord `json:"events"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {

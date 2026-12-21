@@ -1,173 +1,281 @@
 <script setup lang="ts">
-// 工单页（双栏）：左列工单列表（状态分段 + 按群筛选 + 搜索），右侧工单详情（TicketDetail）。
-// 只读：接受 / 驳回 / 取消走群里的控制命令（Gate，批次 B5），这里不开写入口。
+// 全部任务（设计图 H 屏，2026-12-21 按图重做）。
+//
+// 旧版是「左列表 + 右详情」的双栏工作台；设计图要的是**全宽任务表**：
+// 一行一单，任务 / Worker / 状态 / 形态 / 工作目录 / 更新时间。
+// 详情不丢：点行从右侧抽屉打开 TicketDetail，验收/退回/取消仍在抽屉里操作。
+//
+// 数据口径：
+//   - 工单 GET /api/tickets?limit=200（当前规模足够；超出时按已加载数据展示）
+//   - Worker 名从 /api/bots 映射；工单已删除/归档的 Bot 回落显示 bot_id
+//   - 「形态」= ticket_kind=resident ? 常驻 : 一次性
+//   - 工作目录为空 = 无工作目录（合法状态，不是缺失）
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { TicketRow } from '@/api/tickets'
 import { listTickets } from '@/api/tickets'
-import { listGroups, type BotGroup } from '@/api/groups'
 import { listBots, type BotSpec } from '@/api/bots'
-import { ticketStatusMeta, needsHuman, isTerminalTicket } from '@/utils/ticket'
+import { ticketStatusMeta } from '@/utils/ticket'
+import { fmtRelative } from '@/utils/date'
+import PageHead from '@/components/PageHead.vue'
 import TicketDetail from '@/components/TicketDetail.vue'
 
+const route = useRoute()
 const router = useRouter()
+
 const tickets = ref<TicketRow[]>([])
-const groups = ref<BotGroup[]>([])
 const bots = ref<BotSpec[]>([])
 const loading = ref(false)
-const seg = ref<'human' | 'active' | 'closed' | 'all'>('human')
-const groupFilter = ref('')
 const keyword = ref('')
-const selectedId = ref('')
-const detailRef = ref<InstanceType<typeof TicketDetail> | null>(null)
+const tab = ref<'all' | 'active' | 'pending' | 'done' | 'resident'>('all')
+const selectedId = ref<string>((route.query.ticket as string) || '')
 
-const groupMap = computed(() => new Map(groups.value.map((g) => [g.id, g])))
+const TAB_OPTIONS = [
+  { key: 'all', label: '全部' },
+  { key: 'active', label: '执行中' },
+  { key: 'pending', label: '待验收' },
+  { key: 'done', label: '已完成' },
+  { key: 'resident', label: '常驻' },
+] as const
+
+const ACTIVE = ['open', 'ready', 'assigned', 'running', 'discussing', 'awaiting_router', 'waiting_human', 'blocked']
+
 const botMap = computed(() => new Map(bots.value.map((b) => [b.id, b])))
 
-const counts = computed(() => ({
-  human: tickets.value.filter((t) => needsHuman(t.status)).length,
-  active: tickets.value.filter((t) => ['open', 'ready', 'assigned', 'running', 'discussing', 'awaiting_router', 'waiting_human'].includes(t.status)).length,
-  closed: tickets.value.filter((t) => isTerminalTicket(t.status)).length,
-}))
+/** 每个分段的条数（与筛选共用一套口径，避免 tab 数字和列表对不上）。 */
+function matchTab(t: TicketRow, key: typeof tab.value): boolean {
+  switch (key) {
+    case 'active': return ACTIVE.includes(t.status)
+    case 'pending': return t.status === 'pending_acceptance'
+    case 'done': return t.status === 'done'
+    case 'resident': return t.ticket_kind === 'resident'
+    default: return true
+  }
+}
+
+const counts = computed(() => {
+  const c: Record<string, number> = { all: tickets.value.length }
+  for (const opt of TAB_OPTIONS) {
+    if (opt.key === 'all') continue
+    c[opt.key] = tickets.value.filter((t) => matchTab(t, opt.key)).length
+  }
+  return c
+})
 
 const shown = computed(() => {
   let arr = [...tickets.value].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
-  if (seg.value === 'human') arr = arr.filter((t) => needsHuman(t.status))
-  else if (seg.value === 'active') arr = arr.filter((t) => ['open', 'ready', 'assigned', 'running', 'discussing', 'awaiting_router', 'waiting_human'].includes(t.status))
-  else if (seg.value === 'closed') arr = arr.filter((t) => isTerminalTicket(t.status))
-  if (groupFilter.value) arr = arr.filter((t) => t.group_id === groupFilter.value)
-  const k = keyword.value.trim()
-  if (k) arr = arr.filter((t) => (t.title || '').includes(k) || (t.goal || '').includes(k))
+  arr = arr.filter((t) => matchTab(t, tab.value))
+  const k = keyword.value.trim().toLowerCase()
+  if (k) {
+    arr = arr.filter((t) =>
+      (t.title || '').toLowerCase().includes(k) ||
+      (t.goal || '').toLowerCase().includes(k) ||
+      (t.work_dir || '').toLowerCase().includes(k),
+    )
+  }
   return arr
 })
 
 const current = computed(() => tickets.value.find((t) => t.id === selectedId.value) || null)
-
-async function load() {
-  loading.value = true
-  try { tickets.value = (await listTickets({ limit: 200 })).tickets || [] } catch { tickets.value = [] }
-  finally { loading.value = false }
-  if (selectedId.value && !tickets.value.some((t) => t.id === selectedId.value)) selectedId.value = shown.value[0]?.id || ''
-  else if (!selectedId.value && shown.value.length) selectedId.value = shown.value[0].id
-}
-
-watch([seg, groupFilter], () => {
-  if (!shown.value.some((t) => t.id === selectedId.value)) selectedId.value = shown.value[0]?.id || ''
+const drawerOpen = computed({
+  get: () => !!selectedId.value,
+  set: (v: boolean) => { if (!v) closeDetail() },
 })
 
+async function load(silent = false) {
+  if (!silent) loading.value = true
+  try {
+    tickets.value = (await listTickets({ limit: 200 })).tickets || []
+  } catch {
+    if (!silent) tickets.value = []
+  } finally {
+    if (!silent) loading.value = false
+  }
+}
+
+function openDetail(t: TicketRow) {
+  selectedId.value = t.id
+  void router.replace({ query: { ...route.query, ticket: t.id } })
+}
+
+function closeDetail() {
+  selectedId.value = ''
+  const q = { ...route.query }
+  delete q.ticket
+  void router.replace({ query: q })
+}
+
+function botName(id: string): string {
+  return botMap.value.get(id)?.name || (id || '未指派')
+}
+
+function dirLabel(dir: string): string {
+  return dir || '无工作目录'
+}
+
+/** 状态点色：执行中蓝、等人/待验收琥珀、完成绿、失败红、其余灰。 */
+function statusDot(status: string): string {
+  if (['assigned', 'running', 'discussing'].includes(status)) return 'wb-dot wb-dot-primary animate-pulse'
+  if (['pending_acceptance', 'waiting_human', 'awaiting_router', 'blocked', 'ready', 'open'].includes(status)) return 'wb-dot wb-dot-warning'
+  if (status === 'done') return 'wb-dot wb-dot-success'
+  if (status === 'failed') return 'wb-dot wb-dot-danger'
+  return 'wb-dot'
+}
+
+function formLabel(t: TicketRow): string {
+  return t.ticket_kind === 'resident' ? '常驻' : '一次性'
+}
+
+function rowTitle(t: TicketRow): string {
+  return t.title || (t.goal || '').split('\n')[0] || '（无标题）'
+}
+
+// 有在跑的工单才 6s 轮询；抽屉开着时也轮询（详情里的验收/返回要跟上）。
 let timer: ReturnType<typeof setInterval> | null = null
 onMounted(async () => {
   await load()
-  try { groups.value = (await listGroups(true)).groups || [] } catch { groups.value = [] }
   try { bots.value = (await listBots()).bots || [] } catch { bots.value = [] }
-  // 有在跑的工单就 6s 轮询一次，没有就不打扰
   timer = setInterval(() => {
-    if (tickets.value.some((t) => ['assigned', 'running', 'discussing', 'awaiting_router'].includes(t.status))) load()
+    if (selectedId.value || tickets.value.some((t) => ['assigned', 'running', 'discussing', 'awaiting_router'].includes(t.status))) {
+      void load(true)
+    }
   }, 6000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
 
-function fmtTime(iso?: string): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-}
-
-/** 进入这个 Worker 的对话页，并且**只看这张单**的轨迹。
- *
- * 2026-12-07 用户报「点击任务不能直接进入对话页」：工单页是左右分栏，
- * 点一下只换右栏内容，没有任何地方能跳到对话。现在双入口：
- *   ① 右侧详情页「执行 Bot」卡片的「查看对话 ›」按钮（主要出口）；
- *   ② 左侧列表项双击（熟练用户快）。
- * 带 ticket 参数是因为用户想看的是“这张单干了什么”，
- * 不带的话会混进这个 Worker 历史上所有单，上滑加载时尤其容易迷失。 */
-function openChat(t: TicketRow) {
-  if (!t.bot_id) {
-    ElMessage.info('这张单还没有执行 Bot，没有对话可看')
-    return
+// 外部改 URL（前进/后退）时同步抽屉；不存在的 id 自动清掉。
+watch(() => route.query.ticket, (v) => {
+  const id = typeof v === 'string' ? v : ''
+  if (id !== selectedId.value) selectedId.value = id
+})
+watch(tickets, () => {
+  if (selectedId.value && !tickets.value.some((t) => t.id === selectedId.value)) {
+    // 刚删掉/刚加载完时不在列表里：保留 id 让用户看到空态，不静默跳走
   }
-  void router.push({ path: '/workers/chat', query: { bot: t.bot_id, ticket: t.id } })
+})
+
+function onDetailChanged() {
+  void load(true)
+  ElMessage.success('任务状态已更新')
 }
 </script>
 
 <template>
-  <div class="wb-bleed flex min-h-0 text-ink bg-page">
-    <!-- ============ 左列：列表 ============ -->
-    <aside class="w-[352px] shrink-0 wb-list-col border-r border-line">
-      <div class="wb-list-col-head">
-        <div class="flex items-center gap-2 mb-2">
-          <h2 class="text-sm font-semibold flex-1">工单</h2>
-          <button type="button" class="wb-icon-btn" title="刷新" @click="load">
-            <el-icon class="text-sm" :class="{ 'animate-spin': loading }"><Refresh /></el-icon>
-          </button>
-        </div>
-        <div class="flex items-center gap-2">
-          <el-input v-model="keyword" size="small" clearable placeholder="搜标题 / 目标" class="flex-1 min-w-0">
-            <template #prefix><el-icon><Search /></el-icon></template>
-          </el-input>
-          <el-select v-model="groupFilter" size="small" clearable placeholder="全部群" class="!w-[112px] shrink-0">
-            <el-option v-for="g in groups" :key="g.id" :value="g.id" :label="g.name" />
-          </el-select>
-        </div>
-        <!-- 状态分段器 -->
-        <div class="wb-seg mt-2 w-full">
-          <button v-for="s in (['human', 'active', 'closed', 'all'] as const)" :key="s" type="button" class="wb-seg-item flex-1 text-center" :class="{ 'wb-seg-item-on': seg === s }" @click="seg = s">
-            {{ s === 'human' ? '待我处理' : s === 'active' ? '在办' : s === 'closed' ? '已结束' : '全部' }}
-            <span v-if="s !== 'all'" class="wb-seg-count">{{ s === 'human' ? counts.human : s === 'active' ? counts.active : counts.closed }}</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="wb-list-col-body">
-        <button
-          v-for="t in shown"
-          :key="t.id"
-          type="button"
-          class="wb-row wb-row-divided !items-start"
-          :class="{ 'wb-row-on': t.id === selectedId }"
-          :title="t.bot_id ? '双击进入这个 Worker 的对话' : '这张单还没有执行 Bot'"
-          @click="selectedId = t.id"
-          @dblclick="openChat(t)"
-        >
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2">
-              <el-tag size="small" :type="ticketStatusMeta(t.status).type">{{ ticketStatusMeta(t.status).label }}</el-tag>
-              <span class="text-xs text-ink-3 truncate">{{ groupMap.get(t.group_id)?.name || '未挂群' }}</span>
-              <span class="ml-auto text-[11px] text-ink-3 shrink-0 tabular-nums">{{ fmtTime(t.updated_at || t.created_at) }}</span>
-            </div>
-            <div class="text-sm truncate mt-1">{{ t.title || t.goal?.slice(0, 40) }}</div>
-            <div class="text-[11px] text-ink-3 truncate mt-0.5">
-              {{ botMap.get(t.bot_id)?.name || t.bot_id || '未指派' }}
-              <span v-if="t.waiting_on"> · 等 {{ t.waiting_on }}</span>
-            </div>
-          </div>
+  <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
+    <PageHead
+      title="全部任务"
+      desc="一次性任务 + 常驻任务 · 状态由 Worker 回执驱动"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" :disabled="loading" @click="load()">
+          <el-icon :class="{ 'animate-spin': loading }"><Refresh /></el-icon>
+          刷新
         </button>
+      </template>
+    </PageHead>
 
-        <div v-if="!shown.length && !loading" class="wb-empty">
-          <template v-if="!tickets.length">
-            还没有工单。去群聊里对总管说一句要做什么，它会开单。
-            <div class="mt-2"><el-button size="small" @click="router.push('/groups')">去群聊</el-button></div>
-          </template>
-          <template v-else>这一栏没有工单</template>
-        </div>
+    <!-- 工具条：搜索 + 分段 + 总数 -->
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[300px] max-w-full">
+        <el-input v-model="keyword" clearable placeholder="搜标题 / 目标 / 目录">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+      </div>
+      <div class="wb-seg">
+        <button
+          v-for="o in TAB_OPTIONS"
+          :key="o.key"
+          type="button"
+          class="wb-seg-item"
+          :class="{ 'wb-seg-item-on': tab === o.key }"
+          @click="tab = o.key"
+        >
+          {{ o.label }}
+          <span v-if="counts[o.key]" class="wb-seg-count">{{ counts[o.key] }}</span>
+        </button>
+      </div>
+      <div class="ml-auto text-xs text-ink-3 tabular-nums">共 {{ shown.length }} 个任务</div>
+    </div>
+
+    <section class="wb-panel overflow-hidden" v-loading="loading">
+      <div class="overflow-x-auto">
+        <table class="wb-table min-w-[980px]">
+          <colgroup>
+            <col style="width: 34%" />
+            <col style="width: 16%" />
+            <col style="width: 14%" />
+            <col style="width: 9%" />
+            <col style="width: 17%" />
+            <col style="width: 10%" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>任务</th>
+              <th>Worker</th>
+              <th>状态</th>
+              <th>形态</th>
+              <th>工作目录</th>
+              <th class="text-right">更新</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="t in shown" :key="t.id" class="cursor-pointer" @click="openDetail(t)">
+              <td>
+                <div class="truncate font-medium text-ink" :title="rowTitle(t)">{{ rowTitle(t) }}</div>
+                <div v-if="t.group_id" class="mt-0.5 truncate text-[11px] text-ink-3">{{ t.group_id }}</div>
+              </td>
+              <td>
+                <span class="flex min-w-0 items-center gap-2">
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary-soft text-primary">
+                    <el-icon class="text-[11px]"><User /></el-icon>
+                  </span>
+                  <span class="truncate text-[12.5px]">{{ botName(t.bot_id) }}</span>
+                </span>
+              </td>
+              <td>
+                <span class="flex items-center gap-2 whitespace-nowrap">
+                  <span :class="statusDot(t.status)" />
+                  <span class="text-[12.5px]">{{ ticketStatusMeta(t.status).label }}</span>
+                </span>
+              </td>
+              <td>
+                <span
+                  class="wb-badge"
+                  :class="t.ticket_kind === 'resident' ? 'wb-badge-success' : ''"
+                >{{ formLabel(t) }}</span>
+              </td>
+              <td class="wb-table-mono truncate" :title="dirLabel(t.work_dir)">
+                <span :class="{ 'wb-table-muted': !t.work_dir }">{{ dirLabel(t.work_dir) }}</span>
+              </td>
+              <td class="text-right text-[11.5px] text-ink-3 whitespace-nowrap">{{ fmtRelative(t.updated_at || t.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
-      <div class="wb-list-col-foot">验收 / 退回 / 取消在右侧直接操作，等同在群里发 /accept、/return、/cancel</div>
-    </aside>
+      <div v-if="!loading && !shown.length" class="wb-empty">
+        <el-icon class="wb-empty-icon"><Tickets /></el-icon>
+        <div class="wb-empty-title">{{ keyword || tab !== 'all' ? '没有匹配的任务' : '还没有任务' }}</div>
+        <div>{{ keyword || tab !== 'all' ? '换个关键词或分段试试' : '去路由页说一句要做什么，它会派给合适的 Worker' }}</div>
+        <button v-if="!keyword && tab === 'all'" type="button" class="wb-btn-grad mt-2" @click="router.push('/router')">
+          去路由页
+        </button>
+      </div>
+    </section>
 
-    <!-- ============ 右侧：详情 ============ -->
-    <main class="flex-1 min-w-0 overflow-y-auto bg-page">
-      <div v-if="!current" class="h-full flex items-center justify-center">
-        <div class="wb-empty">选一张工单看详情</div>
+    <div class="wb-note mt-3">
+      <el-icon class="shrink-0"><InfoFilled /></el-icon>
+      <span>任务状态只在 Worker 页与这里展示；主界面不出状态气泡，只驱动一行任务小字。</span>
+      <span class="ml-auto shrink-0 text-[11px] text-ink-3">已完成 ≠ 验收，待验收需在详情里通过</span>
+    </div>
+
+    <!-- 详情抽屉：保留验收 / 退回 / 取消 / 讨论，不把旧功能丢掉 -->
+    <el-drawer v-model="drawerOpen" size="620px" :title="current ? rowTitle(current) : '任务详情'">
+      <div class="p-5">
+        <TicketDetail v-if="current" :ticket-id="current.id" :bots="bots" @changed="onDetailChanged" />
+        <div v-else class="wb-empty">这张任务不在当前列表里（可能已被删除）</div>
       </div>
-      <div v-else class="wb-detail">
-        <div class="wb-panel p-6">
-          <TicketDetail ref="detailRef" :ticket-id="current.id" :bots="bots" @changed="load" />
-        </div>
-      </div>
-    </main>
+    </el-drawer>
   </div>
 </template>
-

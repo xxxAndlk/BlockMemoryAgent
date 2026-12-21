@@ -435,6 +435,47 @@ func (h *APIHandler) StatusHandler(c *gin.Context) {
 	})
 }
 
+// SoulHandler 处理 GET /api/soul — 返回当前人格名称、定义文件路径与正文。
+//
+// 设计图 Q 屏要展示 config/soul.md 的实际内容；StatusHandler 只带名称，
+// 页面无法只凭名称渲染定义文件。这里直接读加载器里的 Persona 快照（不碰磁盘），
+// 正文为空时前端显示「尚未加载」而不是伪造一段示例。
+func (h *APIHandler) SoulHandler(c *gin.Context) {
+	name, path, content := "default", "", ""
+	if h.rt != nil && h.rt.Soul != nil {
+		name = h.rt.Soul.Name()
+		if p := h.rt.Soul.Current(); p != nil {
+			path = p.Path
+			content = p.Content
+		}
+	}
+	c.JSON(http.StatusOK, map[string]any{
+		"name":    name,
+		"path":    path,
+		"content": content,
+	})
+}
+
+// SoulReloadHandler 处理 POST /api/soul/reload — 从磁盘重新加载 config/soul.md。
+// 只做热重载，不写文件：人格正文的人工编辑仍由用户在安装目录完成。
+func (h *APIHandler) SoulReloadHandler(c *gin.Context) {
+	if h.rt == nil || h.rt.Soul == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "人格加载器未接线"})
+		return
+	}
+	if err := h.rt.Soul.Reload(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	p := h.rt.Soul.Current()
+	c.JSON(http.StatusOK, map[string]any{
+		"ok":      true,
+		"name":    h.rt.Soul.Name(),
+		"path":    p.Path,
+		"content": p.Content,
+	})
+}
+
 // TimelineHandler 处理 GET /api/metrics/timeline — 返回最近会话 / LLM 时间线。
 // 职责：按小时聚合所有会话的 token_usage 事件，返回 N 个时间点的 calls / tokens。
 // 参数：?points=N - 时间点数（默认 12）。

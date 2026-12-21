@@ -12,9 +12,21 @@ import {
   type DagTask,
 } from '@/api/dag'
 import { fmtDateTime } from '@/utils/date'
+import PageHead from '@/components/PageHead.vue'
 
 const router = useRouter()
 const dags = ref<DagJob[]>([])
+const keyword = ref('')
+const tab = ref<'all' | 'enabled' | 'disabled'>('all')
+const shownDags = computed(() => {
+  const k = keyword.value.trim().toLowerCase()
+  return dags.value.filter((d) => {
+    if (tab.value === 'enabled' && !d.enabled) return false
+    if (tab.value === 'disabled' && d.enabled) return false
+    if (!k) return true
+    return `${d.id} ${d.name || ''} ${d.cron || ''}`.toLowerCase().includes(k)
+  })
+})
 const loading = ref(false)
 const mutating = ref<string | null>(null)
 
@@ -344,29 +356,47 @@ onMounted(load)
 
 <template>
   <div class="p-6 h-full overflow-y-auto text-ink">
-    <div class="flex items-center justify-between mb-4">
-      <div>
-        <h2 class="text-lg font-bold text-ink">定时任务</h2>
-        <p class="text-xs text-ink-2 mt-1">按 cron 定时触发 DAG 任务流水线；任务节点按依赖关系串/并行派发为会话执行。</p>
+    <PageHead
+      title="定时任务"
+      desc="按 cron 或间隔触发 · 可编排成 DAG 一次派多个节点"
+    >
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" @click="router.push('/team')">
+          <el-icon><Connection /></el-icon>自动调度
+        </button>
+        <button type="button" class="wb-btn-ghost" @click="openRunning">
+          <el-icon><Monitor /></el-icon>运行快照
+        </button>
+        <button type="button" class="wb-btn-ghost" :disabled="loading" @click="load">
+          <el-icon :class="{ 'animate-spin': loading }"><Refresh /></el-icon>刷新
+        </button>
+        <button type="button" class="wb-btn-grad" @click="openCreate">
+          <el-icon><Plus /></el-icon>新建定时任务
+        </button>
+      </template>
+    </PageHead>
+
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[300px] max-w-full">
+        <el-input v-model="keyword" clearable placeholder="搜索定时任务">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
       </div>
-      <div class="flex gap-2">
-        <!-- 自动调度运行页（2026-12-06 从侧栏移入）：与定时任务同属"计划执行"， -->
-        <el-button plain class="!bg-transparent !border-line !text-ink" @click="router.push('/team')">
-          <el-icon class="mr-1"><Connection /></el-icon> 自动调度
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" @click="openRunning">
-          <el-icon class="mr-1"><Monitor /></el-icon> 运行快照
-        </el-button>
-        <el-button plain class="!bg-transparent !border-line !text-ink" :loading="loading" @click="load">
-          <el-icon class="mr-1"><Refresh /></el-icon> 刷新
-        </el-button>
-        <el-button type="primary" @click="openCreate">
-          <el-icon class="mr-1"><Plus /></el-icon> 新建任务
-        </el-button>
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'all' }" @click="tab = 'all'">
+          全部 <span class="wb-seg-count">{{ dags.length }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'enabled' }" @click="tab = 'enabled'">
+          已启用 <span class="wb-seg-count">{{ dags.filter((d) => d.enabled).length }}</span>
+        </button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': tab === 'disabled' }" @click="tab = 'disabled'">
+          已停用 <span class="wb-seg-count">{{ dags.filter((d) => !d.enabled).length }}</span>
+        </button>
       </div>
+      <div class="ml-auto text-xs text-ink-3">共 {{ shownDags.length }} 个任务</div>
     </div>
 
-    <el-table :data="dags" v-loading="loading" class="!bg-card" :header-cell-style="{ background: 'transparent' }">
+    <el-table :data="shownDags" v-loading="loading" class="!bg-card" :header-cell-style="{ background: 'transparent' }">
       <el-table-column label="名称" min-width="160">
         <template #default="{ row }">
           <div class="font-bold text-ink">{{ row.name || row.id }}</div>

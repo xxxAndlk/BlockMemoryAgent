@@ -5,6 +5,10 @@ export interface HealthResponse {
   postgres: HealthStatus
   redis: HealthStatus
   llm: HealthStatus
+  /** 构建信息（GET /api/health 新增）：版本/提交/构建时间/Go 版本。 */
+  build?: { version?: string; commit?: string; built_at?: string; go?: string }
+  pid?: number
+  uptime_sec?: number
 }
 
 export interface StatusResponse {

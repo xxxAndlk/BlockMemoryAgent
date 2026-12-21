@@ -190,8 +190,8 @@ const pageGroup = computed(() => {
           <!-- 分组间距按设计稿 A 屏量出来的值：组标题 11px、标题到首项 28.6px、
                项间 34px、组间 33.4px。26 项 + 6 组标题正好落在 900px 高的屏内，
                不出滚动条——侧栏出滚动条等于把导航变成"需要翻找"的东西。 -->
-          <div v-for="g in menuGroups" :key="g.title" class="mt-[13px] first:mt-[9px]">
-            <div class="px-2 pb-[7px] text-[11px] leading-[1.7] font-medium text-ink-3 select-none">{{ g.title }}</div>
+          <div v-for="g in menuGroups" :key="g.title" class="mt-[8px] first:mt-[5px]">
+            <div class="px-2 pb-[4px] text-[11px] leading-[1.6] font-medium text-ink-3 select-none">{{ g.title }}</div>
             <router-link
               v-for="item in g.items"
               :key="item.path"
@@ -300,7 +300,7 @@ const pageGroup = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
+  height: 32px;
   padding: 0 8px;
   border-radius: var(--bma-radius-sm);
   border: 1px solid transparent;

@@ -1,33 +1,39 @@
 <script setup lang="ts">
-// 历史账本（2026-12-06）——「按天 → 按每次用户发送（一轮）」。
+// 会话历史（设计图 R 屏，2026-12-21 按图重做；原「按天 → 按轮次」保留为第二视图）。
 //
-// 为什么不是"按会话"：一个会话能跑几十天、几十轮（实测单会话最多 31 条用户消息、
-// 跨 11 天）。按会话列出来既找不到事，也没法回答"我那天说了什么"。
-// 所以读法是两层：
+// 两个视图共用一个时间窗口与搜索词：
+//   - 按会话（默认，设计图）：目标 / 工作目录 / 任务数 / Token / 状态 / 时间；
+//   - 按轮次（原实现）：按天分组，回答「我那天说了什么、路由回了什么」。
 //
-//   2026-12-06（今天，2 轮）
-//     ├─ 19:29  登录接口加上限流，1分钟10次     → 路由：已派给程序员
-//     └─ 20:14  再加个白名单                   → 路由：…
-//   2026-12-05（昨天，1 轮）
-//     └─ 14:58  把 backend/internal/ticket …    → …
-//
-// 点一行 → /session?id=<sid>&view=monitor（完整对话 + 监控），用户明确定调。
-//
-// 数据源是 GET /api/history/turns（一轮一行的 SQL 投影），不是 /api/sessions
-// ——后者是会话粒度，给不出轮次边界。
+// 数据源：
+//   - 会话视图 GET /api/history/sessions（session_history + tickets + session_logs 聚合）；
+//   - 轮次视图 GET /api/history/turns（一轮一行的 SQL 投影）。
+// 点任意一行都落到 /session?id=...&view=monitor（完整对话 + 监控）。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { listHistoryTurns, groupTurnsByDay, type HistoryTurn } from '@/api/history'
+import {
+  listHistoryTurns,
+  listHistorySessions,
+  groupTurnsByDay,
+  type HistoryTurn,
+  type HistorySession,
+} from '@/api/history'
+import { formatTokens } from '@/utils/tokens'
 import { statusTagType, statusText } from '@/utils/sessionStatus'
+import PageHead from '@/components/PageHead.vue'
 
 const router = useRouter()
 
 const turns = ref<HistoryTurn[]>([])
+const sessions = ref<HistorySession[]>([])
 const total = ref(0)
+const sessionTotal = ref(0)
 const loading = ref(false)
+const sessionLoading = ref(false)
 const search = ref('')
 const days = ref(30)
+const view = ref<'sessions' | 'turns'>('sessions')
 
 /** 展开中的天（默认只展开今天，其余折叠——抖开一屏 200 行没法看）。 */
 const expanded = ref<Set<string>>(new Set())
@@ -41,20 +47,32 @@ const dayOptions = [
 
 const groups = computed(() => groupTurnsByDay(turns.value))
 
-async function load() {
+async function loadTurns() {
   loading.value = true
   try {
     const res = await listHistoryTurns({ days: days.value, limit: 500, q: search.value.trim() })
     turns.value = res.turns || []
     total.value = res.total || 0
-    // 默认展开第一个（最新的）那天
     if (groups.value.length && expanded.value.size === 0) {
       expanded.value = new Set([groups.value[0].day])
     }
   } catch (e) {
-    ElMessage.error('历史记录加载失败：' + (e instanceof Error ? e.message : String(e)))
+    ElMessage.error('轮次历史加载失败：' + (e instanceof Error ? e.message : String(e)))
   } finally {
     loading.value = false
+  }
+}
+
+async function loadSessions() {
+  sessionLoading.value = true
+  try {
+    const res = await listHistorySessions({ days: days.value, limit: 200, q: search.value.trim() })
+    sessions.value = res.sessions || []
+    sessionTotal.value = res.total || 0
+  } catch (e) {
+    ElMessage.error('会话历史加载失败：' + (e instanceof Error ? e.message : String(e)))
+  } finally {
+    sessionLoading.value = false
   }
 }
 
@@ -62,11 +80,20 @@ async function load() {
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(search, () => {
   if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => { void load() }, 350)
+  searchTimer = setTimeout(() => {
+    void loadTurns()
+    void loadSessions()
+  }, 350)
 })
-watch(days, () => { void load() })
+watch(days, () => {
+  void loadTurns()
+  void loadSessions()
+})
 
-onMounted(load)
+onMounted(() => {
+  void loadTurns()
+  void loadSessions()
+})
 
 function toggle(day: string) {
   const next = new Set(expanded.value)
@@ -75,9 +102,25 @@ function toggle(day: string) {
   expanded.value = next
 }
 
-/** 点一轮 → 完整对话 + 监控（用户定调：历史点进去就是看完整过程和监控）。 */
+function openSession(id: string) {
+  void router.push({ path: '/session', query: { id, view: 'monitor' } })
+}
+
+/** 点一轮 → 完整对话 + 监控（与会话视图同一落点）。 */
 function openTurn(t: HistoryTurn) {
-  void router.push({ path: '/session', query: { id: t.session_id, view: 'monitor' } })
+  openSession(t.session_id)
+}
+
+function sessionTitle(x: HistorySession): string {
+  const raw = (x.title || x.goal || '').trim().split('\n')[0]
+  return raw.length > 70 ? raw.slice(0, 70) + '…' : (raw || x.session_id)
+}
+
+function fmtSessionTime(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 /** 只显示 HH:MM（天内时间）。 */
@@ -103,75 +146,122 @@ function userLine(t: HistoryTurn) {
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto text-ink">
-    <div class="max-w-3xl">
-      <!-- 过滤条：只留「搜索 + 时间范围 + 总数」，不堆状态/目录筛选
-           （历史页是找回记录，不是审计台；需要细查用会话页的监控视图） -->
-      <div class="bg-card border border-line rounded-card p-3 mb-4 flex items-center gap-3 flex-wrap">
-        <el-input v-model="search" size="small" placeholder="搜我说过的话…" class="!w-64">
-          <template #prefix><el-icon class="text-ink-3"><Search /></el-icon></template>
+  <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
+    <PageHead title="会话历史" desc="每次路由会话的完整记录 · 可回看、检索与续聊">
+      <template #actions>
+        <button type="button" class="wb-btn-ghost" :disabled="loading || sessionLoading" @click="loadTurns(); loadSessions()">
+          <el-icon :class="{ 'animate-spin': loading || sessionLoading }"><Refresh /></el-icon>刷新
+        </button>
+      </template>
+    </PageHead>
+
+    <div class="mb-3 flex flex-wrap items-center gap-3">
+      <div class="w-[320px] max-w-full">
+        <el-input v-model="search" clearable placeholder="搜索目标 / ID / 目录…">
+          <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
-        <el-select v-model="days" size="small" class="!w-32">
-          <el-option v-for="o in dayOptions" :key="o.value" :value="o.value" :label="o.label" />
-        </el-select>
-        <span class="text-xs text-ink-3 ml-auto">
-          共 {{ total }} 轮<template v-if="turns.length < total">，显示最近 {{ turns.length }} 轮</template>
-        </span>
+      </div>
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'sessions' }" @click="view = 'sessions'">按会话</button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': view === 'turns' }" @click="view = 'turns'">按轮次</button>
+      </div>
+      <el-select v-model="days" class="!w-[136px]" size="default">
+        <el-option v-for="o in dayOptions" :key="o.value" :value="o.value" :label="o.label" />
+      </el-select>
+      <div class="ml-auto text-xs text-ink-3 tabular-nums">
+        <template v-if="view === 'sessions'">共 {{ sessionTotal }} 个会话 · 显示 {{ sessions.length }}</template>
+        <template v-else>共 {{ total }} 轮<template v-if="turns.length < total"> · 显示 {{ turns.length }}</template></template>
+      </div>
+    </div>
+
+    <!-- 会话视图（设计图 R 默认） -->
+    <section v-if="view === 'sessions'" class="wb-panel overflow-hidden" v-loading="sessionLoading">
+      <div class="overflow-x-auto">
+        <table class="wb-table min-w-[980px]">
+          <colgroup>
+            <col style="width: 34%" />
+            <col style="width: 20%" />
+            <col style="width: 8%" />
+            <col style="width: 10%" />
+            <col style="width: 13%" />
+            <col style="width: 15%" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>目标</th>
+              <th>工作目录</th>
+              <th class="wb-table-num">任务</th>
+              <th class="wb-table-num">Token</th>
+              <th>状态</th>
+              <th class="text-right">时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="x in sessions" :key="x.session_id" class="cursor-pointer" @click="openSession(x.session_id)">
+              <td>
+                <div class="truncate font-medium">{{ sessionTitle(x) }}</div>
+                <div class="mt-0.5 truncate font-mono text-[10.5px] text-ink-3">{{ x.session_id }}</div>
+              </td>
+              <td class="wb-table-mono truncate" :title="x.work_dir || '默认目录'">
+                <span :class="{ 'wb-table-muted': !x.work_dir }">{{ x.work_dir || '默认目录' }}</span>
+              </td>
+              <td class="wb-table-num text-[12px]">{{ x.task_count }}</td>
+              <td class="wb-table-num text-[12px]">{{ formatTokens(x.tokens) }}</td>
+              <td>
+                <el-tag size="small" :type="statusTagType(x.status)" effect="plain">{{ statusText(x.status) }}</el-tag>
+              </td>
+              <td class="text-right text-[11.5px] text-ink-3 whitespace-nowrap">{{ fmtSessionTime(x.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="!sessionLoading && !sessions.length" class="wb-empty">
+        <el-icon class="wb-empty-icon"><Clock /></el-icon>
+        <div class="wb-empty-title">{{ search ? '没有匹配的会话' : '还没有会话历史' }}</div>
+        <div>{{ search ? '换个关键词试试' : '去「路由」页说一句要做的事' }}</div>
+      </div>
+    </section>
+
+    <!-- 轮次视图：保留「按天 → 按用户发送」的底账 -->
+    <div v-else class="space-y-3" v-loading="loading">
+      <div v-if="!loading && groups.length === 0" class="wb-panel px-4 py-10 text-center">
+        <el-icon class="mb-2 text-3xl text-ink-3"><Clock /></el-icon>
+        <div class="text-sm text-ink-2">{{ search ? '没有匹配的记录' : '还没有历史记录' }}</div>
+        <div v-if="!search" class="mt-1 text-xs text-ink-3">去「路由」页说一句要做的事</div>
       </div>
 
-      <div v-loading="loading" class="space-y-3">
-        <!-- 空态 -->
-        <div v-if="!loading && groups.length === 0" class="bg-card border border-line rounded-card p-10 text-center">
-          <el-icon class="text-3xl text-ink-3"><Clock /></el-icon>
-          <div class="text-sm text-ink-2 mt-2">{{ search ? '没有匹配的记录' : '还没有历史记录' }}</div>
-          <div v-if="!search" class="text-xs text-ink-3 mt-1">去「路由」页说一句要做的事</div>
-        </div>
+      <section v-for="g in groups" :key="g.day" class="wb-panel overflow-hidden">
+        <button type="button"
+                class="flex w-full items-center gap-2 px-4 py-2.5 text-left transition-colors hover:bg-hover"
+                @click="toggle(g.day)">
+          <el-icon class="text-xs text-ink-3 transition-transform" :class="expanded.has(g.day) ? 'rotate-90' : ''"><ArrowRight /></el-icon>
+          <span class="text-[13px] font-semibold">{{ g.label }}</span>
+          <span class="text-[11.5px] text-ink-3">{{ g.day }}</span>
+          <span class="ml-auto text-[11.5px] text-ink-3">{{ g.turns.length }} 轮</span>
+        </button>
 
-        <!-- 按天分组 -->
-        <div v-for="g in groups" :key="g.day" class="bg-card border border-line rounded-card overflow-hidden">
-          <!-- 天标题（可点折叠） -->
-          <button type="button"
-                  class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-hover transition-colors"
-                  @click="toggle(g.day)">
-            <el-icon class="text-ink-3 text-xs transition-transform"
-                     :class="expanded.has(g.day) ? 'rotate-90' : ''"><ArrowRight /></el-icon>
-            <span class="text-[13px] font-semibold text-ink">{{ g.label }}</span>
-            <span class="text-[11.5px] text-ink-3">{{ g.day }}</span>
-            <span class="text-[11.5px] text-ink-3 ml-auto">{{ g.turns.length }} 轮</span>
-          </button>
-
-          <!-- 当天每一轮：时间 + 我说的那句话 + 路由的结论 -->
-          <template v-if="expanded.has(g.day)">
-            <button v-for="t in g.turns" :key="`${t.session_id}-${t.event_seq}`"
-                    type="button"
-                    class="w-full text-left px-4 py-2.5 border-t border-line hover:bg-hover transition-colors group"
-                    @click="openTurn(t)">
-              <div class="flex items-start gap-3">
-                <span class="text-[11.5px] text-ink-3 tabular-nums shrink-0 pt-0.5 w-10">{{ hhmm(t.timestamp) }}</span>
-                <div class="flex-1 min-w-0">
-                  <!-- 用户原话（这是分组的主键：用户发送的时间决定了它属于哪一天） -->
-                  <div class="text-[13px] text-ink leading-[1.5] truncate" :title="t.user_text">
-                    {{ userLine(t) || '(空)' }}
-                  </div>
-                  <!-- 路由的结论 -->
-                  <div class="text-[11.5px] text-ink-3 truncate mt-0.5 flex items-center gap-1.5" :title="t.reply">
-                    <el-icon class="text-[10px] shrink-0"><Compass /></el-icon>
-                    <span class="truncate">{{ summary(t) }}</span>
-                  </div>
-                </div>
-                <!-- 状态 + 目录 -->
-                <div class="flex items-center gap-2 shrink-0">
-                  <span v-if="t.work_dir" class="text-[10.5px] text-ink-3 font-mono max-w-28 truncate hidden sm:inline"
-                        :title="t.work_dir">{{ t.work_dir.split(/[\\/]/).pop() }}</span>
-                  <el-tag v-if="t.status" size="small" :type="statusTagType(t.status)" effect="plain"
-                          class="scale-90">{{ statusText(t.status) }}</el-tag>
-                  <el-icon class="text-ink-3 text-xs opacity-0 group-hover:opacity-100 transition-opacity"><ArrowRight /></el-icon>
+        <template v-if="expanded.has(g.day)">
+          <button v-for="t in g.turns" :key="`${t.session_id}-${t.event_seq}`" type="button"
+                  class="group w-full border-t border-line px-4 py-2.5 text-left transition-colors hover:bg-hover"
+                  @click="openTurn(t)">
+            <div class="flex items-start gap-3">
+              <span class="w-10 shrink-0 pt-0.5 text-[11.5px] tabular-nums text-ink-3">{{ hhmm(t.timestamp) }}</span>
+              <div class="min-w-0 flex-1">
+                <div class="truncate text-[13px]" :title="t.user_text">{{ userLine(t) || '(空)' }}</div>
+                <div class="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-ink-3" :title="t.reply">
+                  <el-icon class="shrink-0 text-[10px]"><Compass /></el-icon>
+                  <span class="truncate">{{ summary(t) }}</span>
                 </div>
               </div>
-            </button>
-          </template>
-        </div>
-      </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <span v-if="t.work_dir" class="hidden max-w-28 truncate font-mono text-[10.5px] text-ink-3 sm:inline" :title="t.work_dir">{{ t.work_dir.split(/[\\/]/).pop() }}</span>
+                <el-tag v-if="t.status" size="small" :type="statusTagType(t.status)" effect="plain" class="scale-90">{{ statusText(t.status) }}</el-tag>
+                <el-icon class="text-xs text-ink-3 opacity-0 transition-opacity group-hover:opacity-100"><ArrowRight /></el-icon>
+              </div>
+            </div>
+          </button>
+        </template>
+      </section>
     </div>
   </div>
 </template>

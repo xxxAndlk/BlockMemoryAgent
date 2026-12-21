@@ -24,6 +24,38 @@ export interface HistoryTurnsResponse {
   limit: number
 }
 
+/** 会话历史列表的一行（GET /api/history/sessions，设计图 R）。 */
+export interface HistorySession {
+  session_id: string
+  goal: string
+  title: string
+  work_dir: string
+  status: string
+  kind: string
+  group_id: string
+  bot_id: string
+  task_count: number
+  tokens: number
+  created_at: string
+}
+
+export interface HistorySessionsResponse {
+  sessions: HistorySession[]
+  total: number
+  days: number
+  limit: number
+}
+
+/** 会话视图（设计图 R 默认）：按会话聚合任务数与 Token，不是按轮次。 */
+export function listHistorySessions(opts: { days?: number; limit?: number; q?: string } = {}): Promise<HistorySessionsResponse> {
+  const qs = new URLSearchParams()
+  if (opts.days) qs.set('days', String(opts.days))
+  if (opts.limit) qs.set('limit', String(opts.limit))
+  if (opts.q) qs.set('q', opts.q)
+  const suffix = qs.toString() ? `?${qs}` : ''
+  return fetchJson<HistorySessionsResponse>(`/history/sessions${suffix}`)
+}
+
 /** 历史账本按轮次取（历史页「按天 → 按每次用户发送」）。
  *  days=只看最近几天；limit=最多几轮；q=对用户原话做关键词过滤。 */
 export function listHistoryTurns(opts: { days?: number; limit?: number; q?: string } = {}): Promise<HistoryTurnsResponse> {

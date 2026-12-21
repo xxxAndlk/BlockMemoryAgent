@@ -11,6 +11,7 @@ export interface TicketStatusMeta {
 }
 
 const STATUS_META: Record<string, TicketStatusMeta> = {
+  backlog: { label: '积压', type: 'info', hint: '放回积压队列，等下一轮调度' },
   open: { label: '待派', type: 'info', hint: '工单已开，尚未派给 Bot' },
   ready: { label: '待派', type: 'info', hint: '依赖已满足，等并发位' },
   assigned: { label: '已派', type: 'primary', hint: '已派给 Bot，等它开工' },
