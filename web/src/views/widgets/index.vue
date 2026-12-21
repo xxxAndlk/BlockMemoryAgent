@@ -103,6 +103,19 @@ function openCreate() {
   dlgOpen.value = true
 }
 
+/** 从右栏接入方式直接新建，预选类型（表单仍在同一个弹窗里，避免两份状态）。 */
+function openCreateType(type: WidgetConnector['type']) {
+  openCreate()
+  form.value.type = type
+}
+
+const WIDGET_TYPES: { type: WidgetConnector['type']; title: string; desc: string }[] = [
+  { type: 'url', title: '外部页面', desc: 'URL 直连 iframe，适合 Grafana 面板/内部工具' },
+  { type: 'api', title: '数据接口', desc: '后端定时拉 HTTP，适合 JSON 数据源' },
+  { type: 'mcp', title: '插件工具', desc: '定时调用 MCP 工具，把结果交给部件渲染' },
+  { type: 'webhook', title: '回调推送', desc: '外部系统 POST 到回调地址，实时推数据' },
+]
+
 /** 设置模式回显 connector 字段；webhook 另拉详情取 hook_url 展示当前回调地址。 */
 function openEdit(w: WidgetInfo) {
   dlgMode.value = 'edit'
@@ -369,8 +382,10 @@ onMounted(load)
       <div class="ml-auto text-xs text-ink-3">共 {{ shown.length }} 个部件</div>
     </div>
 
-    <div class="grid gap-4 items-stretch md:grid-cols-2 xl:grid-cols-3">
-      <el-card v-for="w in shown" :key="w.id" class="widget-card !border-line !bg-card" shadow="never">
+    <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+      <section class="min-w-0">
+        <div class="grid gap-4 items-stretch md:grid-cols-2">
+          <el-card v-for="w in shown" :key="w.id" class="widget-card !border-line !bg-card" shadow="never">
         <!-- 标题行：名称 + 徽标 + 右侧开关 -->
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0 flex-1 flex items-center gap-2 flex-wrap">
@@ -417,12 +432,40 @@ onMounted(load)
           <div v-if="w.updated_at" class="text-ink-3">更新于：{{ formatTime(w.updated_at) }}</div>
         </div>
       </el-card>
-    </div>
+        </div>
 
-    <div v-if="!loading && !shown.length" class="wb-empty">
-      <el-icon class="wb-empty-icon"><Grid /></el-icon>
-      <div class="wb-empty-title">{{ keyword ? '没有匹配的部件' : '暂无界面部件' }}</div>
-      <div>{{ keyword ? '换个关键词试试' : '部件由 Agent 经 widget_save 创建，也可从右上角新建接件。' }}</div>
+        <div v-if="!loading && !shown.length" class="wb-empty">
+          <el-icon class="wb-empty-icon"><Grid /></el-icon>
+          <div class="wb-empty-title">{{ keyword ? '没有匹配的部件' : '暂无界面部件' }}</div>
+          <div>{{ keyword ? '换个关键词试试' : '部件由 Agent 经 widget_save 创建，也可从右上角新建接件。' }}</div>
+        </div>
+      </section>
+
+      <!-- 右栏：接入方式（设计图 M 的「新建部件」位；表单仍在弹窗，避免两份状态） -->
+      <aside class="wb-panel h-fit">
+        <div class="wb-panel-head">
+          <span class="wb-panel-title">新建部件</span>
+          <span class="wb-panel-sub ml-auto">选一种接入方式</span>
+        </div>
+        <div class="space-y-2 p-3">
+          <button v-for="t in WIDGET_TYPES" :key="t.type" type="button"
+                  class="w-full rounded-sm border border-line bg-sunken px-3 py-2.5 text-left transition-colors hover:border-primary"
+                  @click="openCreateType(t.type)">
+            <span class="flex items-center gap-2">
+              <span class="wb-badge wb-badge-primary">{{ t.title }}</span>
+              <span class="ml-auto text-[11px] text-ink-3">＋</span>
+            </span>
+            <span class="mt-1 block text-[11.5px] leading-4 text-ink-3">{{ t.desc }}</span>
+          </button>
+          <button type="button" class="wb-btn-grad w-full" @click="openCreate">
+            <el-icon><Plus /></el-icon>从空白新建
+          </button>
+          <div class="wb-note text-[11px]">
+            <el-icon class="shrink-0"><InfoFilled /></el-icon>
+            <span>删除的部件可在回收站恢复；部件文件在安装目录 widgets/ 下。</span>
+          </div>
+        </div>
+      </aside>
     </div>
 
     <!-- 回收站抽屉：软删部件列表与恢复 -->
