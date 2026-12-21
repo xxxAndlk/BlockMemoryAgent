@@ -222,6 +222,9 @@ func (h *BotHandler) Update(c *gin.Context) {
 
 // UpdateModel PUT /api/bots/:id/model —— 只改 Bot 的模型/思考档。
 //
+// model_id 可传空或 __auto__（bot.ModelAuto）：两者都表示继承 domain；显式哨兵
+// 用于模型删除后的持久化，避免内置 Bot 的播种逻辑把空字段又填回已删模型。
+//
 // 与 Update 的区别：不重新校验工具目录。存量 Bot 可能引用了已下线的工具名
 // （启动日志里的 "tools reference unknown tools"），用整份 Update 改模型会被
 // 那批历史工具卡住——而用户此刻要做的只是把失效模型切走。这里只做结构校验，

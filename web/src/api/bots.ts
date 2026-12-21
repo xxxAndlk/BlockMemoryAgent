@@ -15,7 +15,7 @@ export interface BotSpec {
   /** 工具面 = 权限边界（逐个过工具目录校验，不得含派发类工具）。 */
   tools: string[]
   skills: string[]
-  /** 模型注册表条目 ID；空 = 继承 domain 的模型配置。 */
+  /** 模型注册表条目 ID；空或 BOT_MODEL_AUTO = 继承 domain 的模型配置。 */
   model_id: string
   thinking: string
   temperature: number
@@ -53,6 +53,9 @@ export interface BotCatalog {
   note?: string
 }
 
+/** 显式“自动跟随 domain”。不能与空串混用：内置 Bot 播种会回填空的 model_id。 */
+export const BOT_MODEL_AUTO = '__auto__'
+
 export function listBots(): Promise<{ bots: BotSpec[]; count: number }> {
   return fetchJson('/bots')
 }
@@ -79,7 +82,7 @@ export function reloadBots(): Promise<{ count: number }> {
 }
 
 /** 只改 Bot 的模型/思考档（专用端点，不重校验历史工具目录）。
- *  模型配置页用它把 Worker 从失效模型上切走；空 model_id = 继承 domain。 */
+ *  模型配置页用它把 Worker 从失效模型上切走；BOT_MODEL_AUTO = 继承 domain。 */
 export function updateBotModel(bot: BotSpec, modelId: string, thinking = ''): Promise<{ bot: BotSpec }> {
   return fetchJson(`/bots/${bot.id}/model`, {
     method: 'PUT',

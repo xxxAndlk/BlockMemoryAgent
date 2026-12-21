@@ -1651,19 +1651,6 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	if botErr != nil {
 		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)
 	} else {
-		// 删除模型前的引用检查要把“禁用中的 Bot”也算上：它们不在 dynamicConfigs 里，
-		// 仅靠角色注册表会漏判，删完再启用就成了悬空 model_id。
-		if modelFactory != nil {
-			modelFactory.SetModelUsageHook(func(modelID string) []string {
-				var users []string
-				for _, spec := range botRoster.List() {
-					if spec.ModelID == modelID {
-						users = append(users, fmt.Sprintf("Bot %s（%s）", spec.Name, spec.ID))
-					}
-				}
-				return users
-			})
-		}
 		botHandler = server.NewBotHandler(botStore)
 		botHandler.Roster = botRoster
 		botHandler.Catalog = &botToolCatalog{reg: toolRegistry}
@@ -1729,6 +1716,32 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 				modelFactory.RegisterDynamicModelConfig(copyDef.ID, copyDef.ModelConfig)
 			}
 			return nil
+		}
+		// 删除模型时 Bot 的 model_id 不阻塞：清成“自动跟随 domain”，下一次派发重新取模型。
+		// 这一步必须在 registry.Delete 之前完成；写库失败则中止删除（由 ModelFactory 处理）。
+		if modelFactory != nil {
+			modelFactory.SetModelDetachHook(func(modelID string) ([]string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				var detached []string
+				for _, spec := range botRoster.List() {
+					if spec.ModelID != modelID {
+						continue
+					}
+					spec.ModelID = bot.ModelAuto
+					if err := botStore.UpsertBot(ctx, botSpecToRow(spec)); err != nil {
+						return detached, fmt.Errorf("Bot %s（%s）写库失败: %w", spec.Name, spec.ID, err)
+					}
+					botRoster.Put(spec)
+					if err := botHandler.SyncModel(ctx, spec); err != nil {
+						// 角色同步失败不回滚删除：Bot 已指向“自动”，下一次派发/重启会重新解析。
+						log.Printf("[bootstrap] [WARN] 模型 %s 删除时同步 Bot %s 失败（已改为跟随 domain）: %v",
+							modelID, spec.ID, err)
+					}
+					detached = append(detached, fmt.Sprintf("Bot %s（%s）", spec.Name, spec.ID))
+				}
+				return detached, nil
+			})
 		}
 		log.Printf("[bootstrap] bot roster: %d 个 Bot（启用 %d）",
 			len(botRoster.List()), len(botRoster.Enabled()))

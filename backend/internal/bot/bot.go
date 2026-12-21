@@ -30,7 +30,7 @@ type BotSpec struct {
 	// Tools 显式工具面。运行时只认这一份：逐个过目录校验，且不得含派发类工具。
 	Tools  []string `json:"tools"`
 	Skills []string `json:"skills"`
-	// ModelID 模型注册表条目（config/models.json 的 models[].id）。空 = 继承 domain 的模型配置。
+	// ModelID 模型注册表条目 ID。空或 ModelAuto = 继承 domain 的模型配置。
 	ModelID string `json:"model_id"`
 	// Thinking 思考强度 off|low|medium|high。空 = 设了 model_id 时用模型默认，否则继承 domain。
 	Thinking string `json:"thinking"`
@@ -96,6 +96,13 @@ func (s BotSpec) Validate() error {
 	}
 	return nil
 }
+
+// ModelAuto 是“自动跟随 domain”的显式值（不是空串）。
+//
+// 为什么不用空串：内置 Bot 的播种逻辑 FillBotGaps 会把空 model_id 当成“旧行缺字段”
+// 重新填出厂模型；模型被删后重启，空串会把刚删掉的 model_id 复活。写入这个哨兵值
+// 既表达“跟随”，也让播种逻辑知道这是用户的显式选择。合成角色时与空串等价。
+const ModelAuto = "__auto__"
 
 // EffectiveMaxParallel 并发上限，0 表示默认 1（同一 Bot 多张工单默认串行）。
 func (s BotSpec) EffectiveMaxParallel() int {

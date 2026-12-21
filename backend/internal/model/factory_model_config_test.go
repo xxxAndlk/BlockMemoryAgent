@@ -204,16 +204,35 @@ func TestDeleteModelRejectsReferencesAndDeletesUnused(t *testing.T) {
 		t.Fatalf("deleted model must be removed from fallback chain: %+v", st)
 	}
 
-	// 宿主补充钩子（典型是禁用中的 Bot）也算引用。
+	// Bot 的独立 model_id 是软引用：删除前经 detachHook 清成“自动跟随 domain”，不阻塞。
 	addModelEntry(t, f, types.ModelEntry{ID: "bot-only", Provider: "openai", Model: "bot-only", APIKey: "k-b"})
-	f.SetModelUsageHook(func(modelID string) []string {
+	var detached []string
+	f.SetModelDetachHook(func(modelID string) ([]string, error) {
 		if modelID == "bot-only" {
-			return []string{"Bot 文本统计专员（bot_805d40915525）"}
+			detached = append(detached, "Bot 文本统计专员（bot_805d40915525）")
 		}
-		return nil
+		return detached, nil
 	})
-	if err := f.DeleteModel("bot-only"); !errors.As(err, &inUse) || !strings.Contains(err.Error(), "Bot 文本统计专员") {
-		t.Fatalf("bot usage delete error = %v", err)
+	if err := f.DeleteModel("bot-only"); err != nil {
+		t.Fatalf("delete bot-only model: %v", err)
+	}
+	if len(detached) != 1 {
+		t.Fatalf("detach hook should clear bot refs, got %v", detached)
+	}
+	if _, ok := f.registry.ModelByID("bot-only"); ok {
+		t.Fatal("bot-only model should be removed")
+	}
+
+	// 清理软引用失败时中止删除：宁可暂时不能删，也不要留下悬空的 bot model_id。
+	addModelEntry(t, f, types.ModelEntry{ID: "bot-stuck", Provider: "openai", Model: "bot-stuck", APIKey: "k-s"})
+	f.SetModelDetachHook(func(string) ([]string, error) {
+		return nil, errors.New("db down")
+	})
+	if err := f.DeleteModel("bot-stuck"); err == nil || !strings.Contains(err.Error(), "模型未删除") {
+		t.Fatalf("detach failure should abort delete, got %v", err)
+	}
+	if _, ok := f.registry.ModelByID("bot-stuck"); !ok {
+		t.Fatal("detach failure should keep model")
 	}
 }
 

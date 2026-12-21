@@ -101,6 +101,9 @@ func WorkerPrompt(duties, persona string) string {
 // 不必把连接参数再抄一遍。给了模型时是一份全新的配置（温度取 Bot 自己的值）。
 func botModelConfig(base types.AgentModelConfig, s BotSpec) types.AgentModelConfig {
 	modelID := strings.TrimSpace(s.ModelID)
+	if modelID == ModelAuto {
+		modelID = ""
+	}
 	thinking := strings.TrimSpace(s.Thinking)
 	if modelID == "" && thinking == "" {
 		return base

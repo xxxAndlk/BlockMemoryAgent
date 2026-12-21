@@ -196,8 +196,8 @@ func (h *APIHandler) UpdateModelHandler(c *gin.Context) {
 }
 
 // DeleteModelHandler 处理 DELETE /api/models/{id} — 删除模型条目（2026-12-20）。
-// 仍被角色主模型/备胎/Bot 独立模型/实例覆盖引用时返回 409 + used_by，
-// 页面据此提示“先切走再删”，而不是删出悬空引用。
+// 角色主模型/实例覆盖仍是硬引用（409 + used_by）；Bot 的 model_id 由
+// ModelFactory 的 detachHook 自动清成“跟随 domain”，下一次派发重新取模型。
 func (h *APIHandler) DeleteModelHandler(c *gin.Context) {
 	if h.modelMgr == nil {
 		c.String(http.StatusServiceUnavailable, "model manager not initialized")

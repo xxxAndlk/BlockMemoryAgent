@@ -6,6 +6,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
+  BOT_MODEL_AUTO,
   getBotCatalog,
   createBot,
   updateBot,
@@ -59,7 +60,7 @@ function fillFrom(src: BotSpec) {
   form.persona = src.persona
   form.tools = [...src.tools]
   form.skills = [...src.skills]
-  form.model_id = src.model_id
+  form.model_id = src.model_id || BOT_MODEL_AUTO
   form.thinking = src.thinking
   form.temperature = src.temperature
   form.wall_clock_min = src.wall_clock_min
@@ -85,7 +86,7 @@ watch(visible, async (v) => {
     form.persona = ''
     form.tools = [...(catalog.value.default_tools || [])]
     form.skills = []
-    form.model_id = ''
+    form.model_id = BOT_MODEL_AUTO
     form.thinking = ''
     form.temperature = 0
     form.wall_clock_min = 0
@@ -160,7 +161,9 @@ const thinkingOptions = [
       <div class="grid grid-cols-2 gap-3">
         <div>
           <label class="text-xs text-ink-2">模型</label>
-          <el-select v-model="form.model_id" class="!w-full" clearable placeholder="留空 = 继承 domain">
+          <el-select v-model="form.model_id" class="!w-full" clearable placeholder="跟随 domain"
+                     @clear="form.model_id = BOT_MODEL_AUTO">
+            <el-option :value="BOT_MODEL_AUTO" label="自动（跟随 domain）" />
             <el-option v-for="m in models" :key="m.id" :value="m.id" :label="`${m.name || m.model}（${m.provider}）`" />
           </el-select>
         </div>

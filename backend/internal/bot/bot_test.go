@@ -149,6 +149,17 @@ func TestRoleFor_ModelOverride(t *testing.T) {
 	if out.ModelConfig.ModelRef != "ark-glm-5.3-flash" || out.ModelConfig.Thinking != "low" {
 		t.Errorf("只给思考强度时应沿用 domain 的模型, got %+v", out.ModelConfig)
 	}
+
+	// 模型被删后写入的 ModelAuto 与空串同义：继承 domain，而不是把哨兵当 model_ref。
+	s = validSpec()
+	s.ModelID = ModelAuto
+	out, err = s.RoleFor(domainRole(), someTools)
+	if err != nil {
+		t.Fatalf("RoleFor(ModelAuto): %v", err)
+	}
+	if out.ModelConfig.ModelRef != "ark-glm-5.3-flash" {
+		t.Errorf("ModelAuto 应继承 domain 模型, got %+v", out.ModelConfig)
+	}
 }
 
 // TestRoleFor_ParentsIncludeRouter 总管是唯一能派活给 Bot 的调用方；幂等。

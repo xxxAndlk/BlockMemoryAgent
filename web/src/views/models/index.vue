@@ -24,7 +24,7 @@ import {
   type ModelTestResult,
   type RoleModelStatus,
 } from '@/api/models'
-import { listBots, updateBotModel, type BotSpec } from '@/api/bots'
+import { BOT_MODEL_AUTO, listBots, updateBotModel, type BotSpec } from '@/api/bots'
 import ModelConfigDialog from '@/components/ModelConfigDialog.vue'
 
 type Tab = 'models' | 'roles' | 'bots'
@@ -84,7 +84,7 @@ function syncRoleDrafts() {
 }
 function syncBotDrafts() {
   for (const b of bots.value) {
-    botDrafts[b.id] = { model_id: b.model_id || '', thinking: b.thinking || '' }
+    botDrafts[b.id] = { model_id: b.model_id || BOT_MODEL_AUTO, thinking: b.thinking || '' }
   }
 }
 
@@ -256,7 +256,8 @@ function openEditModel(m: ModelEntryView) {
 async function onDeleteModel(m: ModelEntryView) {
   try {
     await ElMessageBox.confirm(
-      `确认删除模型 ${m.id}？删除后无法恢复。仍被角色或 Bot 引用时会被拒绝，并列出引用来源。`,
+      `确认删除模型 ${m.id}？删除后无法恢复。角色主模型/实例覆盖仍会拒绝并列出引用；` +
+      `Bot 引用会自动改为「自动（跟随 domain）」，下次派发生效。`,
       '删除模型',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
@@ -264,9 +265,12 @@ async function onDeleteModel(m: ModelEntryView) {
     return
   }
   try {
+    const affectedBots = botUsersOf(m.id)
     await deleteModel(m.id)
     delete testResults[m.id]
-    ElMessage.success(`已删除 ${m.id}`)
+    ElMessage.success(affectedBots.length
+      ? `已删除 ${m.id}；${affectedBots.length} 个 Bot 已改为自动跟随 domain`
+      : `已删除 ${m.id}`)
     await loadAll()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -306,7 +310,7 @@ onMounted(loadAll)
             <h2 class="text-base font-semibold tracking-tight">模型配置</h2>
             <p class="text-xs text-ink-3 mt-1 leading-5">
               测连接 → 切角色主模型 → 配降级备胎。模型不可用时先看这里，不用改配置文件。
-              Worker 自己的 <span class="font-mono">model_id</span> 优先于角色绑定，失效时到「Bot 模型」页改。
+              Worker 自己的 <span class="font-mono">model_id</span> 优先于角色绑定；模型删除时相关 Worker 自动回到「跟随 domain」，下次派发重新取模型。
               模型与绑定已存入数据库（PostgreSQL）；旧 <span class="font-mono">models.json</span> 只在升级后首次启动导入一次。
             </p>
           </div>
@@ -462,7 +466,8 @@ onMounted(loadAll)
         <el-tab-pane label="Bot 模型" name="bots">
           <div class="bg-card border border-line rounded-card p-4">
             <p class="text-xs text-ink-3 leading-5 mb-3">
-              这里改的是 Worker 自己的模型，优先级高于角色绑定。留空 = 继承 domain 的模型。
+              这里改的是 Worker 自己的模型，优先级高于角色绑定。选「自动（跟随 domain）」=继承 domain；
+              模型被删除时相关 Worker 会自动回到这一档，下次派发由路由/角色重新取模型。
               自动降级继承 domain 的备胎链；模型坏掉导致 Worker 派工失败时，先在这里把它切到可用模型。
             </p>
             <div v-for="b in enabledBots" :key="b.id" class="bot-row">
@@ -471,8 +476,9 @@ onMounted(loadAll)
                 <div class="text-[11px] text-ink-3 font-mono truncate">{{ b.id }}<span v-if="b.builtin" class="ml-1">· 预置</span></div>
               </div>
               <el-select v-model="botDrafts[b.id].model_id" size="small" filterable clearable class="bot-model-select"
-                         :disabled="!!botBusy[b.id]" placeholder="继承 domain">
-                <el-option value="" label="继承 domain" />
+                         :disabled="!!botBusy[b.id]" placeholder="跟随 domain"
+                         @clear="botDrafts[b.id].model_id = BOT_MODEL_AUTO">
+                <el-option :value="BOT_MODEL_AUTO" label="自动（跟随 domain）" />
                 <el-option v-for="m in models" :key="m.id" :value="m.id" :label="`${m.id} · ${m.provider}/${m.model}`" />
               </el-select>
               <el-select v-model="botDrafts[b.id].thinking" size="small" class="bot-thinking-select" :disabled="!!botBusy[b.id]" placeholder="跟随">

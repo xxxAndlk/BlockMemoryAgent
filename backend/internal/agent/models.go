@@ -22,7 +22,8 @@ type ModelManager interface {
 	AddModelEntry(entry types.ModelEntry) error
 	// UpdateModelEntry 编辑既有模型条目（id 不可变；api_key 空 = 保留旧值）并落盘。
 	UpdateModelEntry(entry types.ModelEntry) error
-	// DeleteModelEntry 删除模型条目；仍被角色/Bot 引用时拒绝（返回 model.ModelInUseError）。
+	// DeleteModelEntry 删除模型条目；角色主模型/实例覆盖仍被硬引用时拒绝
+	// （返回 model.ModelInUseError）；Bot 的 model_id 会先清成“自动跟随 domain”。
 	DeleteModelEntry(id string) error
 	// ApplyModelToAllRoles 一键把全部可切换角色绑定到同一模型（探测一次 fail-closed，
 	// 逐角色返回 ok/skipped/error，不伪装部分失败）。

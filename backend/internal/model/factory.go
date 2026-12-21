@@ -149,6 +149,11 @@ type ModelFactory struct {
 	usageHook func(modelID string) []string
 	// switchMu 串行化 SwitchModel（TUI 与 server 双入口共享同进程工厂）。
 	switchMu sync.Mutex
+	// detachHook 删除模型前清理“软引用”的钩子（典型是 Bot 的 model_id）。
+	// 返回被解除的引用标签用于日志；返回 error 时中止删除，避免留下悬空引用。
+	// 角色主模型/实例覆盖仍是硬引用，不会走这里。
+	detachHook func(modelID string) ([]string, error)
+
 	// probeHook 切换前的连通性探测钩子；nil 用默认实现（MaxTokens=1 临时客户端
 	// + probeLLM，60s 超时）。测试注入 fake 以免真实网络调用。
 	probeHook func(ctx context.Context, cfg types.AgentModelConfig) error
@@ -264,17 +269,27 @@ func (f *ModelFactory) SetRegistry(store ModelRegistry) {
 	f.registry = store
 }
 
-// SetModelUsageHook 注入“模型被谁引用”的补充来源（2026-12-20）。
-// bootstrap 用 Bot 名册实现，覆盖未启用/未注册运行时角色的 Bot 独立模型。
+// SetModelUsageHook 注入“模型被谁硬引用”的补充来源（2026-12-20）。
+// 只收真正会阻塞删除的引用；Bot 的 model_id 已改为软引用，走 SetModelDetachHook。
 func (f *ModelFactory) SetModelUsageHook(fn func(modelID string) []string) {
 	f.usageHook = fn
 }
 
-// DeleteModel 删除模型条目（2026-12-20）。
+// SetModelDetachHook 注入“删除前解除软引用”的钩子（2026-12-22）。
+//
+// 目前用于 Bot：Bot 的 model_id 删掉后应回到“自动跟随 domain”，而不是阻塞删除。
+// 钩子负责把引用方持久化改掉并同步运行时配置；失败则删除中止，避免留下悬空 model_id。
+func (f *ModelFactory) SetModelDetachHook(fn func(modelID string) ([]string, error)) {
+	f.detachHook = fn
+}
+
+// DeleteModel 删除模型条目（2026-12-20；2026-12-22 Bot 改为软引用）。
 //
 // 删除策略把“显式选择”和“可自动回退的引用”分开：
-//   - 硬引用（拒绝删除，返回 ModelInUseError）：角色主模型绑定、Bot 独立 model_id、
-//     实例级覆盖——这些删掉会直接改变正在工作的选择；
+//   - 硬引用（拒绝删除，返回 ModelInUseError）：角色主模型绑定、实例级覆盖——
+//     这些删掉会直接改变正在工作的选择；
+//   - Bot 独立 model_id：软引用。删除前经 detachHook 清成“自动跟随 domain”，
+//     Bot 下一次派发由角色继承/路由层重新取模型，不再列成 409；
 //   - 备胎链：自动从每个角色的 fallback 中摘掉后继续删除（备胎少一个不会打断主模型）；
 //   - roles.yaml 的 model_ref：不阻塞（resolveConfig 对缺失 model_ref 已有“视为未设置、
 //     自动跟随 meta/唯一模型”的降级语义），只记日志提醒。
@@ -296,6 +311,16 @@ func (f *ModelFactory) DeleteModel(id string) error {
 	}
 	if users := f.modelUsage(id); len(users) > 0 {
 		return &ModelInUseError{ID: id, Users: users}
+	}
+	if f.detachHook != nil {
+		detached, derr := f.detachHook(id)
+		if derr != nil {
+			return fmt.Errorf("清理 Bot 模型引用失败，模型未删除: %w", derr)
+		}
+		if len(detached) > 0 {
+			log.Printf("[model] 删除 %s：%d 个 Bot 已改为自动跟随 domain（%s）",
+				id, len(detached), strings.Join(detached, "、"))
+		}
 	}
 	if err := f.dropFallbackRefs(id); err != nil {
 		return fmt.Errorf("清理备胎链失败，模型未删除: %w", err)
@@ -358,7 +383,8 @@ func (f *ModelFactory) staticModelRefCount(modelID string) int {
 }
 
 // modelUsage 收集模型条目的硬引用来源（稳定排序，便于直接展示）。
-// 备胎链与 roles.yaml model_ref 由 DeleteModel 自动处理，不算硬引用。
+// 备胎链、roles.yaml model_ref 与 Bot 的独立 model_id 由 DeleteModel 自动处理，
+// 不算硬引用；其中 Bot 引用在删除前经 detachHook 清成“自动跟随 domain”。
 func (f *ModelFactory) modelUsage(modelID string) []string {
 	seen := make(map[string]bool)
 	var out []string
