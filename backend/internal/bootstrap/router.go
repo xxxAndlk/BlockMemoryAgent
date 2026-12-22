@@ -200,7 +200,7 @@ func NewDefaultRouter(app *App) *gin.Engine {
 	api.POST("/models/switch", apiHandler.SwitchModelHandler)        // 切换：{role, model_id, thinking}（含连通性探测）
 	api.POST("/models", apiHandler.AddModelHandler)                  // 新增模型条目：{name?, provider, model, api_key, base_url, thinking_levels?...}
 	api.PUT("/models/:id", apiHandler.UpdateModelHandler)            // 编辑模型条目（id 不可变；api_key 空=保留旧值）
-	api.DELETE("/models/:id", apiHandler.DeleteModelHandler)         // 删除模型条目（角色主模型/实例覆盖 409；Bot 自动跟随 domain）
+	api.DELETE("/models/:id", apiHandler.DeleteModelHandler)         // 删除模型条目（仅实例覆盖 409；角色/Bot 自动重绑或跟随）
 	api.POST("/models/apply-all", apiHandler.ApplyModelToAllHandler) // 一键全角色绑定同一模型（探测一次 fail-closed）
 	api.POST("/models/test", apiHandler.TestModelHandler)            // 测试连接：{model_id, role?}（200 + ok=false 表示模型不可用）
 	api.POST("/models/fallback", apiHandler.SetRoleFallbackHandler)  // 保存备胎链：{role, fallback:[]}（不探测主模型）

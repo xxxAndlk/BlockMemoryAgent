@@ -117,9 +117,13 @@ type ModelRegistry interface {
 // ErrModelNotFound 删除/查找模型条目不存在（HTTP 层映射 404）。
 var ErrModelNotFound = errors.New("model not found")
 
-// ModelInUseError 模型仍被角色/Bot/实例覆盖引用，拒绝删除。
-// Users 是人类可读的引用来源（角色主模型/备胎、Bot 独立模型、实例覆盖），
-// HTTP 层把它作为 409 的 used_by 返回，页面直接告诉用户先改哪里。
+// ErrLastModel 删除后模型注册表将为空，拒绝删除（HTTP 层映射 409）。
+// 这是“至少保留一个可用模型”的硬底线，不是角色引用。
+var ErrLastModel = errors.New("不能删除最后一个模型：删除后没有可用模型，请先新增替代模型")
+
+// ModelInUseError 模型仍被实例覆盖等硬引用占用，拒绝删除。
+// Users 是人类可读的引用来源（实例覆盖），HTTP 层把它作为 409 的 used_by 返回。
+// 角色绑定/Bot model_id 都是软引用，由 DeleteModel 自动解除。
 type ModelInUseError struct {
 	ID    string
 	Users []string
@@ -283,18 +287,20 @@ func (f *ModelFactory) SetModelDetachHook(fn func(modelID string) ([]string, err
 	f.detachHook = fn
 }
 
-// DeleteModel 删除模型条目（2026-12-20；2026-12-22 Bot 改为软引用）。
+// DeleteModel 删除模型条目（2026-12-20；2026-12-22 收敛为 Bot 视角）。
 //
 // 删除策略把“显式选择”和“可自动回退的引用”分开：
-//   - 硬引用（拒绝删除，返回 ModelInUseError）：角色主模型绑定、实例级覆盖——
-//     这些删掉会直接改变正在工作的选择；
+//   - 硬引用（拒绝删除，返回 ModelInUseError）：Agent 实例级覆盖——运行中的
+//     实例是用户显式选择，不能静默换；
+//   - 角色主模型绑定：软引用。删除前自动重绑到该角色的备胎或注册表里另一条模型；
+//     模型页不再暴露角色，不能要求用户去角色页手动切走；
 //   - Bot 独立 model_id：软引用。删除前经 detachHook 清成“自动跟随 domain”，
 //     Bot 下一次派发由角色继承/路由层重新取模型，不再列成 409；
 //   - 备胎链：自动从每个角色的 fallback 中摘掉后继续删除（备胎少一个不会打断主模型）；
 //   - roles.yaml 的 model_ref：不阻塞（resolveConfig 对缺失 model_ref 已有“视为未设置、
 //     自动跟随 meta/唯一模型”的降级语义），只记日志提醒。
 //
-// 这样用户把角色切走后就能清掉旧模型，不必先手改 roles.yaml 或逐个清备胎。
+// 这样模型页只需要面对 Bot；核心路由/domain 的绑定由删除流程自动续上。
 func (f *ModelFactory) DeleteModel(id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -309,8 +315,16 @@ func (f *ModelFactory) DeleteModel(id string) error {
 	if _, ok := f.entryByID(id); !ok {
 		return fmt.Errorf("%w: %s", ErrModelNotFound, id)
 	}
+	if f.registry != nil && len(f.registry.Models()) <= 1 {
+		return ErrLastModel
+	}
 	if users := f.modelUsage(id); len(users) > 0 {
 		return &ModelInUseError{ID: id, Users: users}
+	}
+	if detached, err := f.detachRoleBindings(id); err != nil {
+		return fmt.Errorf("重绑系统默认模型失败，模型未删除: %w", err)
+	} else if len(detached) > 0 {
+		log.Printf("[model] 删除 %s：内置角色已自动重绑（%s）", id, strings.Join(detached, "、"))
 	}
 	if f.detachHook != nil {
 		detached, derr := f.detachHook(id)
@@ -333,6 +347,81 @@ func (f *ModelFactory) DeleteModel(id string) error {
 	}
 	f.invalidateChangedClients()
 	return nil
+}
+
+// detachRoleBindings 把仍以 modelID 为主模型的内置角色重绑到备胎或另一条模型。
+//
+// 模型页已不再暴露角色绑定；如果这里继续 409，用户没有界面入口可修。重绑后
+// 下一次 LLM 调用使用替代条目，备胎链保留其余有效项。返回被重绑的角色 ID 用于日志。
+func (f *ModelFactory) detachRoleBindings(modelID string) ([]string, error) {
+	if f.registry == nil {
+		return nil, nil
+	}
+	bindings := f.registry.Bindings()
+	roleIDs := make([]string, 0, len(bindings))
+	for roleID := range bindings {
+		roleIDs = append(roleIDs, roleID)
+	}
+	sort.Strings(roleIDs)
+	var detached []string
+	for _, roleID := range roleIDs {
+		b := bindings[roleID]
+		if b.ModelID != modelID {
+			continue
+		}
+		replacement := ""
+		kept := make([]string, 0, len(b.Fallback))
+		for _, id := range b.Fallback {
+			if id == modelID {
+				continue
+			}
+			if replacement == "" {
+				if _, ok := f.entryByID(id); ok {
+					replacement = id
+					continue
+				}
+			}
+			kept = append(kept, id)
+		}
+		if replacement == "" {
+			for _, entry := range f.registry.Models() {
+				if entry.ID != modelID {
+					replacement = entry.ID
+					break
+				}
+			}
+		}
+		if replacement == "" {
+			return detached, ErrLastModel
+		}
+		filtered := kept[:0]
+		for _, id := range kept {
+			if id != replacement {
+				filtered = append(filtered, id)
+			}
+		}
+		if err := f.registry.SetBindingWithFallback(roleID, replacement, b.Thinking, filtered); err != nil {
+			return detached, fmt.Errorf("内置角色 %s 重绑失败: %w", roleID, err)
+		}
+		detached = append(detached, fmt.Sprintf("%s → %s", roleID, replacement))
+	}
+	// meta 还可能只靠 roles.yaml model_ref 指向该条目、自己没有绑定。删掉后
+	// 这里给 meta 补一条显式绑定，否则多模型场景下 meta 没有“跟随 meta”的退路。
+	if f.cfg != nil && strings.TrimSpace(f.cfg.MetaAgent.ModelConfig.ModelRef) == modelID {
+		if _, bound := f.registry.Binding("meta"); !bound {
+			for _, entry := range f.registry.Models() {
+				if entry.ID == modelID {
+					continue
+				}
+				if err := f.registry.SetBinding("meta", entry.ID, ""); err != nil {
+					return detached, fmt.Errorf("meta 自动绑定替代模型失败: %w", err)
+				}
+				detached = append(detached, fmt.Sprintf("meta(model_ref) → %s", entry.ID))
+				break
+			}
+		}
+	}
+	return detached, nil
 }
 
 // dropFallbackRefs 从所有角色备胎链中摘掉即将删除的条目。
@@ -383,8 +472,8 @@ func (f *ModelFactory) staticModelRefCount(modelID string) int {
 }
 
 // modelUsage 收集模型条目的硬引用来源（稳定排序，便于直接展示）。
-// 备胎链、roles.yaml model_ref 与 Bot 的独立 model_id 由 DeleteModel 自动处理，
-// 不算硬引用；其中 Bot 引用在删除前经 detachHook 清成“自动跟随 domain”。
+// 角色主绑定、备胎链、roles.yaml model_ref 与 Bot 的独立 model_id 由 DeleteModel
+// 自动处理，不算硬引用；只剩实例覆盖（以及宿主补充的硬引用）需要用户显式处理。
 func (f *ModelFactory) modelUsage(modelID string) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -394,20 +483,6 @@ func (f *ModelFactory) modelUsage(modelID string) []string {
 		}
 		seen[label] = true
 		out = append(out, label)
-	}
-	if f.registry != nil {
-		for roleID, b := range f.registry.Bindings() {
-			if b.ModelID == modelID {
-				add(fmt.Sprintf("角色 %s（主模型）", roleID))
-			}
-		}
-	}
-	// meta 是其余角色的最终兜底：如果 meta 只靠 roles.yaml model_ref 指向该条目、
-	// 又没有自己的绑定，删掉后整个应用没有可用模型——这属于硬引用。
-	if f.registry != nil && f.cfg != nil && f.cfg.MetaAgent.ModelConfig.ModelRef == modelID {
-		if _, bound := f.registry.Binding("meta"); !bound {
-			add("meta（roles.yaml model_ref，且未绑定其他模型）")
-		}
 	}
 	f.agentOvMu.RLock()
 	for agentID, ov := range f.agentOverrides {

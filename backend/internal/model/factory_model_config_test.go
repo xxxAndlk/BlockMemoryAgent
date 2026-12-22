@@ -176,30 +176,33 @@ func TestDeleteModelRejectsReferencesAndDeletesUnused(t *testing.T) {
 		t.Fatal("unused model should be removed")
 	}
 
-	// 主模型绑定属于引用：拒绝删除并给出角色名。
+	// 角色主绑定也是软引用：模型页已不再暴露角色，删除时自动重绑到注册表里另一条模型。
 	if _, err := f.SwitchModel(context.Background(), "meta", "glm-flash", ""); err != nil {
 		t.Fatalf("switch meta: %v", err)
 	}
-	err := f.DeleteModel("glm-flash")
-	var inUse *ModelInUseError
-	if !errors.As(err, &inUse) {
-		t.Fatalf("primary binding delete error = %v, want ModelInUseError", err)
+	if err := f.DeleteModel("glm-flash"); err != nil {
+		t.Fatalf("delete role-primary model: %v", err)
 	}
-	if !strings.Contains(err.Error(), "角色 meta（主模型）") {
-		t.Fatalf("in-use users = %v", inUse.Users)
+	if _, ok := f.registry.ModelByID("glm-flash"); ok {
+		t.Fatal("role-primary model should be deleted")
 	}
-	if _, ok := f.registry.ModelByID("glm-flash"); !ok {
-		t.Fatal("in-use model must not be deleted")
+	st, err := f.CurrentModelInfo("meta")
+	if err != nil {
+		t.Fatalf("meta after role rebind: %v", err)
+	}
+	if !st.Bound || st.ModelID != "deepseek" {
+		t.Fatalf("meta should rebind to remaining model, got %+v", st)
 	}
 
 	// 备胎链是软引用：删除时自动从链里摘掉，不阻塞（否则用户要先逐个清备胎）。
-	if err := f.SetRoleFallback(context.Background(), "meta", []string{"deepseek"}); err != nil {
+	addModelEntry(t, f, types.ModelEntry{ID: "fallback-only", Provider: "openai", Model: "fallback-only", APIKey: "k-f"})
+	if err := f.SetRoleFallback(context.Background(), "meta", []string{"fallback-only"}); err != nil {
 		t.Fatalf("set fallback: %v", err)
 	}
-	if err := f.DeleteModel("deepseek"); err != nil {
+	if err := f.DeleteModel("fallback-only"); err != nil {
 		t.Fatalf("delete fallback-only model: %v", err)
 	}
-	st, _ := f.CurrentModelInfo("meta")
+	st, _ = f.CurrentModelInfo("meta")
 	if len(st.Fallback) != 0 {
 		t.Fatalf("deleted model must be removed from fallback chain: %+v", st)
 	}
@@ -255,7 +258,7 @@ func TestDeleteModelAllowsStaticModelRef(t *testing.T) {
 	}
 }
 
-func TestDeleteModelProtectsMetaOnlyModelRef(t *testing.T) {
+func TestDeleteModelRejectsLastModel(t *testing.T) {
 	cfg := &config.RoleConfigFile{
 		MetaAgent:   config.MetaAgentConfig{ModelConfig: types.AgentModelConfig{ModelRef: "only-model"}},
 		DomainAgent: config.DomainAgentConfig{ModelConfig: types.AgentModelConfig{Provider: "openai", Model: "domain", APIKey: "k"}},
@@ -269,9 +272,7 @@ func TestDeleteModelProtectsMetaOnlyModelRef(t *testing.T) {
 		t.Fatalf("add: %v", err)
 	}
 	f.SetRegistry(store)
-	err = f.DeleteModel("only-model")
-	var inUse *ModelInUseError
-	if !errors.As(err, &inUse) || !strings.Contains(err.Error(), "meta（roles.yaml model_ref") {
-		t.Fatalf("meta-only model_ref should be hard protected, got %v", err)
+	if err := f.DeleteModel("only-model"); !errors.Is(err, ErrLastModel) {
+		t.Fatalf("last model should be protected, got %v", err)
 	}
 }

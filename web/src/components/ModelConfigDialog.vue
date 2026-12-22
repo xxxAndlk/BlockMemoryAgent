@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import type { AddModelRequest, ModelEntryView, RoleModelStatus } from '@/api/models'
+import type { AddModelRequest, ModelEntryView } from '@/api/models'
 
 const props = defineProps<{
   visible: boolean
   /** null = 新增；有值 = 编辑，条目 id 不可变。 */
   model: ModelEntryView | null
-  roles: RoleModelStatus[]
   saving?: boolean
 }>()
 
@@ -122,7 +121,7 @@ function onSave() {
             <h2>{{ editing ? '编辑模型' : '添加模型' }}</h2>
             <span v-if="editing" class="model-id-badge">{{ model?.id }}</span>
           </div>
-          <p>{{ editing ? '更新连接参数与能力元数据，保存后热生效。' : '配置一个可供会话与角色使用的模型条目。' }}</p>
+          <p>{{ editing ? '更新连接参数与能力元数据，保存后热生效。' : '配置一个可供 Bot 使用的模型条目。' }}</p>
         </div>
       </div>
     </template>
@@ -179,7 +178,7 @@ function onSave() {
       <section class="form-section">
         <header class="section-heading">
           <span><el-icon><DataAnalysis /></el-icon></span>
-          <div><h3>上下文与输出</h3><p>声明模型能力，0 表示跟随端点或角色默认。</p></div>
+          <div><h3>上下文与输出</h3><p>声明模型能力，0 表示跟随端点默认。</p></div>
         </header>
         <div class="field-grid">
           <label class="field">
@@ -227,19 +226,12 @@ function onSave() {
         <p v-if="!form.thinking_levels.length" class="inline-note">当前未勾选，保存后仍按默认四档处理。</p>
       </section>
 
-      <!-- 使用范围与描述 -->
+      <!-- 说明 -->
       <section class="form-section">
         <header class="section-heading">
           <span><el-icon><User /></el-icon></span>
-          <div><h3>使用范围与说明</h3><p>控制哪些角色可以主动切换到此模型。</p></div>
+          <div><h3>说明</h3><p>给这个模型写清能力与成本，方便在 Bot 分配时选择。</p></div>
         </header>
-        <label class="field field-full">
-          <span class="field-label">可切换角色 <small>不选择 = 全部角色可用</small></span>
-          <el-select v-model="form.selectable_roles" class="w-full" multiple filterable collapse-tags collapse-tags-tooltip
-                     :max-collapse-tags="4" placeholder="全部角色均可切换使用">
-            <el-option v-for="role in roles" :key="role.role_id" :value="role.role_id" :label="role.role_id" />
-          </el-select>
-        </label>
         <label class="field field-full description-field">
           <span class="field-label">能力与成本说明 <small>可选</small></span>
           <el-input v-model="form.description" type="textarea" :rows="2" maxlength="200" show-word-limit

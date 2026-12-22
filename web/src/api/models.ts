@@ -94,7 +94,7 @@ export function updateModel(id: string, req: UpdateModelRequest): Promise<{ stat
   })
 }
 
-/** 删除模型条目；仍被角色/Bot 引用时后端 409（message 里列出引用来源）。 */
+/** 删除模型条目；Bot 自动跟随默认、角色内部绑定自动重绑；仅实例覆盖/最后一条返回 409。 */
 export function deleteModel(id: string): Promise<{ status: string; id: string }> {
   return fetchJson(`/models/${encodeURIComponent(id)}`, {
     method: 'DELETE',

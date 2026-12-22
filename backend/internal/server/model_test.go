@@ -434,12 +434,18 @@ func TestModelAPIDelete(t *testing.T) {
 		t.Fatalf("delete unused: code=%d body=%s deleted=%v", rec.Code, rec.Body.String(), mgr.deleted)
 	}
 
-	mgr.deleteErr = &model.ModelInUseError{ID: "glm-flash", Users: []string{"角色 meta（主模型）"}}
+	mgr.deleteErr = &model.ModelInUseError{ID: "glm-flash", Users: []string{"Agent sess-1/leaf-1（实例覆盖）"}}
 	rec = doJSON(t, r, http.MethodDelete, "/api/models/glm-flash")
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("delete in use: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "used_by") || !strings.Contains(rec.Body.String(), "角色 meta（主模型）") {
+	if !strings.Contains(rec.Body.String(), "used_by") || !strings.Contains(rec.Body.String(), "实例覆盖") {
 		t.Fatalf("409 body missing used_by: %s", rec.Body.String())
+	}
+
+	mgr.deleteErr = model.ErrLastModel
+	rec = doJSON(t, r, http.MethodDelete, "/api/models/only-model")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "最后一个模型") {
+		t.Fatalf("delete last model: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -196,8 +196,8 @@ func (h *APIHandler) UpdateModelHandler(c *gin.Context) {
 }
 
 // DeleteModelHandler 处理 DELETE /api/models/{id} — 删除模型条目（2026-12-20）。
-// 角色主模型/实例覆盖仍是硬引用（409 + used_by）；Bot 的 model_id 由
-// ModelFactory 的 detachHook 自动清成“跟随 domain”，下一次派发重新取模型。
+// 仅 Agent 实例覆盖仍是硬引用（409 + used_by）；角色主绑定自动重绑到备胎/另一条
+// 模型，Bot 的 model_id 由 detachHook 清成“跟随 domain”，下一次派发重新取模型。
 func (h *APIHandler) DeleteModelHandler(c *gin.Context) {
 	if h.modelMgr == nil {
 		c.String(http.StatusServiceUnavailable, "model manager not initialized")
@@ -219,6 +219,8 @@ func (h *APIHandler) DeleteModelHandler(c *gin.Context) {
 			})
 		case errors.Is(err, model.ErrModelNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"message": err.Error(), "error": err.Error()})
+		case errors.Is(err, model.ErrLastModel):
+			c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "error": err.Error()})
 		default:
 			c.String(http.StatusInternalServerError, "%s", err.Error())
 		}
