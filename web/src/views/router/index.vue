@@ -1,19 +1,14 @@
 <script setup lang="ts">
-// 路由入口页 —— 多任务并行工作台（2026-12-25 重做）。
+// 路由入口页 —— 三栏多任务工作台（2026-12-26）。
 //
-// 旧版的三个真实痛点（用户截图实证）：
-//   1. 进页面被拽回 3 天前卡在 awaiting_child 的僵尸会话（「最近的AI大事」），
-//      刚跑完的新任务反而看不见；
-//   2. 只绑定单个 activeSessionId 串行铺轮次，同时跑几件事时看不到全局进度；
-//   3. 等待态只有一句「正在安排…」，看不到哪些 Bot 在干、干了多久、卡在哪。
-//
-// 新版结构：
-//   ① 顶栏 + 会话切换条（多个并行会话都能一键切换，不再互相覆盖）；
-//   ② 「正在处理 · 待你处理」跨会话并行任务看板（从 tickets 真实状态聚合，
-//      不受当前查看哪个会话限制）；
-//   ③ 当前会话轮次（RouterTurn）+ 实时等待面板（在跑 Bot 卡、已跑时长、
-//      路由正在调的工具/正在说的话）；
-//   ④ 底部输入框：当前会话忙时默认「另开并行会话」发送，不阻塞新任务。
+// 设计依据（联网调研 Manus / Devin Agent Command Center / Cursor Agents Window / AYDesign 多 Agent UX 指南）：
+//   1. Parent surface primacy（父级界面主导）：中间只放「路由和用户」的对话，不把子任务大卡片铺满顶部挤压对话。
+//   2. 左侧任务栏（Manus / Devin Sidebar 范式）：按状态分「进行中 / 待你处理 / 最近会话」分组列会话，
+//      每个会话下挂它名下的活跃/待验收子单，点哪条看哪条；可折叠、可搜索。
+//   3. 右侧实时进度栏（AYDesign Shared Scratchpad 侧边栏）：当前会话各 Bot 任务的实时状态/耗时
+//      与验收、详情入口 + 其它会话正在跑的任务；不占对话纵向空间。
+//   4. 底部任务坞 Working Dock（Manus 底部工作胶囊）：输入框正上方常驻「路由正在做什么 + 实时计时 +
+//      正在干活的 Bot 迷你条」，滚动历史时也看得见。
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -34,7 +29,6 @@ const { recentTurns } = useRouterTurns()
 const text = ref('')
 const submitting = ref(false)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
-/** 当前会话正在跑时，是否追加到当前会话（默认 false = 另开并行会话）。 */
 const appendToBusy = ref(false)
 
 function toSessionEvent(e: StoredSessionEvent): SessionEvent {
@@ -56,189 +50,214 @@ function toSessionEvent(e: StoredSessionEvent): SessionEvent {
 }
 
 const ACTIVE_KEY = 'bma:router-active-session'
+const LEFT_COLLAPSED_KEY = 'bma:router-left-collapsed'
+const RIGHT_OPEN_KEY = 'bma:router-right-open'
+
 const activeSessionId = ref('')
 const activeGoal = ref('')
 const events = ref<SessionEvent[]>([])
 const sessionStatus = ref('')
 const liveStreaming = ref('')
 const sessionInterrupted = ref(false)
-
 let closeStream: (() => void) | null = null
 
-/** 全局时钟（每秒走一次）：驱动「已跑多久」「已等待多久」实时计时。 */
 const nowMs = ref(Date.now())
 let clockTimer: ReturnType<typeof setInterval> | null = null
 
+// 栏开关状态（记忆用户偏好）
+const leftCollapsed = ref(false)
+const rightOpen = ref(true)
+try {
+  leftCollapsed.value = localStorage.getItem(LEFT_COLLAPSED_KEY) === '1'
+  const r = localStorage.getItem(RIGHT_OPEN_KEY)
+  if (r !== null) rightOpen.value = r === '1'
+} catch { /* ignore */ }
+
+function toggleLeft() {
+  leftCollapsed.value = !leftCollapsed.value
+  try { localStorage.setItem(LEFT_COLLAPSED_KEY, leftCollapsed.value ? '1' : '0') } catch { /* ignore */ }
+}
+function expandLeft() {
+  leftCollapsed.value = false
+  try { localStorage.setItem(LEFT_COLLAPSED_KEY, '0') } catch { /* ignore */ }
+}
+function toggleRight() {
+  rightOpen.value = !rightOpen.value
+  try { localStorage.setItem(RIGHT_OPEN_KEY, rightOpen.value ? '1' : '0') } catch { /* ignore */ }
+}
+
+// 窄屏左侧抽屉
+const mobileLeftOpen = ref(false)
+
 // ---------------------------------------------------------------------------
-// 会话列表（多会话并行切换）
+// 数据：会话 + 工单 + Bot
 // ---------------------------------------------------------------------------
 const routerSessions = ref<SessionSummary[]>([])
+const allTickets = ref<TicketRow[]>([])
+const bots = ref<BotSpec[]>([])
+const ticketStatusMap = ref<Record<string, string>>({})
+const ticketReportBotNames = ref<Record<string, string>>({})
+const searchQuery = ref('')
+
+const RUNNING_ST = new Set(['running', 'assigned', 'discussing'])
+const WAIT_HUMAN_ST = new Set(['pending_acceptance', 'waiting_human'])
 
 function isRouterSession(s: SessionSummary): boolean {
   return (s.kind || '') === 'router_home' || (s.kind || '') === 'superagent_home'
 }
 
-function sessionLabel(s: SessionSummary): string {
-  const t = (s.title || s.goal || '').replace(/\s+/g, ' ').trim()
-  return t.length > 18 ? t.slice(0, 18) + '…' : t || '未命名会话'
+function shortTitle(s?: string, max = 24): string {
+  const t = (s || '').replace(/\s+/g, ' ').trim()
+  return t.length > max ? t.slice(0, max) + '…' : t || '未命名任务'
 }
-
-async function refreshRouterSessions() {
-  try {
-    const list = await listSessions(60)
-    routerSessions.value = list.filter(isRouterSession).sort((a, b) =>
-      String(b.started_at || '').localeCompare(String(a.started_at || '')),
-    )
-  } catch { /* 网络抖动保持旧值 */ }
+function sessionTitle(s: SessionSummary, max = 26): string {
+  return shortTitle(s.title || s.goal || '', max)
 }
-
-// ---------------------------------------------------------------------------
-// 跨会话全局任务看板
-// ---------------------------------------------------------------------------
-const allTickets = ref<TicketRow[]>([])
-const bots = ref<BotSpec[]>([])
-const ticketStatusMap = ref<Record<string, string>>({})
-const ticketBotNames = ref<Record<string, string>>({})
-const ticketsLoaded = ref(false)
 
 const botNameById = computed(() => {
   const m: Record<string, string> = {}
   for (const b of bots.value) m[b.id] = b.name
   return m
 })
-
 const sessionTitleById = computed(() => {
   const m: Record<string, string> = {}
-  for (const s of routerSessions.value) m[s.id] = sessionLabel(s)
+  for (const s of routerSessions.value) m[s.id] = sessionTitle(s, 20)
+  return m
+})
+/** 工单 ID → 执行 Bot 显示名（归档 Bot 也能从报告卡拿到真名）。 */
+const ticketBotNames = computed(() => {
+  const m: Record<string, string> = { ...ticketReportBotNames.value }
+  for (const t of allTickets.value) {
+    if (botNameById.value[t.bot_id]) m[t.id] = botNameById.value[t.bot_id]
+  }
   return m
 })
 
-const ACTIVE_TICKET_STATUSES = new Set(['running', 'assigned', 'ready', 'open', 'backlog', 'waiting_human', 'blocked', 'discussing'])
-
-/** 看板展示的工单：所有进行中/待验收 + 最近 24 小时内失败的单。 */
-const boardTickets = computed(() => {
-  const out: TicketRow[] = []
-  for (const t of allTickets.value) {
-    if (t.ticket_kind === 'resident') continue
-    if (t.status === 'pending_acceptance' || ACTIVE_TICKET_STATUSES.has(t.status)) {
-      out.push(t)
-    } else if (t.status === 'failed' || t.status === 'stopped') {
-      const ts = Date.parse(t.updated_at || t.created_at || '')
-      if (!Number.isNaN(ts) && nowMs.value - ts < 24 * 3600 * 1000) out.push(t)
+function syncNamesFromEvents(evs?: SessionEvent[]) {
+  const m = { ...ticketReportBotNames.value }
+  for (const e of evs || events.value) {
+    if ((e.kind || '') !== 'ticket_result') continue
+    let d: any = (e as unknown as { detail?: unknown }).detail
+    if (!d) {
+      try { d = typeof e.detail_json === 'string' ? JSON.parse(e.detail_json) : e.detail_json } catch { d = null }
     }
+    if (d?.ticket_id && d?.bot_name) m[String(d.ticket_id)] = String(d.bot_name)
   }
-  const rank = (st: string) => {
-    if (st === 'running' || st === 'assigned') return 0
-    if (st === 'pending_acceptance' || st === 'waiting_human') return 1
-    if (st === 'ready' || st === 'open' || st === 'backlog') return 2
-    return 3
-  }
-  return out.sort((a, b) => {
-    const r = rank(a.status) - rank(b.status)
-    if (r !== 0) return r
-    return String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
-  })
-})
-
-const runningTickets = computed(() => boardTickets.value.filter((t) => ['running', 'assigned'].includes(t.status)))
-const pendingTickets = computed(() => boardTickets.value.filter((t) => t.status === 'pending_acceptance' || t.status === 'waiting_human'))
-const failedTickets = computed(() => boardTickets.value.filter((t) => ['failed', 'stopped'].includes(t.status)))
-/** 除当前查看会话外，仍在运行或等你回答的路由会话（避免你的任务在别的会话里却看不见）。 */
-const otherBusySessions = computed(() =>
-  routerSessions.value.filter((s) => s.id !== activeSessionId.value && ['running', 'awaiting_clarify', 'awaiting_child'].includes(s.status || '')),
-)
-
-/** 当前会话名下正在执行中的工单（等待面板用）。 */
-const currentSessionActiveTickets = computed(() =>
-  boardTickets.value.filter((t) => t.session_id === activeSessionId.value && ['running', 'assigned', 'ready'].includes(t.status)),
-)
-
-function botLabelForTicket(t: TicketRow): string {
-  if (!t.bot_id) return '待分配 Bot'
-  return botNameById.value[t.bot_id] || ticketBotNames.value[t.id] || t.bot_id.slice(0, 10)
+  ticketReportBotNames.value = m
 }
 
-function fmtElapsed(fromIso?: string): string {
+const activeSessionMeta = computed(() =>
+  routerSessions.value.find((s) => s.id === activeSessionId.value) || null,
+)
+const activeDisplayTitle = computed(() => {
+  if (!activeSessionId.value) return '新任务'
+  if (activeSessionMeta.value) return sessionTitle(activeSessionMeta.value, 40)
+  return shortTitle(activeGoal.value, 40)
+})
+
+const ticketsBySession = computed(() => {
+  const m = new Map<string, TicketRow[]>()
+  for (const t of allTickets.value) {
+    if (t.ticket_kind === 'resident') continue
+    const arr = m.get(t.session_id) || []
+    arr.push(t)
+    m.set(t.session_id, arr)
+  }
+  return m
+})
+
+function sessionStats(sid: string): { running: number; pending: number; failed: number; done: number } {
+  const arr = ticketsBySession.value.get(sid) || []
+  let running = 0, pending = 0, failed = 0, done = 0
+  for (const t of arr) {
+    if (RUNNING_ST.has(t.status)) running++
+    else if (WAIT_HUMAN_ST.has(t.status)) pending++
+    else if (t.status === 'failed' || t.status === 'stopped') failed++
+    else if (t.status === 'done') done++
+  }
+  return { running, pending, failed, done }
+}
+
+function sidebarChildTickets(sid: string): TicketRow[] {
+  return (ticketsBySession.value.get(sid) || []).filter((t) => RUNNING_ST.has(t.status) || WAIT_HUMAN_ST.has(t.status)).slice(0, 3)
+}
+
+interface SidebarGroup { label: string; tone: string; items: SessionSummary[] }
+
+const sidebarGroups = computed<SidebarGroup[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const list = routerSessions.value.filter((s) => !q || (s.title || '').toLowerCase().includes(q) || (s.goal || '').toLowerCase().includes(q))
+  const running: SessionSummary[] = []
+  const pending: SessionSummary[] = []
+  const recent: SessionSummary[] = []
+  for (const s of list) {
+    const st = s.status || ''
+    const stat = sessionStats(s.id)
+    if (st === 'running' || st === 'awaiting_child' || stat.running > 0) running.push(s)
+    else if (st === 'awaiting_clarify' || stat.pending > 0) pending.push(s)
+    else recent.push(s)
+  }
+  return [
+    { label: '进行中', tone: 'c-run', items: running },
+    { label: '待你处理', tone: 'c-warn', items: pending },
+    { label: '最近会话', tone: 'text-ink-3', items: recent.slice(0, 15) },
+  ]
+})
+
+const allRunningCount = computed(() => allTickets.value.filter((t) => t.ticket_kind !== 'resident' && (t.status === 'running' || t.status === 'assigned')).length)
+const allPendingCount = computed(() => allTickets.value.filter((t) => t.ticket_kind !== 'resident' && t.status === 'pending_acceptance').length)
+
+const currentTickets = computed(() => {
+  const arr = (ticketsBySession.value.get(activeSessionId.value) || []).filter((t) => t.ticket_kind !== 'resident')
+  const rank = (st: string) => (RUNNING_ST.has(st) ? 0 : WAIT_HUMAN_ST.has(st) ? 1 : st === 'failed' ? 2 : 3)
+  return [...arr].sort((a, b) => rank(a.status) - rank(b.status) || String(b.created_at || '').localeCompare(String(a.created_at || '')))
+})
+const currentRunningTickets = computed(() => currentTickets.value.filter((t) => RUNNING_ST.has(t.status)))
+
+const otherRunningTickets = computed(() =>
+  allTickets.value.filter((t) => t.ticket_kind !== 'resident' && t.session_id !== activeSessionId.value && ['running', 'assigned'].includes(t.status)).slice(0, 8),
+)
+
+function ticketBotName(t: TicketRow): string {
+  if (!t.bot_id) return '待分配 Bot'
+  return botNameById.value[t.bot_id] || ticketReportBotNames.value[t.id] || t.bot_id.slice(0, 10)
+}
+
+function fmtDuration(fromIso?: string): string {
   if (!fromIso) return ''
   const ts = Date.parse(fromIso)
   if (Number.isNaN(ts)) return ''
-  let sec = Math.max(0, Math.floor((nowMs.value - ts) / 1000))
-  if (sec >= 86400) {
-    const d = Math.floor(sec / 86400)
-    const h = Math.floor((sec % 86400) / 3600)
-    return `已 ${d}天${h}小时`
-  }
+  const sec = Math.max(0, Math.floor((nowMs.value - ts) / 1000))
+  if (sec >= 86400) return `${Math.floor(sec / 86400)}天前`
+  if (sec >= 3600) return `${Math.floor(sec / 3600)}时${Math.floor((sec % 3600) / 60)}分`
   const m = Math.floor(sec / 60)
   const s = sec % 60
   return m > 0 ? `${m}分${String(s).padStart(2, '0')}秒` : `${s}秒`
 }
-
-
-
-async function refreshGlobalTickets() {
-  try {
-    const [tRes, bRes] = await Promise.all([
-      listTickets({ limit: 200 }),
-      bots.value.length ? Promise.resolve(null) : listBots().catch(() => null),
-    ])
-    if (bRes) bots.value = bRes.bots || []
-    allTickets.value = tRes.tickets || []
-    ticketsLoaded.value = true
-    const nextStatus: Record<string, string> = { ...ticketStatusMap.value }
-    const nextNames: Record<string, string> = { ...ticketBotNames.value }
-    for (const t of allTickets.value) {
-      nextStatus[t.id] = t.status
-      if (t.bot_id) nextNames[t.bot_id] = botNameById.value[t.bot_id] || nextNames[t.bot_id] || ''
-    }
-    ticketStatusMap.value = nextStatus
-    ticketBotNames.value = nextNames
-  } catch { /* 下次周期再试 */ }
+function fmtClock(ts?: string): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+function statusDotClass(st: string): string {
+  if (st === 'running' || st === 'assigned') return 'bg-cyan-400 dot-live'
+  if (st === 'pending_acceptance' || st === 'awaiting_child' || st === 'waiting_human' || st === 'awaiting_clarify') return 'bg-amber-400'
+  if (st === 'done' || st === 'completed') return 'bg-emerald-500'
+  if (st === 'failed' || st === 'error' || st === 'stopped') return 'bg-rose-500'
+  return 'bg-slate-500/60'
 }
 
-// 每 5 秒兜底轮询全局工单与会话状态（SSE 只覆盖当前查看会话）。
-let pollTimer: ReturnType<typeof setInterval> | null = null
-function startPolling() {
-  if (pollTimer) return
-  pollTimer = setInterval(async () => {
-    void refreshGlobalTickets()
-    if (activeSessionId.value && (running.value || sessionStatus.value === 'completed')) {
-      try {
-        const s = await getSession(activeSessionId.value)
-        const st = s.status || ''
-        if (st && st !== sessionStatus.value) {
-          sessionStatus.value = st
-          if (st !== 'running') {
-            try {
-              const bak = await listSessionEvents(activeSessionId.value)
-              if (bak.events.length > events.value.length) events.value = bak.events.map(toSessionEvent)
-            } catch { /* ignore */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
-  }, 5000)
-}
-
-// 事件流工单变更防抖刷新
-let ticketRefreshTimer: ReturnType<typeof setTimeout> | null = null
-function scheduleTicketRefresh() {
-  if (ticketRefreshTimer) clearTimeout(ticketRefreshTimer)
-  ticketRefreshTimer = setTimeout(() => {
-    ticketRefreshTimer = null
-    void refreshGlobalTickets()
-    void refreshRouterSessions()
-  }, 600)
-}
-
-// 报告卡点开详情：本页右侧抽屉直接展示（不跳走、不丢上下文）。
+// ---------------------------------------------------------------------------
+// 详情抽屉 & 快捷操作
+// ---------------------------------------------------------------------------
 const drawerTicketId = ref('')
 const drawerOpen = computed({
   get: () => !!drawerTicketId.value,
   set: (v: boolean) => { if (!v) drawerTicketId.value = '' },
 })
-function openTicketDrawer(ticketId: string) {
-  drawerTicketId.value = ticketId
-}
+function openTicketDrawer(ticketId: string) { drawerTicketId.value = ticketId }
+
 function goWorkerDetail(ticketId?: string) {
   const tid = ticketId || drawerTicketId.value
   const tk = allTickets.value.find((t) => t.id === tid)
@@ -249,24 +268,22 @@ function goWorkerDetail(ticketId?: string) {
   void router.push({ path: '/workers/detail', query: q })
 }
 
-// 看板内快捷验收/重派（点了立即刷新，状态不会卡住）
 const quickActing = ref('')
-async function quickCommand(t: TicketRow, cmd: 'accept' | 'return' | 'retry' | 'cancel', note = '') {
+async function quickCommand(t: TicketRow, cmd: 'accept' | 'retry' | 'return', note = '') {
   if (quickActing.value) return
-  if (cmd === 'return' && !note) {
-    // 需要退回原因 → 打开详情抽屉让用户填
-    openTicketDrawer(t.id)
-    return
-  }
+  if (cmd === 'return' && !note) { openTicketDrawer(t.id); return }
   quickActing.value = t.id + ':' + cmd
   try {
     await commandTicket(t.id, cmd, note)
     await refreshGlobalTickets()
     if (t.session_id === activeSessionId.value) {
       const bak = await listSessionEvents(activeSessionId.value).catch(() => null)
-      if (bak && bak.events.length > events.value.length) events.value = bak.events.map(toSessionEvent)
+      if (bak && bak.events.length > events.value.length) {
+        events.value = bak.events.map(toSessionEvent)
+        syncNamesFromEvents()
+      }
     }
-    ElMessage.success(cmd === 'accept' ? '已验收通过' : cmd === 'retry' ? '已重新派活' : cmd === 'cancel' ? '已取消' : '已提交')
+    ElMessage.success(cmd === 'accept' ? '已验收通过' : cmd === 'retry' ? '已重新派活' : '已提交')
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : String(e))
   } finally {
@@ -275,7 +292,7 @@ async function quickCommand(t: TicketRow, cmd: 'accept' | 'return' | 'retry' | '
 }
 
 // ---------------------------------------------------------------------------
-// 当前会话轮次与流
+// 轮次与流式
 // ---------------------------------------------------------------------------
 interface RawTurn { startIndex: number; events: SessionEvent[] }
 
@@ -284,64 +301,56 @@ const allTurns = computed<RawTurn[]>(() => {
   let cur: RawTurn | null = null
   for (let i = 0; i < events.value.length; i++) {
     const ev = events.value[i]
-    if (ev.type === 'user_message') {
-      cur = { startIndex: i, events: [ev] }
-      out.push(cur)
-      continue
-    }
+    if (ev.type === 'user_message') { cur = { startIndex: i, events: [ev] }; out.push(cur); continue }
     if (cur) cur.events.push(ev)
   }
   return out
 })
-
 const visibleTurns = computed(() => {
   const n = recentTurns.value
-  if (n <= 0) return allTurns.value
-  return allTurns.value.slice(-n)
+  return n <= 0 ? allTurns.value : allTurns.value.slice(-n)
 })
 const hiddenCount = computed(() => Math.max(0, allTurns.value.length - visibleTurns.value.length))
-const hasWork = computed(() => allTurns.value.length > 0 || running.value)
-const running = computed(() => ['running', 'awaiting_clarify', 'awaiting_child'].includes(sessionStatus.value))
+const hasWork = computed(() => allTurns.value.length > 0 || ['running', 'awaiting_child'].includes(sessionStatus.value))
 const canSubmit = computed(() => text.value.trim() !== '' && !submitting.value)
-
-/** 当前会话是否在真正执行一轮（区别于 awaiting_child 在等 Worker）。 */
 const routerBusyTurn = computed(() => sessionStatus.value === 'running' || sessionStatus.value === 'awaiting_clarify')
+const isWorking = computed(() => routerBusyTurn.value || sessionStatus.value === 'awaiting_child')
 
-/** 路由正在干什么（等待横幅标题与动态小字）。 */
-const livePhaseTitle = computed(() => {
-  if (sessionStatus.value === 'awaiting_clarify') return '路由在等你回答一个问题'
-  if (sessionStatus.value === 'awaiting_child') {
-    const n = currentSessionActiveTickets.value.length || Math.max(1, runningTickets.value.filter((t) => t.session_id === activeSessionId.value).length)
-    return n > 1 ? `Worker 正在并行处理 ${n} 项任务` : 'Worker 正在执行任务'
-  }
-  if (sessionStatus.value === 'running') return allTurns.value.length ? '路由正在安排 / 处理你的需求' : '路由正在启动…'
-  return ''
-})
-
-const lastRouterActivity = computed(() => {
-  for (let i = events.value.length - 1; i >= 0; i--) {
-    const e = events.value[i]
-    const k = e.kind || e.type || ''
-    if (k === 'tool_call' && e.tool) {
-      const friendly: Record<string, string> = {
-        create_ticket: '正在创建工单…', assign_ticket: '正在把活派给 Bot…', create_worker: '正在组建新 Worker…',
-        review_ticket: '正在验收工单…', report_to_user: '正在整理给你的回复…', list_bots: '正在查看谁有空…',
-        get_ticket: '正在核对工单状态…',
-      }
-      return friendly[e.tool] || `正在调用工具 ${e.tool}…`
-    }
-    if (k === 'assistant_text' && e.message) return e.message
-  }
-  return liveStreaming.value || '理解需求、拆分任务、匹配合适的 Bot（推理模型思考可能需要十几秒）…'
-})
-
-/** 本轮会话开始执行的时间（取最后一条 user_message 时间），用于「本轮已处理 X」计时。 */
 const currentTurnStartedAt = computed(() => {
   for (let i = events.value.length - 1; i >= 0; i--) {
     if (events.value[i].type === 'user_message') return events.value[i].timestamp
   }
-  return events.value[0]?.timestamp || ''
+  return activeSessionMeta.value?.started_at || events.value[0]?.timestamp || ''
 })
+
+const dockPhaseLabel = computed(() => {
+  if (sessionStatus.value === 'awaiting_clarify') return '路由在等你回答'
+  if (routerBusyTurn.value) {
+    const tool = latestToolCall()
+    if (tool) return `正在${tool}…`
+    return '路由正在思考 / 拆解任务…'
+  }
+  if (sessionStatus.value === 'awaiting_child') {
+    const n = currentRunningTickets.value.length
+    return n > 1 ? `${n} 个 Worker 正在并行干活` : n === 1 ? 'Worker 正在执行任务' : '路由在等 Worker 回执'
+  }
+  return ''
+})
+
+function latestToolCall(): string {
+  for (let i = events.value.length - 1; i >= 0; i--) {
+    const e = events.value[i]
+    if ((e.kind || '') === 'tool_call' && e.tool) {
+      const map: Record<string, string> = {
+        create_ticket: '创建工单', assign_ticket: '派工给 Bot', create_worker: '组建新 Worker',
+        review_ticket: '验收工单', report_to_user: '写给你的回话', list_bots: '查看 Bot 名册', get_ticket: '查工单状态',
+      }
+      return map[e.tool] || `调用 ${e.tool}`
+    }
+    if (e.kind === 'router_reply' || e.type === 'agent_done') break
+  }
+  return ''
+}
 
 function attachStream(sessionId: string) {
   closeStream?.()
@@ -353,42 +362,88 @@ function attachStream(sessionId: string) {
         events.value = snap.events || []
         sessionStatus.value = snap.status || ''
         if (snap.goal) activeGoal.value = snap.goal
+        syncNamesFromEvents()
         return
       }
       events.value = mergeEvent(events.value, ev)
+      if ((ev.kind || '') === 'ticket_result') syncNamesFromEvents()
       if (ev.type === 'agent_done') sessionStatus.value = 'completed'
       const k = ev.kind || ev.type || ''
-      if (k === 'ticket_status' || k === 'ticket_result') scheduleTicketRefresh()
+      if (k === 'ticket_status' || k === 'ticket_result') scheduleRefresh()
     },
     (finalStatus) => { if (finalStatus) sessionStatus.value = finalStatus },
-    () => { /* 内部自动重连 */ },
+    () => { /* auto reconnect */ },
     (d) => { liveStreaming.value = d.streaming_text || '' },
   )
 }
 
-function eventKey(ev: SessionEvent): string {
-  return `${ev.type}|${ev.timestamp}|${ev.message}`
-}
-
+function eventKey(ev: SessionEvent): string { return `${ev.type}|${ev.timestamp}|${ev.message}` }
 function mergeEvent(list: SessionEvent[], ev: SessionEvent): SessionEvent[] {
   const k = eventKey(ev)
   const i = list.findIndex((e) => eventKey(e) === k)
-  if (i >= 0) {
-    const next = list.slice()
-    next[i] = ev
-    return next
-  }
+  if (i >= 0) { const n = list.slice(); n[i] = ev; return n }
   return [...list, ev]
 }
 
-async function refreshCurrentEventsFromStore(sid: string) {
-  try {
-    const bak = await listSessionEvents(sid)
-    if (bak.events.length > events.value.length) events.value = bak.events.map(toSessionEvent)
-  } catch { /* ignore */ }
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleRefresh() {
+  if (refreshTimer) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void refreshGlobalTickets()
+    void refreshRouterSessions()
+  }, 700)
 }
 
-/** 切到某个已存在的会话。 */
+async function refreshRouterSessions() {
+  try {
+    const list = await listSessions(60)
+    routerSessions.value = list.filter(isRouterSession).sort((a, b) =>
+      String(b.started_at || '').localeCompare(String(a.started_at || '')),
+    )
+  } catch { /* keep old */ }
+}
+
+async function refreshGlobalTickets() {
+  try {
+    const [tRes, bRes] = await Promise.all([
+      listTickets({ limit: 200 }),
+      bots.value.length ? Promise.resolve(null) : listBots().catch(() => null),
+    ])
+    if (bRes) bots.value = bRes.bots || []
+    allTickets.value = tRes.tickets || []
+    const nextStatus: Record<string, string> = {}
+    for (const t of allTickets.value) nextStatus[t.id] = t.status
+    ticketStatusMap.value = nextStatus
+  } catch { /* next tick */ }
+}
+
+let pollTimer: ReturnType<typeof setInterval> | null = null
+function startPolling() {
+  pollTimer = setInterval(async () => {
+    void refreshGlobalTickets()
+    if (activeSessionId.value) {
+      try {
+        const s = await getSession(activeSessionId.value)
+        const st = s.status || ''
+        if (st && st !== sessionStatus.value) {
+          const wasRunning = sessionStatus.value === 'running'
+          sessionStatus.value = st
+          if (wasRunning || st !== 'running') {
+            try {
+              const bak = await listSessionEvents(activeSessionId.value)
+              if (bak.events.length > events.value.length) {
+                events.value = bak.events.map(toSessionEvent)
+                syncNamesFromEvents()
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }, 5000)
+}
+
 async function switchSession(sessionId: string, updateStorage = true) {
   if (!sessionId) return
   closeStream?.()
@@ -397,6 +452,7 @@ async function switchSession(sessionId: string, updateStorage = true) {
   liveStreaming.value = ''
   sessionInterrupted.value = false
   events.value = []
+  mobileLeftOpen.value = false
   try {
     const sess = await getSession(sessionId)
     const st = sess.status || ''
@@ -404,20 +460,29 @@ async function switchSession(sessionId: string, updateStorage = true) {
     sessionStatus.value = st
     sessionInterrupted.value = st === 'error'
     let restored = sess.events || []
-    if (restored.length < 5 || st !== 'running') {
-      try {
-        const bak = await listSessionEvents(sessionId)
-        if (bak.events.length > restored.length) restored = bak.events.map(toSessionEvent)
-      } catch { /* ignore */ }
-    }
+    try {
+      const bak = await listSessionEvents(sessionId)
+      if (bak.events.length > restored.length) restored = bak.events.map(toSessionEvent)
+    } catch { /* ignore */ }
     events.value = restored
+    syncNamesFromEvents(restored)
     if (updateStorage) {
       try { localStorage.setItem(ACTIVE_KEY, sessionId) } catch { /* ignore */ }
     }
     attachStream(sessionId)
+    void nextTick(scrollToBottom)
   } catch (e) {
     ElMessage.error('加载会话失败：' + (e instanceof Error ? e.message : String(e)))
   }
+}
+
+function onSidebarTicketClick(t: TicketRow) {
+  if (t.session_id && t.session_id !== activeSessionId.value) {
+    void switchSession(t.session_id).then(() => openTicketDrawer(t.id))
+  } else {
+    openTicketDrawer(t.id)
+  }
+  mobileLeftOpen.value = false
 }
 
 async function submit() {
@@ -425,7 +490,6 @@ async function submit() {
   if (!goal || submitting.value) return
   submitting.value = true
   try {
-    // 当前会话路由正在处理中且用户没勾选「追加到当前会话」→ 另开独立并行会话，互不阻塞。
     const openParallel = !activeSessionId.value || (sessionStatus.value === 'running' && !appendToBusy.value)
     if (openParallel) {
       const sess = await createSession(
@@ -441,14 +505,13 @@ async function submit() {
       attachStream(sess.id)
       void refreshRouterSessions()
       if (goal === text.value.trim()) text.value = ''
-      scrollToBottom()
+      void nextTick(scrollToBottom)
     } else {
       await sendMessage(activeSessionId.value, goal)
       sessionStatus.value = 'running'
       try { localStorage.setItem(ACTIVE_KEY, activeSessionId.value) } catch { /* ignore */ }
-      const sent = goal
-      if (sent === text.value.trim()) text.value = ''
-      scrollToBottom()
+      if (goal === text.value.trim()) text.value = ''
+      void nextTick(scrollToBottom)
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -466,13 +529,13 @@ function startNew() {
   sessionStatus.value = ''
   liveStreaming.value = ''
   sessionInterrupted.value = false
+  mobileLeftOpen.value = false
   try { localStorage.removeItem(ACTIVE_KEY) } catch { /* ignore */ }
   void nextTick(() => inputRef.value?.focus())
 }
 
 function onClarifySent() {
   sessionStatus.value = 'running'
-  void refreshCurrentEventsFromStore(activeSessionId.value)
   setTimeout(() => void refreshGlobalTickets(), 800)
 }
 
@@ -490,46 +553,23 @@ function scrollToBottom() {
 watch(() => [allTurns.value.length, events.value.length], () => { void nextTick(scrollToBottom) })
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    void submit()
-  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void submit() }
 }
 
-/**
- * 默认该打开哪个会话（修「进来看到的是 3 天前的僵尸会话而不是刚做的任务」）：
- *   优先级：1) 正在跑一轮的路由（running，按开始时间最新）；
- *           2) 在等用户回答（awaiting_clarify）；
- *           3) 最近 30 分钟内仍在等子任务的会话（awaiting_child，且非陈旧僵尸）；
- *           4) 已完成的最近会话（completed —— 用户刚跑完的任务回来就该看到它）；
- *           5) 最近一个路由会话。
- */
 function pickDefaultSession(list: SessionSummary[]): string {
   const now = Date.now()
-  const buckets: Record<string, SessionSummary[]> = { 0: [], 1: [], 2: [], 3: [], 4: [] }
+  const b: Record<string, SessionSummary[]> = { 0: [], 1: [], 2: [], 3: [], 4: [] }
   for (const s of list) {
-    if (!isRouterSession(s)) continue
     const st = s.status || ''
     const ts = Date.parse(s.started_at || '') || 0
-    const ageMs = now - ts
-    if (st === 'running') buckets[0].push(s)
-    else if (st === 'awaiting_clarify') buckets[1].push(s)
-    else if (st === 'awaiting_child' && ageMs < 30 * 60 * 1000) buckets[2].push(s)
-    else if (st === 'completed') buckets[3].push(s)
-    else buckets[4].push(s)
+    if (st === 'running') b[0].push(s)
+    else if (st === 'awaiting_clarify') b[1].push(s)
+    else if (st === 'awaiting_child' && now - ts < 30 * 60 * 1000) b[2].push(s)
+    else if (st === 'completed') b[3].push(s)
+    else b[4].push(s)
   }
-  for (const k of [0, 1, 2, 3, 4]) {
-    if (buckets[k].length) return buckets[k][0].id
-  }
+  for (const k of [0, 1, 2, 3, 4]) if (b[k].length) return b[k][0].id
   return ''
-}
-
-function statusDotClass(st: string) {
-  if (st === 'running' || st === 'assigned') return 'bg-cyan-400 animate-pulse'
-  if (st === 'pending_acceptance' || st === 'awaiting_child' || st === 'waiting_human') return 'bg-amber-400'
-  if (st === 'done' || st === 'completed') return 'bg-emerald-500'
-  if (st === 'failed' || st === 'error') return 'bg-rose-500'
-  return 'bg-slate-400'
 }
 
 onMounted(async () => {
@@ -547,28 +587,20 @@ onMounted(async () => {
     void router.replace({ path: '/router' })
     return
   }
-
-  // 先看 localStorage 记忆点是否还值得恢复：
-  // 若记忆点是个陈旧会话（如 3 天前 awaiting_child）而列表里有更新鲜的活动/已完成会话，优先展示新鲜的。
   let saved = ''
   try { saved = localStorage.getItem(ACTIVE_KEY) || '' } catch { saved = '' }
   if (saved) {
     try {
       const sess = await getSession(saved)
       const st = sess.status || ''
-      const staleAwaiting = st === 'awaiting_child' || st === 'error'
-      if (staleAwaiting) {
+      if (st === 'awaiting_child' || st === 'error') {
         const better = pickDefaultSession(routerSessions.value)
-        if (better && better !== saved) {
-          await switchSession(better)
-          return
-        }
+        if (better && better !== saved) { await switchSession(better); return }
       }
       await switchSession(saved, false)
       return
-    } catch { /* 落到默认挑选 */ }
+    } catch { /* fallthrough */ }
   }
-
   const pick = pickDefaultSession(routerSessions.value)
   if (pick) await switchSession(pick)
 })
@@ -577,249 +609,295 @@ onUnmounted(() => {
   closeStream?.()
   if (clockTimer) clearInterval(clockTimer)
   if (pollTimer) clearInterval(pollTimer)
-  if (ticketRefreshTimer) clearTimeout(ticketRefreshTimer)
+  if (refreshTimer) clearTimeout(refreshTimer)
 })
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto flex flex-col items-center px-4 lg:px-8 py-3">
-    <div class="wb-stage wb-stage-wide w-full flex-1 min-h-0 flex flex-col px-5 py-3">
-      <span class="wb-stage-top" />
-      <span class="wb-stage-grid" />
-      <span class="wb-stage-corner wb-stage-corner-tl" />
-      <span class="wb-stage-corner wb-stage-corner-tr" />
-      <span class="wb-stage-corner wb-stage-corner-bl" />
-      <span class="wb-stage-corner wb-stage-corner-br" />
-      <span class="wb-stage-rail-right" />
-
-      <!-- 顶栏：标题 + 实时统计 + 新会话 -->
-      <div class="shrink-0 flex items-center gap-3 pb-2.5 border-b border-line/60 relative z-10">
-        <span class="wb-avatar-router !w-7 !h-7">
-          <el-icon class="text-xs"><Compass /></el-icon>
-        </span>
-        <div class="flex items-baseline gap-2 min-w-0">
-          <span class="text-[14px] font-semibold text-ink">路由工作台</span>
-          <span class="text-[11.5px] text-ink-3 hidden sm:inline">同时安排几件事也没问题，进度都在这里汇总</span>
-        </div>
-        <div class="ml-auto flex items-center gap-2.5 text-[11.5px] shrink-0">
-          <span v-if="runningTickets.length" class="inline-flex items-center gap-1.5 text-cyan-400">
-            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />进行中 {{ runningTickets.length }}
-          </span>
-          <span v-if="pendingTickets.length" class="text-amber-400">待你验收 {{ pendingTickets.length }}</span>
-          <span v-if="failedTickets.length" class="text-rose-400">失败/中断 {{ failedTickets.length }}</span>
-          <button type="button" class="wb-btn-ghost !py-1 !px-2.5 text-xs" @click="startNew">＋ 新任务</button>
-        </div>
+  <div class="h-full flex flex-col overflow-hidden">
+    <!-- 顶栏（紧凑单行） -->
+    <header class="shrink-0 h-12 px-4 flex items-center gap-3 border-b border-line bg-card/40">
+      <button type="button" class="w-7 h-7 rounded flex items-center justify-center text-ink-2 hover:text-ink hover:bg-hover transition-colors"
+              title="展开 / 收起任务栏" @click="toggleLeft">
+        <el-icon class="text-base"><List /></el-icon>
+      </button>
+      <div class="flex items-baseline gap-2.5 min-w-0">
+        <span class="text-[14px] font-semibold text-ink shrink-0">路由工作台</span>
+        <span class="text-[12px] text-ink-3 truncate hidden md:inline">把任务交给路由，多件事可同时推进</span>
       </div>
-
-      <!-- ① 多会话切换条（并行会话一目了然） -->
-      <div v-if="routerSessions.length || activeSessionId" class="shrink-0 flex items-center gap-1.5 py-2 overflow-x-auto relative z-10">
-        <span class="text-[11px] text-ink-3 shrink-0 mr-1">会话</span>
-        <button
-          v-for="s in routerSessions.slice(0, 8)"
-          :key="s.id"
-          type="button"
-          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] border transition-colors shrink-0 max-w-[230px]"
-          :class="s.id === activeSessionId
-            ? 'border-primary bg-primary-soft text-primary'
-            : 'border-line/70 text-ink-2 hover:border-line-strong hover:text-ink'"
-          :title="(s.title || s.goal || '') + ' · ' + s.status"
-          @click="switchSession(s.id)"
-        >
-          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="statusDotClass(s.status)" />
-          <span class="truncate">{{ sessionLabel(s) }}</span>
+      <div class="ml-auto flex items-center gap-3 text-[12px] shrink-0">
+        <button v-if="allRunningCount" type="button" class="c-run hover:underline" @click="expandLeft">
+          {{ allRunningCount }} 项进行中
         </button>
+        <button v-if="allPendingCount" type="button" class="c-warn hover:underline" @click="expandLeft">{{ allPendingCount }} 项待验收</button>
+        <button type="button" class="wb-btn-grad !py-1 !px-3 text-xs" @click="startNew">＋ 新任务</button>
       </div>
+    </header>
 
-      <!-- 其它正在处理/待你回答的会话提醒 -->
-      <div v-if="otherBusySessions.length" class="shrink-0 mb-2 rounded-btn border border-cyan-500/25 bg-cyan-500/5 px-3 py-1.5 flex items-center gap-2 flex-wrap text-[12px] relative z-10">
-        <span class="text-cyan-400 shrink-0">●</span>
-        <span class="text-ink-2 shrink-0">其它会话还有正在处理的事：</span>
-        <button
-          v-for="s in otherBusySessions"
-          :key="`ob-${s.id}`"
-          type="button"
-          class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-line/70 bg-card hover:border-primary text-ink-2 max-w-[260px]"
-          @click="switchSession(s.id)"
-        >
-          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="statusDotClass(s.status)" />
-          <span class="truncate">{{ sessionLabel(s) }}</span>
-          <span class="text-[10.5px] shrink-0" :class="s.status === 'awaiting_clarify' ? 'text-amber-400' : 'text-cyan-400'">
-            {{ s.status === 'awaiting_clarify' ? '待你回答' : '运行中' }}
-          </span>
-        </button>
-      </div>
-
-      <!-- ② 跨会话并行任务看板（有进行中的活、待验收或失败单时显示） -->
-      <div v-if="boardTickets.length" class="shrink-0 rounded-card border border-line bg-sunken/40 mb-2.5 relative z-10">
-        <div class="flex items-center justify-between px-3 pt-2 pb-1.5">
-          <div class="flex items-center gap-3 text-[12px]">
-            <span class="font-medium text-ink">正在处理 · 待你处理</span>
-            <span class="text-[11px] text-ink-3">跨会话实时同步 · 每 5 秒自动刷新</span>
-          </div>
-          <button type="button" class="text-[11.5px] text-primary hover:text-primary-hover" @click="router.push('/tickets')">
-            全部任务 ›
-          </button>
+    <!-- 三栏主体 -->
+    <div class="flex-1 min-h-0 flex relative">
+      <!-- ① 左侧任务栏（桌面静态） -->
+      <aside
+        class="shrink-0 border-r border-line bg-card/30 flex-col transition-all duration-200 z-20"
+        :class="leftCollapsed ? 'lg:w-0 lg:border-r-0 overflow-hidden lg:flex' : 'lg:w-[272px] lg:flex lg:border-r hidden'"
+      >
+        <div class="px-3 pt-3 pb-2 flex items-center gap-2">
+          <span class="text-[12px] font-semibold text-ink">任务</span>
+          <span class="text-[11px] text-ink-3">{{ routerSessions.length }}</span>
+          <button type="button" class="ml-auto text-[11.5px] text-primary hover:text-primary-hover" @click="startNew">＋ 新会话</button>
         </div>
-        <div class="px-3 pb-2.5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-[220px] overflow-y-auto">
-          <div
-            v-for="t in boardTickets.slice(0, 12)"
-            :key="t.id"
-            class="rounded-card border px-3 py-2 cursor-pointer transition-colors group"
-            :class="t.session_id === activeSessionId
-              ? 'border-primary/40 bg-primary-soft/20 hover:border-primary'
-              : 'border-line/80 bg-card/60 hover:border-line-strong'"
-            @click="openTicketDrawer(t.id)"
-          >
-            <div class="flex items-center gap-2">
-              <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="statusDotClass(t.status)" />
-              <span class="text-[12.5px] font-medium text-ink truncate flex-1" :title="t.title">{{ t.title || t.goal }}</span>
-              <span class="text-[11px] shrink-0" :class="ticketStatusMeta(t.status).type === 'success' ? 'text-emerald-500' : t.status === 'failed' ? 'text-rose-400' : t.status === 'pending_acceptance' ? 'text-amber-400' : 'text-primary'">
-                {{ ticketStatusMeta(t.status).label }}
-              </span>
-            </div>
-            <div class="flex items-center gap-2 mt-1.5 text-[11px] text-ink-3">
-              <span class="truncate">{{ botLabelForTicket(t) }}</span>
-              <span v-if="t.session_id" class="truncate text-ink-3/80">· {{ sessionTitleById[t.session_id] || '历史会话' }}</span>
-              <span v-if="['running', 'assigned'].includes(t.status)" class="ml-auto tabular-nums text-cyan-400/90 shrink-0">{{ fmtElapsed(t.updated_at) }}</span>
-            </div>
-            <div class="flex items-center gap-2 mt-2" @click.stop>
-              <button v-if="t.status === 'pending_acceptance'" type="button" class="wb-btn-grad !py-0.5 !px-2 text-[11px]"
-                      :disabled="!!quickActing" @click="quickCommand(t, 'accept')">验收</button>
-              <button v-if="t.status === 'pending_acceptance'" type="button" class="text-[11px] text-ink-3 hover:text-ink px-1"
-                      @click="openTicketDrawer(t.id)">详情/退回</button>
-              <button v-if="t.status === 'failed' || t.status === 'stopped'" type="button" class="wb-btn-ghost !py-0.5 !px-2 text-[11px]"
-                      :disabled="!!quickActing" @click="quickCommand(t, 'retry')">重新派活</button>
-              <button v-if="t.status !== 'pending_acceptance'" type="button" class="text-[11px] text-primary/90 hover:text-primary ml-auto"
-                      @click="openTicketDrawer(t.id)">查看详情 ›</button>
-            </div>
+        <div class="px-3 pb-2">
+          <div class="flex items-center gap-1.5 px-2 py-1 rounded border border-line bg-sunken/60">
+            <el-icon class="text-xs text-ink-3"><Search /></el-icon>
+            <input v-model="searchQuery" placeholder="搜索任务…" class="w-full bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-3" />
           </div>
         </div>
-      </div>
-
-      <!-- ③ 主体区：当前会话轮次 + 实时等待态 -->
-      <div class="flex-1 min-h-0 flex flex-col relative z-10">
-        <!-- 空闲态：只有当前会话还没话但看板有任务时给一行说明；完全无任务时才放大徽标 -->
-        <div v-if="!hasWork && !boardTickets.length" class="flex-1 flex flex-col items-center justify-center">
-          <div class="w-full max-w-[640px] flex flex-col items-center">
-            <div class="router-mark">
-              <span class="ring-outer" /><span class="ring-dash" />
-              <span class="sat sat-cyan" /><span class="sat sat-pink" />
-              <span class="core"><el-icon class="text-[17px]"><Compass /></el-icon></span>
-            </div>
-            <h1 class="hero-title text-2xl font-semibold tracking-tight mt-4 text-center leading-[1.3]">有什么要我做的？</h1>
-            <p class="text-[13.5px] text-ink-2 mt-3 text-center">
-              我来拆活、找人、盯着做完；可以同时派几件不同的事，我会并行推进，做完给你结论。
-            </p>
-          </div>
-        </div>
-
-        <div v-else ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto pr-1">
-          <!-- 当前查看的会话头（多会话时明确告诉用户现在在看哪一段对话） -->
-          <div v-if="activeSessionId" class="flex items-center gap-2 text-[11.5px] text-ink-3 mb-2 px-1">
-            <span class="px-1.5 py-0.5 rounded bg-card border border-line/60">正在查看</span>
-            <span class="text-ink-2 truncate" :title="activeGoal">{{ activeGoal }}</span>
-            <span v-if="!routerSessions.some(s => s.id === activeSessionId)" class="text-ink-3">（不在最近 8 个里）</span>
-          </div>
-
-          <div v-if="hiddenCount > 0" class="text-[11.5px] text-ink-3 mb-3 flex items-center gap-2">
-            <span>更早的 {{ hiddenCount }} 轮</span>
-            <button type="button" class="text-primary hover:text-primary-hover transition-colors" @click="router.push('/history')">去历史记录看 ›</button>
-          </div>
-
-          <RouterTurn
-            v-for="t in visibleTurns"
-            :key="t.startIndex"
-            :turn="t.events"
-            :start-index="t.startIndex"
-            :session-id="activeSessionId"
-            :interrupted="sessionInterrupted"
-            :session-status="sessionStatus"
-            :ticket-status-map="ticketStatusMap"
-            :ticket-bot-names="ticketBotNames"
-            @open-session="openFull"
-            @clarify-sent="onClarifySent"
-            @refresh-tickets="refreshGlobalTickets"
-          />
-
-          <!-- 实时等待面板（路由在跑 / 在等 Worker 时展示，替代干巴巴的「正在安排…」） -->
-          <div v-if="routerBusyTurn || sessionStatus === 'awaiting_child'" class="mt-4 mb-2 rounded-card border border-primary/35 bg-primary-soft/10 overflow-hidden">
-            <div class="px-3.5 py-2.5 flex items-center gap-2.5 flex-wrap">
-              <span class="wb-dot wb-dot-running animate-pulse" />
-              <span class="text-[13px] font-medium text-ink">{{ livePhaseTitle }}</span>
-              <span class="text-[11.5px] text-ink-3 tabular-nums">已进行 {{ fmtElapsed(currentTurnStartedAt) }}</span>
-              <button type="button" class="ml-auto text-[11.5px] text-primary hover:text-primary-hover" @click="openFull(0)">
-                查看完整过程 ›
-              </button>
-            </div>
-
-            <!-- 在跑 Worker 卡（并行展示几个 Bot 各自在干什么、跑了多久） -->
-            <div v-if="currentSessionActiveTickets.length" class="px-3.5 pb-2.5 grid grid-cols-1 md:grid-cols-2 gap-2">
-              <div
-                v-for="t in currentSessionActiveTickets"
-                :key="`live-${t.id}`"
-                class="rounded-btn border border-line bg-card/80 px-3 py-2 flex items-center gap-2.5"
-              >
-                <span class="w-2 h-2 rounded-full bg-cyan-400 animate-ping shrink-0" />
-                <div class="min-w-0 flex-1">
-                  <div class="text-[12.5px] font-medium text-ink truncate">{{ t.title }}</div>
-                  <div class="text-[11px] text-ink-3 mt-0.5">
-                    {{ botLabelForTicket(t) }} · 状态更新于 {{ fmtElapsed(t.updated_at) }}前
+        <div class="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-3">
+          <template v-for="grp in sidebarGroups" :key="grp.label">
+            <div v-if="grp.items.length">
+              <div class="px-1.5 pb-1 flex items-center gap-1.5 text-[11px] font-medium" :class="grp.tone">
+                <span>{{ grp.label }}</span>
+                <span class="opacity-75">{{ grp.items.length }}</span>
+              </div>
+              <div class="space-y-0.5">
+                <div
+                  v-for="s in grp.items"
+                  :key="s.id"
+                  class="rounded-btn px-2 py-1.5 cursor-pointer transition-colors"
+                  :class="s.id === activeSessionId ? 'bg-primary-soft text-primary' : 'hover:bg-hover/70 text-ink-2'"
+                  @click="switchSession(s.id)"
+                >
+                  <div class="flex items-start gap-2">
+                    <span class="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0" :class="statusDotClass(s.status)" />
+                    <div class="min-w-0 flex-1">
+                      <div class="text-[12.5px] leading-[1.4] truncate" :class="s.id === activeSessionId ? 'text-primary font-medium' : 'text-ink'" :title="s.title || s.goal">
+                        {{ sessionTitle(s) }}
+                      </div>
+                      <div class="flex items-center gap-1.5 mt-0.5 text-[10.5px] text-ink-3">
+                        <span v-if="sessionStats(s.id).running" class="c-run">{{ sessionStats(s.id).running }} 项在跑</span>
+                        <span v-else-if="sessionStats(s.id).pending" class="c-warn">{{ sessionStats(s.id).pending }} 项待验收</span>
+                        <span v-else>{{ s.status === 'completed' ? '已完成' : s.status === 'error' ? '中断' : '等待' }}</span>
+                        <span class="ml-auto tabular-nums">{{ fmtClock(s.started_at) }}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- 子单小行：点击直达工单详情抽屉 -->
+                  <div v-if="sidebarChildTickets(s.id).length" class="mt-1 ml-3.5 space-y-0.5 border-l border-line/70 pl-2">
+                    <div
+                      v-for="t in sidebarChildTickets(s.id)"
+                      :key="t.id"
+                      class="flex items-center gap-1.5 text-[11px] py-0.5 px-1 -ml-1 rounded hover:bg-hover/80"
+                      @click.stop="onSidebarTicketClick(t)"
+                    >
+                      <span class="w-1 h-1 rounded-full shrink-0" :class="statusDotClass(t.status)" />
+                      <span class="truncate flex-1 text-ink-2">{{ shortTitle(t.title, 14) }}</span>
+                      <span class="text-[10px] shrink-0" :class="t.status === 'pending_acceptance' ? 'c-warn' : 'c-run'">
+                        {{ t.status === 'pending_acceptance' ? '待验收' : ticketStatusMeta(t.status).label }}
+                      </span>
+                    </div>
                   </div>
                 </div>
-                <button type="button" class="text-[11.5px] text-primary shrink-0 hover:underline" @click="openTicketDrawer(t.id)">详情</button>
               </div>
             </div>
+          </template>
+          <div v-if="!routerSessions.length" class="px-2 py-6 text-center text-[12px] text-ink-3">还没有任务会话</div>
+        </div>
+      </aside>
 
-            <!-- 路由本轮正在做的动作（调工具/思考） -->
-            <div v-if="!currentSessionActiveTickets.length || routerBusyTurn" class="px-3.5 pb-2.5 text-[12px] text-ink-2 flex items-start gap-2">
-              <span class="text-primary shrink-0">→</span>
-              <span class="whitespace-pre-wrap break-words">{{ lastRouterActivity }}</span>
+      <!-- ② 中间：路由对话流 + 底部 Working Dock + 输入框 -->
+      <main class="flex-1 min-w-0 flex flex-col bg-transparent">
+        <div class="shrink-0 h-11 px-4 lg:px-6 flex items-center gap-2.5 border-b border-line/60">
+          <button type="button" class="lg:hidden text-ink-2" title="任务栏" @click="toggleLeft">
+            <el-icon><List /></el-icon>
+          </button>
+          <span class="wb-avatar-router !w-6 !h-6 shrink-0">
+            <el-icon class="text-[11px]"><Compass /></el-icon>
+          </span>
+          <span class="text-[13px] font-medium text-ink truncate" :title="activeGoal || activeDisplayTitle">{{ activeDisplayTitle }}</span>
+          <span
+            v-if="activeSessionId"
+            class="text-[11px] px-2 py-0.5 rounded-full border border-line text-ink-2 shrink-0 hidden sm:inline-flex items-center gap-1.5"
+          >
+            <span class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(sessionStatus)" />
+            {{ sessionStatus === 'running' ? '路由执行中' : sessionStatus === 'awaiting_child' ? '等 Worker 回执' : sessionStatus === 'awaiting_clarify' ? '待你回答' : sessionStatus === 'completed' ? '本轮已完成' : sessionStatus }}
+          </span>
+          <div class="ml-auto flex items-center gap-3 shrink-0 text-[11.5px]">
+            <button v-if="activeSessionId" type="button" class="text-ink-3 hover:text-primary transition-colors" @click="openFull(0)">完整过程 ›</button>
+            <button type="button" class="hidden xl:inline-flex items-center gap-1 transition-colors" :class="rightOpen ? 'text-primary' : 'text-ink-3 hover:text-ink'" @click="toggleRight">
+              {{ rightOpen ? '收起进度栏' : '展开进度栏' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 对话滚动区（限宽 860px 居中） -->
+        <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto px-4 lg:px-8 py-4">
+          <div class="max-w-[860px] mx-auto">
+            <div v-if="!hasWork" class="py-16 flex flex-col items-center text-center">
+              <div class="wb-avatar-router !w-14 !h-14 mb-4">
+                <el-icon class="text-xl"><Compass /></el-icon>
+              </div>
+              <h1 class="text-[22px] font-semibold text-ink tracking-tight">有什么要我做的？</h1>
+              <p class="text-[13px] text-ink-2 mt-2 max-w-[480px] leading-relaxed">
+                说需求就行。我来拆活、找人、盯着做完——可以同时安排好几件事，进度在左侧任务栏和右侧进度栏随时看得到。
+              </p>
+            </div>
+
+            <div v-if="hiddenCount > 0" class="text-[11.5px] text-ink-3 mb-3 flex items-center gap-2">
+              <span>更早的 {{ hiddenCount }} 轮</span>
+              <button type="button" class="text-primary hover:text-primary-hover" @click="router.push('/history')">去历史记录看 ›</button>
+            </div>
+
+            <RouterTurn
+              v-for="t in visibleTurns"
+              :key="t.startIndex"
+              :turn="t.events"
+              :start-index="t.startIndex"
+              :session-id="activeSessionId"
+              :interrupted="sessionInterrupted"
+              :session-status="sessionStatus"
+              :ticket-status-map="ticketStatusMap"
+              :ticket-bot-names="ticketBotNames"
+              @open-session="openFull"
+              @clarify-sent="onClarifySent"
+              @refresh-tickets="refreshGlobalTickets"
+            />
+          </div>
+        </div>
+
+        <!-- 底部：Working Dock + 输入框 -->
+        <div class="shrink-0 px-4 lg:px-8 pb-3 pt-1">
+          <div class="max-w-[860px] mx-auto space-y-2">
+            <div v-if="isWorking" class="rounded-card border border-primary/35 bg-sunken/95 backdrop-blur shadow-lg overflow-hidden">
+              <div class="px-3 py-2 flex items-center gap-2.5">
+                <span class="wb-dot wb-dot-running animate-pulse shrink-0" />
+                <span class="text-[12.5px] font-medium text-ink truncate">{{ dockPhaseLabel }}</span>
+                <span class="text-[11.5px] text-ink-3 tabular-nums shrink-0">{{ fmtDuration(currentTurnStartedAt) }}</span>
+                <div class="ml-auto flex items-center gap-1.5 shrink-0">
+                  <button v-for="t in currentRunningTickets.slice(0, 3)" :key="`dock-${t.id}`" type="button"
+                          class="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border border-line bg-card/80 text-ink-2 hover:border-primary max-w-[170px]"
+                          :title="t.title" @click="openTicketDrawer(t.id)">
+                    <span class="w-1 h-1 rounded-full bg-cyan-400 shrink-0" />
+                    <span class="truncate">{{ shortTitle(t.title, 10) }}</span>
+                  </button>
+                  <button type="button" class="text-[11.5px] text-primary hover:text-primary-hover ml-1" @click="openFull(0)">实时过程 ›</button>
+                </div>
+              </div>
+              <div v-if="liveStreaming" class="px-3 pb-2 text-[12px] text-ink-2 line-clamp-2">{{ liveStreaming }}</div>
+            </div>
+
+            <div v-if="sessionStatus === 'running' && activeSessionId" class="flex items-center justify-between text-[11.5px] px-1">
+              <span class="text-primary/90">当前会话正在忙 —— 直接发送会另开并行会话同时跑</span>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer text-ink-3 select-none">
+                <input v-model="appendToBusy" type="checkbox" />
+                <span>追加进当前会话</span>
+              </label>
+            </div>
+
+            <div class="input-wrap">
+              <div class="w-full rounded-card border border-primary bg-sunken overflow-hidden">
+                <textarea
+                  ref="inputRef"
+                  v-model="text"
+                  :rows="2"
+                  placeholder="说你要做什么…（同时想做多件事，分几条连续发就行）"
+                  class="w-full px-3.5 pt-3 pb-1.5 text-[13.5px] leading-[1.6] text-ink bg-transparent resize-none outline-none placeholder:text-ink-3"
+                  :disabled="submitting"
+                  @keydown="onKeydown"
+                />
+                <div class="flex items-center justify-between px-2.5 pb-2.5">
+                  <span class="text-[11px] text-ink-3 pl-1">Enter 发送 · Shift+Enter 换行</span>
+                  <button type="button" class="wb-btn-grad" :disabled="!canSubmit" @click="submit">
+                    <el-icon class="text-xs"><Promotion /></el-icon>
+                    {{ submitting ? '正在安排…' : (sessionStatus === 'running' && !appendToBusy ? '另开并行任务' : '发送') }}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
+        </div>
+      </main>
 
-          <!-- 已收口且没有正在跑的任务时：给一个轻量完成提示 -->
-          <div v-else-if="sessionStatus === 'completed' && hasWork" class="mt-4 mb-1 flex items-center gap-2 text-[11.5px] text-emerald-500/90 px-1">
-            <span>●</span>
-            <span>本轮已处理完，进度如上方所示。继续发新需求会接着在这个会话里派活，或点右上角「＋ 新任务」并行开新会话。</span>
+      <!-- ③ 右侧实时进度栏 -->
+      <aside v-if="rightOpen" class="hidden xl:flex xl:w-[308px] shrink-0 flex-col border-l border-line bg-card/30 overflow-hidden">
+        <div class="shrink-0 h-11 px-3.5 flex items-center justify-between border-b border-line/60">
+          <div class="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
+            <span>任务进度</span>
+            <span v-if="currentTickets.length" class="text-[11px] font-normal text-ink-3">{{ currentTickets.length }} 单</span>
           </div>
         </div>
-      </div>
 
-      <!-- ④ 输入框（固定在底部） -->
-      <div class="w-full max-w-[860px] mx-auto shrink-0 pt-2.5 pb-2 relative z-10">
-        <!-- 当前会话正忙时的并行发送提示 -->
-        <div v-if="sessionStatus === 'running' && activeSessionId" class="flex items-center justify-between mb-1.5 text-[11.5px] px-1">
-          <span class="text-primary/90">当前会话正在处理上一轮 —— 默认另开一个新会话并行处理，两边同时跑</span>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer text-ink-3 select-none">
-            <input v-model="appendToBusy" type="checkbox" class="accent-current" />
-            <span>改为追加进当前会话</span>
-          </label>
-        </div>
-        <div class="input-wrap">
-          <div class="w-full rounded-card border border-primary bg-sunken overflow-hidden">
-            <textarea
-              ref="inputRef"
-              v-model="text"
-              :rows="hasWork ? 2 : 3"
-              placeholder="说你要做什么…（想同时做几件事，可以分几条连续发，会并行推进）"
-              class="w-full px-3.5 pt-3 pb-1.5 text-[13.5px] leading-[1.6] text-ink bg-transparent resize-none outline-none placeholder:text-ink-3"
-              :disabled="submitting"
-              @keydown="onKeydown"
-            />
-            <div class="flex items-center justify-between px-2.5 pb-2.5">
-              <span class="text-[11px] text-ink-3 pl-1">Enter 发送 · Shift+Enter 换行</span>
-              <button type="button" class="wb-btn-grad" :disabled="!canSubmit" @click="submit">
-                <el-icon class="text-xs"><Promotion /></el-icon>
-                {{ submitting ? '正在安排…' : (sessionStatus === 'running' && !appendToBusy ? '另开并行任务' : '发送') }}
+        <div class="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4">
+          <section>
+            <div class="flex items-center justify-between mb-2 px-0.5">
+              <span class="text-[11px] font-medium text-ink-3">当前会话任务</span>
+              <span class="text-[10.5px] text-ink-3">实时同步</span>
+            </div>
+            <div v-if="!currentTickets.length" class="text-[12px] text-ink-3 px-2 py-4 text-center rounded-btn border border-dashed border-line/70">
+              {{ activeSessionId ? '当前会话还没有派出工单' : '发一句话后，这里会显示每张工单与执行 Bot 的进度' }}
+            </div>
+            <div v-else class="space-y-2">
+              <div
+                v-for="t in currentTickets"
+                :key="t.id"
+                class="rounded-card border border-line bg-sunken/50 p-2.5 hover:border-line-strong transition-colors"
+              >
+                <div class="flex items-start gap-2">
+                  <span class="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0" :class="statusDotClass(t.status)" />
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[12.5px] font-medium text-ink leading-[1.45]" :title="t.title">{{ shortTitle(t.title, 20) }}</div>
+                    <div class="flex items-center gap-2 mt-1 text-[10.5px] text-ink-3">
+                      <span class="truncate">{{ ticketBotName(t) }}</span>
+                      <span class="ml-auto shrink-0" :class="t.status === 'pending_acceptance' ? 'c-warn' : ['failed', 'stopped'].includes(t.status) ? 'c-err' : 'text-ink-3'">
+                        {{ ticketStatusMeta(t.status).label }}
+                      </span>
+                    </div>
+                    <div v-if="['running', 'assigned'].includes(t.status)" class="mt-1.5 h-1 rounded-full bg-primary/10 overflow-hidden">
+                      <div class="h-full w-1/2 rounded-full bg-primary animate-pulse" />
+                    </div>
+                    <div v-if="['running', 'assigned'].includes(t.status)" class="mt-1 text-[10.5px] c-run tabular-nums">
+                      本次状态已持续 {{ fmtDuration(t.updated_at) }}
+                    </div>
+                    <div class="flex items-center gap-2 mt-2">
+                      <template v-if="t.status === 'pending_acceptance'">
+                        <button type="button" class="wb-btn-grad !py-0.5 !px-2 text-[11px]" :disabled="!!quickActing" @click="quickCommand(t, 'accept')">验收通过</button>
+                        <button type="button" class="text-[11px] text-ink-2 hover:text-primary" @click="openTicketDrawer(t.id)">详情 / 退回</button>
+                      </template>
+                      <template v-else-if="t.status === 'failed' || t.status === 'stopped'">
+                        <button type="button" class="wb-btn-ghost !py-0.5 !px-2 text-[11px]" :disabled="!!quickActing" @click="quickCommand(t, 'retry')">重新派活</button>
+                        <button type="button" class="text-[11px] text-ink-2 hover:text-primary ml-auto" @click="openTicketDrawer(t.id)">详情 ›</button>
+                      </template>
+                      <button v-else type="button" class="text-[11px] text-primary hover:text-primary-hover ml-auto" @click="openTicketDrawer(t.id)">详情 ›</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section v-if="otherRunningTickets.length">
+            <div class="text-[11px] font-medium text-ink-3 mb-2 px-0.5">其它会话正在跑</div>
+            <div class="space-y-1.5">
+              <button
+                v-for="t in otherRunningTickets"
+                :key="`or-${t.id}`"
+                type="button"
+                class="w-full text-left rounded-btn border border-line/60 bg-sunken/30 px-2.5 py-2 hover:border-primary/40 transition-colors"
+                @click="switchSession(t.session_id)"
+              >
+                <div class="flex items-center gap-1.5">
+                  <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 dot-live shrink-0" />
+                  <span class="text-[11.5px] text-ink truncate">{{ shortTitle(t.title, 16) }}</span>
+                </div>
+                <div class="text-[10.5px] text-ink-3 mt-0.5 pl-3 truncate">{{ sessionTitleById[t.session_id] || '会话' }} · {{ ticketBotName(t) }}</div>
               </button>
             </div>
-          </div>
+          </section>
         </div>
-      </div>
+      </aside>
     </div>
 
-    <!-- 工单详情抽屉：看板点卡片就地看详情/验收/留言，不跳走 -->
-    <el-drawer v-model="drawerOpen" size="640px" :with-header="false" class="router-ticket-drawer">
+    <!-- 详情抽屉 -->
+    <el-drawer v-model="drawerOpen" size="640px" :with-header="false">
       <div v-if="drawerTicketId" class="p-1">
         <div class="flex items-center justify-between mb-4 pb-2 border-b border-line">
           <span class="text-sm font-medium text-ink">任务详情与实时进度</span>
@@ -835,63 +913,23 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.wb-stage-wide {
-  max-width: 1220px;
+.c-warn { color: #fbbf24; }
+.c-run { color: #22d3ee; }
+.c-err { color: #fb7185; }
+:global(html.light) .c-warn { color: #b45309; }
+:global(html.light) .c-run { color: #0891b2; }
+:global(html.light) .c-err { color: #e11d48; }
+.dot-live {
+  animation: dotPulse 1.6s ease-in-out infinite;
 }
-.router-mark {
-  position: relative;
-  width: 108px;
-  height: 108px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.ring-outer {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  border: 1px solid color-mix(in srgb, var(--bma-primary) 30%, transparent);
-}
-.ring-dash {
-  position: absolute;
-  width: 88px;
-  height: 88px;
-  border-radius: 50%;
-  background: var(--bma-grad-edge);
-  -webkit-mask-image:
-    radial-gradient(circle at 50% 50%, transparent 43px, #000 43.5px, #000 44px, transparent 44.5px),
-    repeating-conic-gradient(from 0deg, #000 0deg 1.4deg, transparent 1.4deg 5deg);
-  -webkit-mask-composite: source-in;
-  mask-image:
-    radial-gradient(circle at 50% 50%, transparent 43px, #000 43.5px, #000 44px, transparent 44.5px),
-    repeating-conic-gradient(from 0deg, #000 0deg 1.4deg, transparent 1.4deg 5deg);
-  mask-composite: intersect;
-  opacity: 0.6;
-}
-.sat { position: absolute; border-radius: 50%; }
-.sat-cyan { width: 6px; height: 6px; right: 27px; background: var(--bma-primary); box-shadow: 0 0 0 4px color-mix(in srgb, var(--bma-primary) 22%, transparent); }
-.sat-pink { width: 5px; height: 5px; left: 27px; background: #FF4D9D; }
-.core {
-  position: relative;
-  width: 64px;
-  height: 64px;
-  border-radius: 50%;
-  background: var(--bma-primary-soft);
-  color: var(--bma-primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.hero-title {
-  background: var(--bma-grad-hero);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+@keyframes dotPulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(34, 227, 255, 0.35); }
+  50% { opacity: 0.75; box-shadow: 0 0 0 4px rgba(34, 227, 255, 0); }
 }
 .input-wrap {
   position: relative;
   border-radius: calc(var(--bma-radius) + 5px);
-  box-shadow: 0 0 0 4px var(--bma-input-halo, rgba(34, 227, 255, .06)), 0 0 24px 6px var(--bma-glow-1);
+  box-shadow: 0 0 0 4px var(--bma-input-halo, rgba(34, 227, 255, .06)), 0 0 20px 4px var(--bma-glow-1);
 }
 .input-wrap::before {
   content: "";

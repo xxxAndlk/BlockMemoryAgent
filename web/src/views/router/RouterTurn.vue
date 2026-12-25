@@ -512,7 +512,7 @@ function toneClassOf(t?: string) {
                 </button>
               </div>
 
-              <div v-if="looksBlocked(rc)" class="mb-2 text-[11.5px] text-amber-400 bg-amber-500/10 rounded px-2 py-1.5 leading-[1.5]">
+              <div v-if="looksBlocked(rc)" class="mb-2 text-[11.5px] bg-amber-500/10 rt-warn rounded px-2 py-1.5 leading-[1.5]">
                 这次没有真正完成交付（执行者反馈能力缺口）。建议点「退回换将返工」让路由改派具备对应能力的 Bot，或直接告诉路由换人。
               </div>
 
@@ -623,10 +623,20 @@ function toneClassOf(t?: string) {
 </template>
 
 <style scoped>
+.rt-warn { color: #fbbf24; }
+:global(html.light) .rt-warn { color: #b45309; }
 /* 轮次间距：一轮之内紧凑，轮与轮之间留白（视觉上分清"这是两件事"） */
 .wb-turn + .wb-turn {
   margin-top: 20px;
   padding-top: 20px;
   border-top: 1px solid var(--bma-border);
 }
+</style>
+
+<style>
+/* 非 scoped：浅色模式下让浅色黄/青字自动变深，保证可读性（Trans/portal 内同样生效） */
+html.light .rt-warn { color: #b45309 !important; }
+html.light .c-warn { color: #b45309 !important; }
+html.light .c-run { color: #0891b2 !important; }
+html.light .c-err { color: #e11d48 !important; }
 </style>
