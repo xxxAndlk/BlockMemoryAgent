@@ -14,8 +14,9 @@
 package mailbox
 
 import (
-	"sort"        // 用于按优先级排序消息
-	"strconv"     // int64 → string 转换
+	"sort"    // 用于按优先级排序消息
+	"strconv" // int64 → string 转换
+	"strings"
 	"sync"        // 提供 RWMutex 保护并发访问
 	"sync/atomic" // 提供原子计数器生成消息 ID
 	"time"        // 用于时间戳与 ID 格式化
@@ -265,6 +266,21 @@ func (m *Mailbox) Send(msg *Message) (string, error) {
 // 返回：新建切片，包含所有未读消息，按优先级降序、时间升序排序。
 // 副作用：无（不改变 mailbox 内部状态）。
 // 并发安全：通过 m.mu 读锁保护并发读取。
+// HasUnreadSimilar 判断目标邮箱未读邮件中是否已有同发件人且主题/正文前缀相同的邮件（防群回声刷屏）。
+func (m *Mailbox) HasUnreadSimilar(to, from, prefix string) bool {
+	if m == nil || to == "" || prefix == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, msg := range m.inbox[to] {
+		if msg != nil && msg.Status == StatusUnread && msg.From == from && strings.HasPrefix(msg.Body, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Mailbox) Peek(agentID string) []*Message {
 	// 加读锁，允许多 goroutine 并发读取。
 	m.mu.RLock()

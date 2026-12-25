@@ -27,6 +27,13 @@ func (d *Dispatcher) InjectGroupMessage(agentID, senderLabel, subject, body stri
 	// 「被 @ 必须回复」由唤醒回话轮任务文本硬约束，不靠邮箱超时机制。
 	mt := mailbox.MsgInfo
 	_ = required
+	prefix := body
+	if len([]rune(prefix)) > 90 {
+		prefix = string([]rune(prefix)[:90])
+	}
+	if d.mailbox.HasUnreadSimilar(agentID, "group-room", prefix) {
+		return nil // 同内容未读邮件已在箱内，不重复堆叠
+	}
 	msg := &mailbox.Message{
 		From:    "group-room",
 		To:      agentID,

@@ -489,6 +489,29 @@ func (rt *projectGroupRuntime) Speak(ctx context.Context, in superagent.GroupSpe
 		in.MentionAll = false
 	}
 	mentionsJSON, _ := json.Marshal(ids)
+	// 发言幂等：同一 Bot 最近 5 条发言里已有前 60 字完全相同的消息，视为重复回声，直接返回旧消息不再落库/唤醒。
+	if in.SenderBotID != "" && (in.SenderRole == "member" || in.SenderRole == "lead") {
+		recent, _ := rt.History(ctx, in.GroupID, 12)
+		prefix := []rune(in.Text)
+		if len(prefix) > 60 {
+			prefix = prefix[:60]
+		}
+		checked := 0
+		for i := len(recent) - 1; i >= 0 && checked < 5; i-- {
+			r := recent[i]
+			if r.SenderBotID != in.SenderBotID || r.SenderRole != in.SenderRole {
+				continue
+			}
+			checked++
+			rp := []rune(r.Content)
+			if len(rp) > 60 {
+				rp = rp[:60]
+			}
+			if string(rp) == string(prefix) && time.Since(r.CreatedAt) < 3*time.Minute {
+				return &r, nil
+			}
+		}
+	}
 	m := &store.ProjectChatMessageRow{
 		Owner: rt.owner, GroupID: in.GroupID,
 		SenderBotID: in.SenderBotID, SenderName: orDefaultStr(in.SenderName, "系统"), SenderRole: orDefaultStr(in.SenderRole, "member"),
