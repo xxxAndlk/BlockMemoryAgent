@@ -69,21 +69,31 @@ const (
 
 // domainOp 是发给 supervisor goroutine 的单条指令。
 type domainOp struct {
-	kind         domainOpKind
-	task         string             // opNewTask：任务正文（已拼前缀）
-	wallClock    time.Duration      // opNewTask：本次派发级墙钟
-	resumeMsg    string             // opResume：续跑输入（默认"继续"）
-	images       []tool.ResultImage // opNewTask：本轮用户图片（Alt+V 粘贴，带外穿透；仅内存不持久化）
-	byTTL        bool               // opDestroy：TTL 到期触发（冷驻语义：destroySlot 跳过树 Finish，节点保 Idle）
-	checkpointID string             // opResume：已获父 Agent 批准的检查点；空=手动暂停恢复
-	runID        string             // opResume：本次执行切片身份
+	kind           domainOpKind
+	task           string             // opNewTask：任务正文（已拼前缀）
+	wallClock      time.Duration      // opNewTask：本次派发级墙钟
+	resumeMsg      string             // opResume：续跑输入（默认"继续"）
+	images         []tool.ResultImage // opNewTask：本轮用户图片（Alt+V 粘贴，带外穿透；仅内存不持久化）
+	byTTL          bool               // opDestroy：TTL 到期触发（冷驻语义：destroySlot 跳过树 Finish，节点保 Idle）
+	checkpointID   string             // opResume：已获父 Agent 批准的检查点；空=手动暂停恢复
+	runID          string             // opResume：本次执行切片身份
+	sessionID      string             // opNewTask：本次任务的 sessionID（Worker 跨会话复用时刷新）
+	groupID        string             // opNewTask：本次任务的 groupID
+	workDir        string             // opNewTask：本次任务的 workDir
+	binding        *team.TaskBinding  // opNewTask：本次任务的工单绑定（可空=纯群聊回话等非工单任务）
+	noParentNotify bool
 }
 
 // queuedTask 是忙碌 domain 缓冲的新任务（PendingChildren 已挂账，销毁时须补偿递减）。
 type queuedTask struct {
-	task      string
-	wallClock time.Duration
-	images    []tool.ResultImage // 本轮用户图片（同 domainOp.images）
+	task           string
+	wallClock      time.Duration
+	images         []tool.ResultImage // 本轮用户图片（同 domainOp.images）
+	sessionID      string
+	groupID        string
+	workDir        string
+	binding        *team.TaskBinding
+	noParentNotify bool
 }
 
 // slotState 是 domainSlot 的生命周期状态。
@@ -101,6 +111,15 @@ type domainSlot struct {
 	mu        sync.Mutex
 	id        string
 	sessionID string
+	// roleID 槽的真实运行时角色 ID（Worker 热驻为 bot:<botID>，非固定 "domain"）。
+	roleID string
+	// groupID 当前任务所属群（跨群/跨会话复用 Worker 时逐任务刷新）。
+	groupID string
+	// binding 当前任务的工单绑定：非 nil 时本任务结束走 finishDispatchAttemptNow 回写工单状态。
+	binding        *team.TaskBinding
+	noParentNotify bool
+	// curTaskSid 当前正在执行的任务的 sessionID（与槽归属会话区分）。
+	curTaskSid string
 	// workDir 会话级工作目录（S2）：槽创建时从派发 ctx 捕获，会话内固定；
 	// 每任务 ctx 经 tool.WithWorkDir 重注入，空=进程默认。
 	workDir string
@@ -256,7 +275,7 @@ func (d *Dispatcher) WithDomainHotResident(cfg domainHotConfig) *Dispatcher {
 //
 // 独立于 WithDomainHotResident：那个开关控制"LLM 编排者可以复用领域专家"，
 // 这个控制"同一个 Worker 接着干同一类活"。两者都要求热驻本身已启用
-//（hotEnabled），这里只决定**工单派发**要不要走那条路。
+// （hotEnabled），这里只决定**工单派发**要不要走那条路。
 //
 // 默认 false = 一单一隔离。开启后槽键是 (bot_id, project_key)：同一 Bot 在同一
 // 项目上复用同一个 Agent 实例，换项目就换槽（上下文不串）。
@@ -622,16 +641,35 @@ func (d *Dispatcher) SlotAlive(sessionID, agentID string) bool {
 // 执行任务 → 按结果分类收尾 → park（select ops / 已武装的 TTL 由 ops 到期投递）。
 // 唯一退出路径：opDestroy（TTL 到期/硬取消/话题切换/失败收口/进程关闭）。
 // 任务完成后优先出队缓冲任务（忙碌时复用派发入队的），无任务才 park。
+// domainTaskWork 一次热驻任务的全部参数（除任务正文/时限/图片外的会话/群/绑定上下文）。
+type domainTaskWork struct {
+	task           string
+	wallClock      time.Duration
+	images         []tool.ResultImage
+	sessionID      string
+	groupID        string
+	workDir        string
+	binding        *team.TaskBinding
+	noParentNotify bool
+}
+
 func (d *Dispatcher) runDomainSupervisor(s *domainSlot, firstTask string, firstWallClock time.Duration, firstImages []tool.ResultImage) {
-	task, wc, imgs := firstTask, firstWallClock, firstImages
+	d.runDomainSupervisorWork(s, domainTaskWork{task: firstTask, wallClock: firstWallClock, images: firstImages})
+}
+
+func (d *Dispatcher) runDomainSupervisorWork(s *domainSlot, first domainTaskWork) {
+	cur := first
+	task, wc, imgs := cur.task, cur.wallClock, cur.images
 	for {
-		outcome := d.runDomainTask(s, task, wc, imgs)
+		cur.task, cur.wallClock, cur.images = task, wc, imgs
+		outcome := d.runDomainTaskWithContext(s, task, wc, imgs, cur.sessionID, cur.groupID, cur.workDir, cur.binding, cur.noParentNotify)
 		switch outcome {
 		case domainTaskDone, domainTaskStopped:
 			// 成功/软停止：收尾已在 runDomainTask 内完成（notify + tree.Idle + trackChildDone + enterIdle）。
 			// 优先出队缓冲任务（挂账已在入队时 trackChildStart；出队执行不再重复挂账）。
 			if q, ok := s.dequeueNext(); ok {
 				task, wc, imgs = q.task, q.wallClock, q.images
+				cur = domainTaskWork{task: q.task, wallClock: q.wallClock, images: q.images, sessionID: q.sessionID, groupID: q.groupID, workDir: q.workDir, binding: q.binding, noParentNotify: q.noParentNotify}
 				// 唤醒槽（Idle→Running）继续执行队头任务。
 				// P0-2f（2026-09-18 实测审查发现）：出队续跑必须同时解除 TTL 武装——
 				// enterIdle 刚武装的倒计时原样遗留，任务执行期间 TTL 到期投 opDestroy，
@@ -718,6 +756,7 @@ func (d *Dispatcher) runDomainSupervisor(s *domainSlot, firstTask string, firstW
 			}
 		case opNewTask:
 			task, wc, imgs = op.task, op.wallClock, op.images
+			cur = domainTaskWork{task: op.task, wallClock: op.wallClock, images: op.images, sessionID: op.sessionID, groupID: op.groupID, workDir: op.workDir, binding: op.binding, noParentNotify: op.noParentNotify}
 			// 唤醒后槽回到 Running（enterIdle 的前置检查依赖）。
 			s.mu.Lock()
 			s.state = slotRunning
@@ -835,11 +874,73 @@ const (
 	domainTaskDestroyed                          // 硬取消（销毁）
 )
 
+// finishHotTaskIfBound 热驻任务结束时回写绑定的工单状态（复用型 Worker 接后续工单不丢回执）。
+func (d *Dispatcher) finishHotTaskIfBound(ctx context.Context, s *domainSlot, summary string, runErr error, artifacts ...tool.Artifact) {
+	s.mu.Lock()
+	b := s.binding
+	sid := s.curTaskSid
+	s.mu.Unlock()
+	if b == nil || b.TaskID == "" || !b.TicketDispatch {
+		return
+	}
+	if sid != "" {
+		ctx = tool.WithSessionID(ctx, sid)
+	}
+	d.finishDispatchAttemptNow(ctx, s.id, summary, runErr, artifacts...)
+}
+
+// SlotStatusByKey 全局按槽键查热驻槽状态（群聊 @ 路由用）：running / idle / none。
+func (d *Dispatcher) SlotStatusByKey(slotKey string) string {
+	if d == nil || !d.hotEnabled() {
+		return "none"
+	}
+	s := d.pool.slotByID(strings.TrimSpace(slotKey))
+	if s == nil {
+		return "none"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == slotRunning {
+		return "running"
+	}
+	if s.state == slotIdle {
+		return "idle"
+	}
+	return "none"
+}
+
+// IsAgentBusyRunning 判断指定 agentID 是否正在执行循环（非 idle）。
+func (d *Dispatcher) IsAgentBusyRunning(agentID string) bool {
+	if d == nil {
+		return false
+	}
+	if _, ok := d.running.Load(agentID); ok {
+		return true
+	}
+	return false
+}
+
+// notifyHotTask 热驻任务终态通知父：群回话轮（noParentNotify）不发父邮箱回执，避免误唤醒路由。
+func (d *Dispatcher) notifyHotTask(s *domainSlot, subID, parentID, msg string, files []string) {
+	s.mu.Lock()
+	suppress := s.noParentNotify
+	s.mu.Unlock()
+	if suppress {
+		d.ledger.RecordTerminal(s.sessionID, parentID, subID, msg, files)
+		return
+	}
+	d.notifyTerminal(subID, parentID, msg, files)
+}
+
 // runDomainTask 执行单个 domain 任务：构造/复用 ReActAgent、前缀注入、驱动引擎、
 // 按结果分类收尾（含 notify 父 + 树状态 + trackChildDone + 记忆沉淀）。
 // images 为本轮用户图片（Alt+V 粘贴，带外穿透）：注入 taskCtx 挂到本任务首条
 // user 消息，并随 domain 自身的工具执行 ctx 递归穿透给其派发的叶子 Agent。
 func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Duration, images []tool.ResultImage) domainTaskOutcome {
+	return d.runDomainTaskWithContext(s, task, wallClock, images, "", "", "", nil, false)
+}
+
+func (d *Dispatcher) runDomainTaskWithContext(s *domainSlot, task string, wallClock time.Duration, images []tool.ResultImage, taskSessionID, groupID, workDir string, binding *team.TaskBinding, noParentNotify ...bool) domainTaskOutcome {
 	// 每任务 ctx：stopCtx 基底（TODO 第10④，会话 Stop 即刻取消执行中任务；
 	// 缺省回退 Background）+ sessionID；墙钟由 slot timer 驱动（可挂起停表），
 	// 过闸（出队）才挂载——并发池排队不计预算。
@@ -847,11 +948,31 @@ func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Du
 	if s.stopCtx != nil {
 		ctx = s.stopCtx
 	}
-	if s.sessionID != "" {
-		ctx = tool.WithSessionID(ctx, s.sessionID)
+	suppressNotify := len(noParentNotify) > 0 && noParentNotify[0]
+	s.mu.Lock()
+	if taskSessionID == "" {
+		taskSessionID = s.sessionID
+	}
+	if workDir == "" {
+		workDir = s.workDir
+	}
+	s.roleID = strings.TrimSpace(s.roleID)
+	s.groupID = groupID
+	s.binding = binding
+	s.noParentNotify = suppressNotify
+	s.curTaskSid = taskSessionID
+	s.mu.Unlock()
+	if taskSessionID != "" {
+		ctx = tool.WithSessionID(ctx, taskSessionID)
+	}
+	if groupID != "" {
+		ctx = tool.WithGroupID(ctx, groupID)
 	}
 	// 每会话工作目录（S2）：ctx 由 Background 重建，从槽位捕获值显式重注入（空 no-op）。
-	ctx = tool.WithWorkDir(ctx, s.workDir)
+	ctx = tool.WithWorkDir(ctx, workDir)
+	if binding != nil {
+		ctx = withTaskBinding(ctx, *binding)
+	}
 	if len(images) > 0 {
 		ctx = agent.WithUserImages(ctx, images)
 	}
@@ -983,7 +1104,7 @@ func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Du
 			d.saveSlotMessages(s, result.History)
 			partial := truncateRunes(agent.LastAssistantText(result.History), 500)
 			d.boardUpdate(taskCtx, s.parentID, s.domain, board.TaskFailed, truncateRunes(partial, 300))
-			d.notifyTerminal(s.id, s.parentID, "子 Agent 已被用户停止，当前任务中断；成果已保留，热驻待复用。\n"+partial, files)
+			d.notifyHotTask(s, s.id, s.parentID, "子 Agent 已被用户停止，当前任务中断；成果已保留，热驻待复用。\n"+partial, files)
 			d.trackChildDoneOnce(s)
 			d.enterIdle(s, "user stop: "+partial)
 			log.Printf("[subagent] SOFT-STOP IDLE: sub=%s domain=%s duration=%s", s.id, s.domain, duration)
@@ -1042,8 +1163,9 @@ func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Du
 		boardSt, treeStatus := failureStatusTri(kind)
 		d.boardUpdate(taskCtx, s.parentID, s.domain, boardSt, truncateRunes(msg, 300))
 		d.treeFinishStatus(taskCtx, s.id, partial, treeStatus, failText)
-		d.notifyTerminal(s.id, s.parentID, msg, files)
+		d.notifyHotTask(s, s.id, s.parentID, msg, files)
 		d.trackChildDoneOnce(s)
+		d.finishHotTaskIfBound(taskCtx, s, partial, err, result.Artifacts...)
 		return domainTaskFailed
 	}
 
@@ -1058,8 +1180,9 @@ func (d *Dispatcher) runDomainTask(s *domainSlot, task string, wallClock time.Du
 		summary = fmt.Sprintf("【校验:通过(%s)】\n%s", result.VerifyNote, result.Text)
 	}
 	d.saveBlockMemory(taskCtx, s.id, "domain", s.parentID, s.domain, s.lastTaskGoal(), result.Text, blockOutcomeSuccess, files, result.History)
-	d.notifyTerminal(s.id, s.parentID, summary, files)
+	d.notifyHotTask(s, s.id, s.parentID, summary, files)
 	d.trackChildDoneOnce(s)
+	d.finishHotTaskIfBound(taskCtx, s, summary, nil, result.Artifacts...)
 	d.enterIdle(s, summary)
 	return domainTaskDone
 }
@@ -1101,8 +1224,9 @@ func (d *Dispatcher) wallClockWrapUp(s *domainSlot, taskCtx context.Context, res
 	}
 	d.boardUpdate(taskCtx, s.parentID, s.domain, board.TaskFailed, truncateRunes(msg, 300))
 	d.treeFinishStatus(taskCtx, s.id, partial, orchestrator.StatusFailed, fmt.Sprintf("wall clock budget %v exhausted", budget))
-	d.notifyTerminal(s.id, s.parentID, msg, files)
+	d.notifyHotTask(s, s.id, s.parentID, msg, files)
 	d.trackChildDoneOnce(s)
+	d.finishHotTaskIfBound(taskCtx, s, partial, fmt.Errorf("%s", msg), nil...)
 	log.Printf("[subagent] WALL CLOCK WRAP-UP: sub=%s domain=%s duration=%s budget=%v (parent notified, pending decremented)",
 		s.id, s.domain, duration, budget)
 }
@@ -1198,7 +1322,15 @@ func (d *Dispatcher) runDomainEngine(s *domainSlot, taskCtx context.Context, can
 // 复用 runSubAgentOnce 装配链（roleDef 覆写/responsibility 头/uptake/live 转发），
 // 额外注入 SuspendGate。
 func (d *Dispatcher) buildDomainAgent(s *domainSlot) (*agent.ReActAgent, error) {
-	roleDef := d.registry.Get("domain")
+	rid := s.roleID
+	if strings.TrimSpace(rid) == "" {
+		rid = "domain"
+	}
+	roleDef := d.registry.Get(rid)
+	if roleDef == nil && rid != "domain" { // rolid-ok
+		roleDef = d.registry.Get("domain")
+		rid = "domain"
+	}
 	if roleDef == nil {
 		return nil, fmt.Errorf("domain role not found")
 	}
@@ -1217,12 +1349,12 @@ func (d *Dispatcher) buildDomainAgent(s *domainSlot) (*agent.ReActAgent, error) 
 	// 首次解析仅作建槽期 fail-fast 与初值；WithProviderFunc 使槽存活期内每次 LLM
 	// 调用按当前绑定重解析——否则 set_role_model/TUI 切换对热驻槽永久不可见。
 	// 解析走实例级（agent 覆盖 > 角色绑定）：set_agent_model 对该槽换档后下次调用即生效。
-	provider, err := d.providerForAgent(context.Background(), "domain", s.id)
+	provider, err := d.providerForAgent(context.Background(), rid, s.id)
 	if err != nil {
 		return nil, fmt.Errorf("get model: %w", err)
 	}
 	providerFn := func(ctx context.Context) (agent.ModelProvider, error) {
-		return d.providerForAgent(ctx, "domain", s.id)
+		return d.providerForAgent(ctx, rid, s.id)
 	}
 	mem := d.memory
 	if mem == nil {
@@ -1258,7 +1390,7 @@ func (d *Dispatcher) buildDomainAgent(s *domainSlot) (*agent.ReActAgent, error) 
 		WithProviderFunc(providerFn).
 		WithMailbox(d.mailbox).
 		WithMemory(mem).
-		WithLoopConfig(d.loopConfigFor("domain")).
+		WithLoopConfig(d.loopConfigFor(rid)).
 		WithWorkDir(wd).
 		WithDirectiveBlock(func() string { return d.projectPrefsPrefix(memoryCtx) }).
 		WithSkillBlock(d.skillBlockFor(s.id, roleDef)).
@@ -1751,7 +1883,8 @@ func (d *Dispatcher) dispatchToFoundSlot(ctx context.Context, parentID string, s
 			s.mu.Unlock()
 			return "", &tool.Result{Error: fmt.Sprintf("reuse_agent_id %s 任务队列已满（%d），请稍后重派或新建", reuseAgentID, len(s.taskQueue)), Category: tool.ResultCategoryValidationRejected}
 		}
-		s.taskQueue = append(s.taskQueue, queuedTask{task: taskText, wallClock: wallClock, images: imgs})
+		s.taskQueue = append(s.taskQueue, queuedTask{task: taskText, wallClock: wallClock, images: imgs,
+			sessionID: tool.SessionIDFromContext(ctx), groupID: tool.GroupIDFromContext(ctx), workDir: tool.WorkDirFromContext(ctx), binding: optBindingPtr(ctx), noParentNotify: optNoParentNotify(ctx)})
 		qlen := len(s.taskQueue)
 		d.trackChildStart(parentID)
 		s.mu.Unlock()
@@ -1827,7 +1960,8 @@ func (d *Dispatcher) dispatchToFoundSlot(ctx context.Context, parentID string, s
 			}
 		} else {
 			select {
-			case s.ops <- domainOp{kind: opNewTask, task: taskText, wallClock: wallClock, images: imgs}:
+			case s.ops <- domainOp{kind: opNewTask, task: taskText, wallClock: wallClock, images: imgs,
+				sessionID: tool.SessionIDFromContext(ctx), groupID: tool.GroupIDFromContext(ctx), workDir: tool.WorkDirFromContext(ctx), binding: optBindingPtr(ctx), noParentNotify: optNoParentNotify(ctx)}:
 			default:
 				// ops 满（异常）：回滚计数与未决挂账。
 				s.reuseCount--
@@ -2045,6 +2179,8 @@ func (d *Dispatcher) dispatchHotDomain(ctx context.Context, parentID, subAgentID
 	s := &domainSlot{
 		id:             subAgentID,
 		sessionID:      sid,
+		roleID:         strings.TrimSpace(roleDef.ID),
+		groupID:        tool.GroupIDFromContext(ctx),
 		workDir:        tool.WorkDirFromContext(ctx),
 		stopCtx:        tool.StopContextFrom(ctx),
 		parentID:       parentID,
@@ -2060,7 +2196,7 @@ func (d *Dispatcher) dispatchHotDomain(ctx context.Context, parentID, subAgentID
 			t.Register(orchestrator.Node{
 				ID:        subAgentID,
 				ParentID:  parentID,
-				Role:      "domain",
+				Role:      roleDef.ID,
 				Domain:    domain,
 				Task:      taskBrief,
 				Started:   started,
@@ -2098,7 +2234,8 @@ func (d *Dispatcher) dispatchHotDomain(ctx context.Context, parentID, subAgentID
 	// 父未决计数补偿与树收尾对齐 destroySlot 语义。
 	go func() {
 		defer d.recoverSlotPanic(s)
-		d.runDomainSupervisor(s, taskText, wallClock, agent.UserImagesFromContext(ctx))
+		d.runDomainSupervisorWork(s, domainTaskWork{task: taskText, wallClock: wallClock, images: agent.UserImagesFromContext(ctx),
+			sessionID: sid, groupID: tool.GroupIDFromContext(ctx), workDir: tool.WorkDirFromContext(ctx), binding: optBindingPtr(ctx), noParentNotify: optNoParentNotify(ctx)})
 	}()
 	return subAgentID, nil
 }
@@ -2129,4 +2266,25 @@ func (d *Dispatcher) recoverSlotPanic(s *domainSlot) {
 		d.purgeMailboxWithNotice(s.id, "异常终止")
 	}
 	d.panicNotifyParent(s.parentID, s.id, s.sessionID, doneOnce)
+}
+
+// optBindingPtr 从 ctx 取出当前任务的工单绑定指针（供热驻队列携带）。
+func optBindingPtr(ctx context.Context) *team.TaskBinding {
+	if b, ok := taskBindingFromContext(ctx); ok {
+		cp := b
+		return &cp
+	}
+	return nil
+}
+
+func optNoParentNotify(ctx context.Context) bool {
+	v, _ := ctx.Value(groupTurnSuppressKey{}).(bool)
+	return v
+}
+
+type groupTurnSuppressKey struct{}
+
+// WithGroupTurnSuppressNotify 标记群回话轮完成时不向父邮箱发送「子 Agent 完成」回执。
+func WithGroupTurnSuppressNotify(ctx context.Context) context.Context {
+	return context.WithValue(ctx, groupTurnSuppressKey{}, true)
 }

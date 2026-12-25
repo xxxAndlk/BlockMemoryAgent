@@ -264,6 +264,15 @@ type botToolCatalog struct {
 
 // HasTool 实现 bot.ToolCatalog。
 func (c *botToolCatalog) HasTool(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	// 插件工具（形如 ui_preview__browser_navigate）由插件桥异步注册/热插拔：可能晚于名册角色注册，
+	// 也可能临时停用重连。只要符合「插件id__工具名」格式即视为合法目录项，
+	// 真正的可见性天花板由运行期 pluginVisibility + MountForScope 把关（角色仍看不到未授权插件）。
+	if i := strings.Index(name, "__"); i > 0 && i < len(name)-2 {
+		return true
+	}
 	if c == nil || c.reg == nil {
 		return false
 	}

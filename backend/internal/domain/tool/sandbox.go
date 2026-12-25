@@ -579,6 +579,7 @@ var discussReadOnlyTools = map[string]bool{
 	"list_skills": true, "load_skill": true, "tool_catalog": true,
 	// 协作与提问（不发外部请求、不派生执行者）
 	"ask_user": true, "send_message": true, "ShowArtifact": true, "widget_list": true,
+	"group_speak": true, "group_history": true, "ticket_discuss": true,
 	// 工单只读
 	"get_ticket": true, "list_tickets": true, "list_bots": true, "list_models": true, "list_roles": true,
 }
@@ -604,4 +605,16 @@ var noWorkDirBlockedTools = map[string]bool{
 	"widget_push_data": true, "widget_restore": true, "WriteSharedMemory": true,
 	// 代码版本控制（对内含仓库目录做操作）
 	"GitStatus": true, "GitDiff": true, "GitLog": true, "GitBlame": true,
+}
+
+// WithProjectGroupWorker 标记本任务为「项目群自治」模式的复用型专家任务。
+func WithProjectGroupWorker(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, projectGroupWorkerKey{}, v)
+}
+
+type projectGroupWorkerKey struct{}
+
+func ProjectGroupWorkerFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(projectGroupWorkerKey{}).(bool)
+	return v
 }

@@ -14,13 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/blockmemory/agent/backend/internal/agent"
 	"log"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/blockmemory/agent/backend/internal/agent"
 	"github.com/blockmemory/agent/backend/internal/board"
 	"github.com/blockmemory/agent/backend/internal/domain/orchestrator"
 	"github.com/blockmemory/agent/backend/internal/domain/tool"
@@ -151,6 +151,14 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 	// 纯净循环 Worker 永不复用热驻槽：一单一新实例，跑完即退役。
 	if worker && !tool.FreshLoopWorkerFromContext(ctx) {
 		slotKey = tool.WorkerSlotKeyFromContext(ctx)
+		// Worker 热驻槽未开启全局开关时，纯群自治工单仍按项目要求走热驻（见下）。
+	}
+	// projectGroup 工单允许按工单 ctx 强制启用热驻（即便全局 worker_hot_resident=false），
+	// 以便通用专家在同一项目内连续接力多张单而不丢失项目上下文。
+	if worker && tool.ProjectGroupWorkerFromContext(ctx) {
+		if slotKey == "" {
+			slotKey = tool.WorkerSlotKeyFromContext(ctx)
+		}
 	}
 	id, res := d.dispatchOne(ctx, roleID, spec.Domain, spec.Task, spec.Responsibility,
 		spec.Mode, spec.VerifyKind, spec.ToolsHint, spec.SkillsHint, nil, "", wallClock, "", "",
@@ -830,4 +838,41 @@ func (d *Dispatcher) emitContinuation(sid, agentID, action string, cp team.Conti
 			AgentID: agentID, Detail: string(raw),
 		})
 	}
+}
+
+// DispatchGroupTurn 群聊非工单回话轮（项目群自治，2026-12-26）：
+//
+// 与 DispatchWorkerTask 的区别：不绑定工单（TaskBinding.TicketDispatch=false），所以
+// 结束后不会触发「工单交付回执」，而是作为该专家的一次热驻对话轮执行——执行完转 Idle，
+// 群里若需要结论由模型自己在轮内调 group_speak 发言（系统提示已强制要求）。
+// 复用同一个 slotKey（bot_id@project_key）：正在执行工单时回话轮会排队在槽后，
+// 空闲时立即唤醒。
+func (d *Dispatcher) DispatchGroupTurn(ctx context.Context, roleID, displayName, task, slotKey, sessionID, workDir, groupID string, wallClockMin int) (string, error) {
+	ctx = tool.WithSessionID(ctx, sessionID)
+	if groupID != "" {
+		ctx = tool.WithGroupID(ctx, groupID)
+	}
+	if workDir != "" {
+		ctx = tool.WithWorkDir(ctx, workDir)
+	}
+	ctx = tool.WithProjectGroupWorker(ctx, true)
+	ctx = WithGroupTurnSuppressNotify(ctx)
+	if slotKey != "" {
+		ctx = tool.WithWorkerSlotKey(ctx, slotKey)
+	}
+	// 父身份固定为路由会话根实例（sessionRoleFn 解析为 bot_router，Meta 角色），满足 CanCall。
+	ctx = agent.WithAgentID(ctx, sessionID)
+	var wc time.Duration
+	if wallClockMin > 0 {
+		wc = time.Duration(wallClockMin) * time.Minute
+	}
+	if wc == 0 {
+		wc = 8 * time.Minute
+	}
+	id, res := d.dispatchOne(ctx, roleID, displayName, task, displayName, "execute", "", nil, nil, nil, "", wc, "", "",
+		&dispatchOpts{worker: false, slotKey: slotKey, groupTurn: true})
+	if res != nil {
+		return "", fmt.Errorf("%s", res.Error)
+	}
+	return id, nil
 }

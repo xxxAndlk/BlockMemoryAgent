@@ -91,6 +91,11 @@ func NewDefaultRouter(app *App) *gin.Engine {
 		app.GroupHandler.RegisterRoutes(api)
 	}
 
+	// 项目群自治：群消息流读取与用户直接在群里发言（@ 规则同 Bot）。
+	if app.ProjectChatAPI != nil {
+		app.ProjectChatAPI.RegisterProjectChatRoutes(api)
+	}
+
 	// 工单只读端点（2026-12-04，批次 C1）：群页工单卡与工单详情页的数据源。
 	if app.TicketHandler != nil {
 		app.TicketHandler.RegisterRoutes(api)

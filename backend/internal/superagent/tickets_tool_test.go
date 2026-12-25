@@ -315,6 +315,10 @@ func TestTicketToolsMatchRouterWhitelist(t *testing.T) {
 			continue // S4：由 GroupTools 实现（group_tool_test.go 对拍）
 		case "report_to_user":
 			continue // S4：由 ReportTools 实现（report_tool_test.go 对拍）
+		case "group_speak", "group_history", "escalate_to_router", "resolve_question", "project_finish":
+			continue // 项目群沟通工具由 GroupChatTools 实现（groupchat_tools_test.go 对拍）
+		case "setup_project_group":
+			continue // 项目群建群工具由 ProjectGroupSetupTool 实现
 		}
 		if !implemented[want] {
 			t.Errorf("RouterTools 声明了 %q，但 superagent 没有实现它", want)

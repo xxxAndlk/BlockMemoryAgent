@@ -65,6 +65,8 @@ var RouterTools = []string{
 	"review_ticket",
 	"retire_worker",
 	"finish_loop",
+	// 项目群自治：建群入口、群沟通与升级仲裁（普通路由会话只在需要时用）。
+	"setup_project_group", "group_speak", "group_history", "escalate_to_router", "resolve_question", "project_finish",
 }
 
 // RouterToolSet 便于 O(1) 判断。

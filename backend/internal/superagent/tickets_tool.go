@@ -72,6 +72,22 @@ type TicketToolDeps struct {
 	// 有了这个预检，只能在“还没改任何状态”时就拒掉，工单留在 ready，
 	// 模型换一个 Bot 重试即可。nil = 跳过预检（单测/老路径）。
 	BotDispatchable func(ctx context.Context, botID string) (reason string, ok bool)
+	// ProjectGroupLeadLookup 查某项目群的 Lead Bot ID（供 Lead 调用工单工具时鉴权）。
+	ProjectGroupLeadLookup func(ctx context.Context, groupID string) (string, error)
+	// IsProjectGroupSession 判断会话是否为「项目群自治」会话。
+	IsProjectGroupSession ProjectGroupSessionChecker
+	// ProjectGroupSessionForGroup 按群 ID 取绑定的会话 ID（防跨会话热驻串账）。
+	ProjectGroupSessionForGroup func(ctx context.Context, groupID string) string
+	// ProjectGroupSessionGroup 取项目群会话绑定的群 ID。
+	ProjectGroupSessionGroup func(ctx context.Context, sessionID string) string
+	// ProjectGroupDefaultWorkDir 项目群会话默认工作目录。
+	ProjectGroupDefaultWorkDir func(ctx context.Context, sessionID string) string
+	// ProjectGroupDefaultLead 取项目群会话默认 Lead Bot id（create_ticket 写 mandate 用）。
+	ProjectGroupDefaultLead func(ctx context.Context, sessionID string) string
+	// IsGroupMemberByID 按显式 groupID 判断成员关系（项目群专用）。
+	IsGroupMemberByID func(ctx context.Context, groupID, botID string) (bool, error)
+	// GroupPostHook 工单状态变化时向项目群发一条系统/工单消息（可空）。
+	GroupPostHook func(ctx context.Context, ticketID, fromStatus, toStatus, note string)
 }
 
 // NewTicketToolDeps 组装依赖。
@@ -170,6 +186,12 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	}
 	botID := argString(args, "bot_id")
 	loopSid := t.deps.loopSessionOf(ctx)
+	pgSid := ""
+	if t.deps.IsProjectGroupSession != nil {
+		if sid := tool.SessionIDFromContext(ctx); sid != "" && t.deps.IsProjectGroupSession(ctx, sid) {
+			pgSid = sid
+		}
+	}
 	if loopSid != "" && botID != "" {
 		if msg, ok := t.deps.freshBotAssignable(ctx, loopSid, botID); !ok {
 			return rejectResult(t.Name(), msg)
@@ -182,25 +204,53 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	}
 
 	// 来源：有群就是群；没群（私聊/定时等）由调用方在 ctx 里标明，缺省留空待判定。
-	// **不猜**——origin 决定这张单将来在哪个面被看到，猜错的代价比留空大。
 	origin := "group"
-	if t.deps.groupOf(ctx) == "" {
+	gid := t.deps.groupOf(ctx)
+	if pgSid != "" {
+		// 项目群会话：即便工具调用上下文没带 group_id（如跨会话热驻槽执行），也归属到该会话的项目群。
+		if d, ok := t.deps.pgGroupOfSession(ctx, pgSid); ok && d != "" {
+			gid = d
+		} else if gid == "" {
+			// 兜底从 mandate / room 查
+		}
+	}
+	if gid == "" {
 		origin = ""
 	}
 	risk := argString(args, "risk")
+	leadID := ""
+	if pgSid != "" && t.deps.ProjectGroupDefaultLead != nil {
+		leadID = t.deps.ProjectGroupDefaultLead(ctx, pgSid)
+	}
+	mandate := freshMandateForPurpose(loopSid, argString(args, "purpose"))
+	if pgSid != "" {
+		mandate = ProjectGroupMandate(leadID, strings.TrimSpace(argString(args, "purpose")) == "acceptance")
+	}
+	wd := orDefault(argString(args, "work_dir"), t.deps.freshDefaultWorkDir(ctx, loopSid))
+	if wd == "" && pgSid != "" && t.deps.ProjectGroupDefaultWorkDir != nil {
+		wd = t.deps.ProjectGroupDefaultWorkDir(ctx, pgSid)
+	}
+	// 会话归属：项目群模式下若上下文 session_id 与群绑定会话不一致（如 Lead 跨会话复用热驻槽），
+	// 一律对齐到项目群绑定的路由会话，保证工单列表与回执都归到同一个项目会话下。
+	tkSid := t.deps.sessionOf(ctx)
+	if gid != "" && t.deps.ProjectGroupSessionForGroup != nil {
+		if boundSid := strings.TrimSpace(t.deps.ProjectGroupSessionForGroup(ctx, gid)); boundSid != "" {
+			tkSid = boundSid
+		}
+	}
 	tk := ticket.Ticket{
 		Owner:      t.deps.Owner,
-		SessionID:  t.deps.sessionOf(ctx),
-		GroupID:    t.deps.groupOf(ctx),
+		SessionID:  tkSid,
+		GroupID:    gid,
 		Title:      title,
 		Goal:       goal,
 		Acceptance: argString(args, "acceptance"),
 		Status:     ticket.StatusBacklog,
 		BotID:      botID,
-		WorkDir:    orDefault(argString(args, "work_dir"), t.deps.freshDefaultWorkDir(ctx, loopSid)),
+		WorkDir:    wd,
 		ProjectKey: argString(args, "project_key"),
 		Origin:     origin,
-		Mandate:    freshMandateForPurpose(loopSid, argString(args, "purpose")),
+		Mandate:    mandate,
 		Risk:       risk,
 		Priority:   argInt(args, "priority", 0),
 	}
@@ -280,8 +330,13 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		return rejectResult(t.Name(), err.Error())
 	}
 	// 群边界：先验成员再动状态（"认领了才发现不行"会留下脏状态）。
-	if err := t.deps.checkGroupMember(ctx, botID); err != nil {
+	// 但项目群里 Lead 可能跨 ctx 会话派本群单：按工单自身的 group_id 校验成员归属。
+	if err := t.deps.checkTicketGroupMember(ctx, ticketID, botID); err != nil {
 		return rejectResult(t.Name(), err.Error())
+	}
+	actorID := RouterRoleID
+	if cb := callerBotID(ctx); cb != "" {
+		actorID = cb
 	}
 	// 派工是**两步**：backlog → ready → assigned。
 	// 状态机里没有 backlog → assigned 这条边（backlog 语义是"已建未就绪"，
@@ -333,7 +388,7 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		TicketID: ticketID,
 		To:       ticket.StatusAssigned,
 		Actor:    ticket.ActorRouter,
-		ActorID:  RouterRoleID,
+		ActorID:  actorID,
 		Note:     "派给 " + botID,
 		Detail:   map[string]any{"bot_id": botID},
 	})
@@ -436,16 +491,17 @@ func (t *listTicketsTool) Aliases() []string { return nil }
 
 func (t *listTicketsTool) Description() string {
 	return "列出工单（默认只看当前会话，按状态/机器人过滤）。" +
-		"参数：status=按状态过滤；bot_id=按接单 Bot 过滤；limit=条数（默认 20，上限 100）。"
+		"参数：status=按状态过滤；bot_id=按接单 Bot 过滤；group_id=按群过滤（Lead 查本群工单可传）；limit=条数（默认 20，上限 100）。"
 }
 
 func (t *listTicketsTool) InputSchema() *jsonschema.Schema {
 	return &jsonschema.Schema{
 		Type: "object",
 		Properties: map[string]*jsonschema.Schema{
-			"status": {Type: "string", Description: "按状态过滤（backlog/ready/assigned/running/…）"},
-			"bot_id": {Type: "string", Description: "按接单 Bot 过滤"},
-			"limit":  {Type: "integer", Description: "条数，默认 20，上限 100"},
+			"status":   {Type: "string", Description: "按状态过滤（backlog/ready/assigned/running/…）"},
+			"bot_id":   {Type: "string", Description: "按接单 Bot 过滤"},
+			"group_id": {Type: "string", Description: "按项目群 id 过滤（可空）"},
+			"limit":    {Type: "integer", Description: "条数，默认 20，上限 100"},
 		},
 	}
 }
@@ -466,6 +522,12 @@ func (t *listTicketsTool) Execute(ctx context.Context, args map[string]any) *too
 		SessionID: t.deps.sessionOf(ctx),
 		BotID:     argString(args, "bot_id"),
 		Limit:     limit,
+	}
+	if gid := strings.TrimSpace(argString(args, "group_id")); gid != "" {
+		f.GroupID = gid
+		f.SessionID = ""
+	} else if gid := tool.GroupIDFromContext(ctx); gid != "" {
+		f.GroupID = gid
 	}
 	if st := argString(args, "status"); st != "" {
 		f.Statuses = []string{st}
@@ -521,6 +583,23 @@ func (t *rerollTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		return rejectResult(t.Name(), "ticket_id 不能为空")
 	}
 	before, _ := t.deps.Core.Get(ctx, id)
+	if IsProjectGroupTicket(before) {
+		if !t.deps.isLeadCaller(ctx, before) {
+			return rejectResult(t.Name(), "只有本项目群的项目负责人（Lead）或路由可以重摇项目群工单")
+		}
+		row, err := t.deps.Core.Transition(ctx, TransitionRequest{
+			TicketID: id, To: ticket.StatusReady, Actor: ticket.ActorRouter,
+			ActorID: actorIDOf(ctx), Note: orDefault(argString(args, "note"), "Lead 重摇"),
+		})
+		if err != nil {
+			return failResult(t.Name(), err)
+		}
+		_ = t.deps.Core.UpdateTicketFields(ctx, id, map[string]any{"bot_id": before.BotID})
+		return okJSON(t.Name(), map[string]any{
+			"ticket_id": row.ID, "status": string(row.Status), "attempt_no": row.AttemptNo,
+			"bot_id": before.BotID, "next": "请用 assign_ticket 把这张 ready 单派回原专家 bot_id=" + before.BotID + " 继续处理（专家记忆保留）。",
+		})
+	}
 	if IsFreshLoopTicket(before) && strings.TrimSpace(before.BotID) != "" && t.deps.FreshLoopRetire != nil {
 		if rerr := t.deps.FreshLoopRetire(ctx, before.BotID, "reroll before retry: "+argString(args, "note")); rerr != nil {
 			return failResult(t.Name(), fmt.Errorf("重摇前退役原 Bot 失败: %w", rerr))
@@ -955,6 +1034,21 @@ func TicketTools(d *TicketToolDeps) []tool.Tool {
 	}
 }
 
+func actorIDOf(ctx context.Context) string {
+	if cb := callerBotID(ctx); cb != "" {
+		return cb
+	}
+	return RouterRoleID
+}
+
+func (d *TicketToolDeps) pgGroupOfSession(ctx context.Context, sid string) (string, bool) {
+	if d.ProjectGroupSessionGroup == nil || sid == "" {
+		return "", false
+	}
+	g := strings.TrimSpace(d.ProjectGroupSessionGroup(ctx, sid))
+	return g, g != ""
+}
+
 // checkBot 校验 Bot 存在。lookup 未接线时跳过（单测路径），
 // 生产由 bootstrap 注入 bot.Store 查询。
 func (d *TicketToolDeps) checkBot(ctx context.Context, botID string) error {
@@ -973,6 +1067,27 @@ func (d *TicketToolDeps) checkBot(ctx context.Context, botID string) error {
 
 // **报错必须指引下一步**：模型看到"不在群里"才知道该把 Bot 拉进群，而不是
 // 换个 Bot 瞎猜。模糊的"权限不足"会让它反复重试同一个错。
+func (d *TicketToolDeps) checkTicketGroupMember(ctx context.Context, ticketID, botID string) error {
+	if d.IsGroupMember == nil {
+		return nil
+	}
+	row, err := d.Core.Get(ctx, ticketID)
+	if err == nil && row != nil && strings.TrimSpace(row.GroupID) != "" {
+		if d.IsGroupMemberByID == nil {
+			return d.checkGroupMember(ctx, botID)
+		}
+		ok, err := d.IsGroupMemberByID(ctx, row.GroupID, botID)
+		if err != nil {
+			return fmt.Errorf("群成员校验失败: %w", err)
+		}
+		if !ok {
+			return fmt.Errorf("Bot %s 不在本项目群内：只能派给本群成员，或先把该专家拉进群", botID)
+		}
+		return nil
+	}
+	return d.checkGroupMember(ctx, botID)
+}
+
 func (d *TicketToolDeps) checkGroupMember(ctx context.Context, botID string) error {
 	if d.IsGroupMember == nil {
 		return nil

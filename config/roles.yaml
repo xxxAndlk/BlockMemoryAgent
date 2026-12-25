@@ -155,7 +155,8 @@ fixed_roles:
             create_group, report_to_user,
             list_tickets, get_ticket,
             list_bots, send_message,
-            review_ticket, retire_worker, finish_loop]
+            review_ticket, retire_worker, finish_loop,
+            setup_project_group, group_speak, group_history, escalate_to_router, resolve_question, project_finish]
     model_config:
       model_ref: doubao-seed-2.0-mini # 轻量档：只做拆分与转述，不产出长文本。连接参数见 config/models.json
       temperature: 0

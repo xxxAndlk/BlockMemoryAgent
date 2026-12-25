@@ -46,8 +46,8 @@ import (
 	"github.com/blockmemory/agent/backend/internal/skill"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/superagent"
-	ticketpkg "github.com/blockmemory/agent/backend/internal/ticket"
 	"github.com/blockmemory/agent/backend/internal/team"
+	ticketpkg "github.com/blockmemory/agent/backend/internal/ticket"
 	"github.com/blockmemory/agent/backend/internal/userprofile"
 	"github.com/blockmemory/agent/backend/internal/widgets"
 	"github.com/blockmemory/agent/backend/internal/workflow"
@@ -81,13 +81,14 @@ type ConfigPaths struct {
 // 在 ReAct 重构过程中，旧的 graph 相关字段已被移除；Runtime 字段保留，
 // 用于兼容 soul/skills/watchdog 等 API。
 type App struct {
-	Agent               agent.Agent                   // ReAct Agent 服务，负责会话执行逻辑
-	Server              *server.SessionManager        // HTTP 会话管理器，处理 /api/sessions/* 请求
-	DAGHandler          *server.DAGHandler            // DAG HTTP 处理器
-	WorkflowEngine      *workflow.Engine              // 工作流量产引擎（2026-10-16）
-	WorkflowHandler     *server.WorkflowHandler       // 工作流 HTTP 处理器（/api/workflow/*）
-	BotRoster           bot.Roster                    // Bot 名册（内存索引，SuperAgent 模式 Phase 1）
-	BotHandler          *server.BotHandler            // Bot HTTP 处理器（/api/bots/*）
+	Agent               agent.Agent             // ReAct Agent 服务，负责会话执行逻辑
+	Server              *server.SessionManager  // HTTP 会话管理器，处理 /api/sessions/* 请求
+	DAGHandler          *server.DAGHandler      // DAG HTTP 处理器
+	WorkflowEngine      *workflow.Engine        // 工作流量产引擎（2026-10-16）
+	WorkflowHandler     *server.WorkflowHandler // 工作流 HTTP 处理器（/api/workflow/*）
+	BotRoster           bot.Roster              // Bot 名册（内存索引，SuperAgent 模式 Phase 1）
+	BotHandler          *server.BotHandler      // Bot HTTP 处理器（/api/bots/*）
+	ProjectChatAPI      *server.ProjectChatAPI
 	GroupHandler        *server.GroupHandler          // 群 HTTP 处理器（/api/groups/*，项目边界）
 	TicketHandler       *server.TicketHandler         // 工单只读处理器（/api/tickets/*）
 	FlowEngine          *flow.Engine                  // 可视化编排引擎（2026-10-18）
@@ -1754,6 +1755,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// create_group 拉的房间，不再是建会话/建工单的前置。所以这里不再注入
 	// DefaultWorkDir / EnabledBotIDs（那是给已删除的 ensure 入口用的），也不预拉人。
 	var groupHandler *server.GroupHandler
+	var projectChatAPI *server.ProjectChatAPI
 	if pgStore != nil {
 		groupHandler = &server.GroupHandler{
 			Store: &groupStoreAdapter{db: pgStore.DB()},
@@ -1843,6 +1845,11 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		// fresh_loop 的会话生效，普通会话零影响。
 		registerFreshLoopRuntime(ctx, pgStore.DB(), botOwner, botRoster, roleRegistry,
 			modelFactory, subAgentDispatcher, agentSvc, redisStore.AgentMsg, superWiring)
+		// 项目群自治模式（可复用专家 + 微信群式 @ 协作 + Lead 验收闭环）。
+		if pgRT := registerProjectGroupRuntime(ctx, pgStore.DB(), botOwner, botRoster, roleRegistry,
+			modelFactory, subAgentDispatcher, agentSvc, toolRegistry, superWiring); pgRT != nil {
+			projectChatAPI = &server.ProjectChatAPI{DB: pgStore.DB(), Owner: botOwner, Speaker: pgRT}
+		}
 		// 验收/退回/取消的 HTTP 入口：翻译成与群里一模一样的控制命令，交同一个
 		// Gate 执行器——HTTP 层不直接改状态（否则绕过状态机、审计与并发闸）。
 		if ticketHandler != nil {
@@ -2143,6 +2150,7 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		BotRoster:         botRoster,
 		BotHandler:        botHandler,
 		GroupHandler:      groupHandler,
+		ProjectChatAPI:    projectChatAPI,
 		TicketHandler:     ticketHandler,
 		FlowEngine:        flowEngine,
 		FlowHandler:       flowHandler,

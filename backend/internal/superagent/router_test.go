@@ -48,6 +48,7 @@ func TestRouterToolsExplicitlySafe(t *testing.T) {
 		"create_worker", "create_group", "report_to_user",
 		"list_tickets", "get_ticket", "list_bots", "send_message",
 		"review_ticket", "retire_worker", "finish_loop",
+		"setup_project_group", "group_speak", "group_history", "escalate_to_router", "resolve_question", "project_finish",
 	}
 	if len(RouterTools) != len(want) {
 		t.Errorf("工具面数量应为 %d, got %d: %v", len(want), len(RouterTools), RouterTools)

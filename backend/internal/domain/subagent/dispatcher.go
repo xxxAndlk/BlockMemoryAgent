@@ -3807,6 +3807,10 @@ type dispatchOpts struct {
 	// 槽 ID 就是键本身：同一个 (bot_id, project_key) 永远是同一个槽，于是同一个
 	// Worker 在同一个项目上接着干时，读过什么、试过什么、上一单的结论都还在上下文里。
 	slotKey string
+	// groupTurn 纯群聊回话轮：不套用「工单执行能力/路径」预检（讨论引用命令名不代表要跑命令）。
+	groupTurn bool
+	// noParentNotify 非工单内部回话轮（如群聊 @ 回话）：完成后不给父邮箱塞「子 Agent 完成」回执。
+	noParentNotify bool
 }
 
 // isWorker 是否为 Bot 模式工单派发。nil 接收者安全：dispatchOne 的 opts 可变参数允许不传。
@@ -3968,14 +3972,16 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 
 	// 派前能力校验（P0-2e，2026-09-18 实测修复）：任务文本的工具需求信号与目标角色
 	// 工具面不匹配时直接拒绝——防止"派 scout 执行 PowerShell"式能力错配整波空转。
-	if msg := checkRoleTaskFit(fitRoleDef, task); msg != "" {
-		return "", &tool.Result{Error: msg, Category: tool.ResultCategoryValidationRejected}
+	if !(opt != nil && opt.groupTurn) {
+		if msg := checkRoleTaskFit(fitRoleDef, task); msg != "" {
+			return "", &tool.Result{Error: msg, Category: tool.ResultCategoryValidationRejected}
+		}
 	}
 
 	// 派前路径沙箱校验（2026-09-19 实测修复）：任务引用工作目录外的绝对路径且角色
 	// 无 RunCommand（文件工具越界必失败）时零消耗拒绝——防子 Agent 跟
 	// path escapes sandbox 缠斗空转（实测 3 个 code_reviewer 84 次调用零交付）。
-	if msg := checkTaskPathsFit(fitRoleDef, task, d.subAgentWorkDirFor(ctx), toolsHint); msg != "" {
+	if msg := checkTaskPathsFit(fitRoleDef, task, d.subAgentWorkDirFor(ctx), toolsHint); msg != "" && !(opt != nil && opt.groupTurn) {
 		return "", &tool.Result{Error: msg, Category: tool.ResultCategoryValidationRejected}
 	}
 
@@ -4043,8 +4049,10 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 		// 两次单派 "CLI工具"，9ms 之差并行启动，回灌摘要/树展示无法区分责任域）。
 		// 原注释"工具调用在同轮内串行执行"在轮内并行工具开启后不再成立——本检查与
 		// 下方树 Register 同处 dispatchStripes 临界区（P0-1），第二个并行派发必被拦。
-		if msg := d.checkActiveSiblingDomain(ctx, parentID, domain); msg != "" {
-			return "", &tool.Result{Error: msg, Category: tool.ResultCategoryValidationRejected}
+		if !(opt != nil && opt.groupTurn) {
+			if msg := d.checkActiveSiblingDomain(ctx, parentID, domain); msg != "" {
+				return "", &tool.Result{Error: msg, Category: tool.ResultCategoryValidationRejected}
+			}
 		}
 		// 复用守卫（热驻开启时）：新建 domain 疑似与某热驻槽同目标（命名包含/
 		// spec 文件重叠）时拒一次，引导 reuse_agent_id 复用；task 含【新领域声明】放行。
@@ -4166,8 +4174,8 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// 同一 (bot_id, project_key) 复用同一实例，上下文跨任务累积。
 	// **上面那道依赖门/同名查重仍然跳过**（`!opt.isWorker()` 没动）：那两条的拒绝
 	// 文案是写给 LLM 编排者的，工单执行器读到只会 failed。
-	workerHot := opt.isWorker() && d.workerHotResident
-	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) && (!opt.isWorker() || workerHot) {
+	workerHot := opt.isWorker() && (d.workerHotResident || tool.ProjectGroupWorkerFromContext(ctx))
+	if d.hotEnabled() && d.registry.IsDomainRole(roleDef.ID) && (!opt.isWorker() || workerHot || (opt != nil && strings.TrimSpace(opt.slotKey) != "" && tool.ProjectGroupWorkerFromContext(ctx))) {
 		// Worker 长驻：槽 ID 用稳定键（而非每次唯一的 subAgentID），于是后续派发
 		// 命中同一个槽。domain 热驻（非 worker）保持原样：它的 subAgentID 每次唯一，
 		// 复用靠 LLM 显式传 reuse_agent_id。
@@ -4214,6 +4222,12 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 	// 纯净循环标记随重建的子 Agent ctx 显式透传（Background 不会继承父 ctx value）。
 	if tool.FreshLoopWorkerFromContext(ctx) {
 		subAgentCtx = tool.WithFreshLoopWorker(subAgentCtx, true)
+	}
+	if tool.ProjectGroupWorkerFromContext(ctx) {
+		subAgentCtx = tool.WithProjectGroupWorker(subAgentCtx, true)
+	}
+	if gid := tool.GroupIDFromContext(ctx); gid != "" {
+		subAgentCtx = tool.WithGroupID(subAgentCtx, gid)
 	}
 	if binding != nil {
 		subAgentCtx = withTaskBinding(subAgentCtx, *binding)

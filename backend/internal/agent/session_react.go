@@ -155,6 +155,8 @@ type reactInternalSession struct {
 	// 注入会话顶层系统提示（免 load_skill 按需取用）并要求优先使用；空=不指定。
 	// atomic.Value 保证跨 goroutine 读写（HTTP 切换即时生效，runSession 起跑重建提示块）。
 	pinnedSkills atomic.Value
+	// projectGroupState 项目群自治模式状态（见 project_group.go）。
+	projectGroupState atomic.Value
 	// freshLoopState 纯净循环模式状态（freshLoopState 结构体，见 fresh_loop.go）。
 	freshLoopState atomic.Value
 	// title 是会话短标题（2026-11-26）：创建会话后由轻量模型异步生成（失败回落 goal
@@ -1104,7 +1106,8 @@ func sessionMetaMemory(session *reactInternalSession) []map[string]any {
 	ids := session.currentPinnedPlugins()
 	skillNames := session.currentPinnedSkills()
 	fl := session.currentFreshLoop()
-	if g == "" && t == "" && m == "" && len(ids) == 0 && len(skillNames) == 0 && !fl.Enabled && !fl.Finished {
+	pg := session.currentProjectGroup()
+	if g == "" && t == "" && m == "" && len(ids) == 0 && len(skillNames) == 0 && !fl.Enabled && !fl.Finished && !pg.Enabled {
 		return []map[string]any{}
 	}
 	mmap := map[string]any{}
@@ -1125,6 +1128,9 @@ func sessionMetaMemory(session *reactInternalSession) []map[string]any {
 	}
 	if fl.Enabled || fl.Finished {
 		mmap["fresh_loop"] = map[string]any{"enabled": fl.Enabled, "finished": fl.Finished}
+	}
+	if pg.Enabled {
+		mmap["project_group"] = map[string]any{"enabled": true, "group_id": pg.GroupID, "lead_bot_id": pg.LeadBotID}
 	}
 	return []map[string]any{mmap}
 }
@@ -1582,6 +1588,12 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 	// 纯净循环模式恢复：重启后仍保持开启/已完成标记。
 	flState := freshLoopFromMetaMemory(rec.MetaMemory)
 	sess.setFreshLoop(flState)
+	pgState := projectGroupFromMetaMemory(rec.MetaMemory)
+	if pgState.Enabled {
+		sess.setProjectGroup(pgState)
+		sess.kind = KindRouterHome
+		sess.nonInteractive = false
+	}
 	if flState.Enabled {
 		sess.nonInteractive = true
 	}

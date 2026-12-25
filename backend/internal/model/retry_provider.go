@@ -176,7 +176,8 @@ func (p *retryProvider) NewStreaming(ctx context.Context, req *blades.ModelReque
 	}
 	return func(yield func(*blades.ModelResponse, error) bool) {
 		backoff := providerRetryInitialBackoff
-		for attempt := 1; attempt <= providerMaxRetries; attempt++ {
+		maxAttempts := providerMaxRetries
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			if err := ctx.Err(); err != nil {
 				yield(nil, err)
 				return
@@ -209,9 +210,15 @@ func (p *retryProvider) NewStreaming(ctx context.Context, req *blades.ModelReque
 				yield(nil, finalErr)
 				return
 			}
-			// 4xx 客户端错误由请求本身决定，重试必然同样失败，快速返回。
-			// 例外：provider 自愈成功（如 max_tokens 钳制）后参数已修正，继续重试。
-			if isNonRetryableErr(finalErr) {
+			// 网关池化路由命中的「吊销 Key 节点」（如 Magpie -> OpenDesign forbidden_api_key：
+			// 池中部分 Key 已吊销，换条路由即成功）属于瞬时环境故障，不按 4xx 快失败处理，
+			// 额外给到 6 次尝试与更长退避（1s/2s/4s/8s/16s）以跨过硬性随机命中。
+			if isPooledUpstreamAuthErr(finalErr) {
+				maxAttempts = 6
+				if attempt == 1 {
+					backoff = 1 * time.Second
+				}
+			} else if isNonRetryableErr(finalErr) {
 				if p.trySelfHeal(finalErr) {
 					log.Printf("[model] stream self-healed: provider=%s attempt=%d err=%v", p.name, attempt, finalErr)
 				} else {
@@ -220,9 +227,13 @@ func (p *retryProvider) NewStreaming(ctx context.Context, req *blades.ModelReque
 					return
 				}
 			}
-			if attempt < providerMaxRetries {
+			if attempt < maxAttempts {
+				capBack := providerRetryMaxBackoff
+				if maxAttempts > providerMaxRetries {
+					capBack = 16 * time.Second
+				}
 				log.Printf("[model] stream retry: provider=%s attempt=%d/%d backoff=%v err=%v",
-					p.name, attempt, providerMaxRetries, backoff, finalErr)
+					p.name, attempt, maxAttempts, backoff, finalErr)
 				select {
 				case <-time.After(backoff):
 				case <-ctx.Done():
@@ -230,15 +241,15 @@ func (p *retryProvider) NewStreaming(ctx context.Context, req *blades.ModelReque
 					return
 				}
 				backoff *= 2
-				if backoff > providerRetryMaxBackoff {
-					backoff = providerRetryMaxBackoff
+				if backoff > capBack {
+					backoff = capBack
 				}
 				continue
 			}
 			log.Printf("[model] stream exhausted retries: provider=%s attempts=%d last_err=%v",
-				p.name, providerMaxRetries, finalErr)
+				p.name, maxAttempts, finalErr)
 			yield(nil, fmt.Errorf("provider %s stream failed after %d retries: %w",
-				p.name, providerMaxRetries, finalErr))
+				p.name, maxAttempts, finalErr))
 			return
 		}
 	}
@@ -252,4 +263,16 @@ func wrapWithRetry(inner blades.ModelProvider, name string) blades.ModelProvider
 		return nil
 	}
 	return &retryProvider{inner: inner, name: name}
+}
+
+// isPooledUpstreamAuthErr 判断是否为上游网关「池内部分 Key 被吊销」类错误：
+// 请求格式完全合法，只是本次网关随机把流量分到了已吊销的凭证，下一次重选路由即可恢复。
+func isPooledUpstreamAuthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "forbidden_api_key") ||
+		strings.Contains(m, "api key revoked") ||
+		strings.Contains(m, "query api key by digest")
 }

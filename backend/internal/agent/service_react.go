@@ -296,6 +296,7 @@ type ReactService struct {
 	supervisorBlockFn func(ctx context.Context, sessionID, groupID string) string
 	// freshLoopBlockFn 纯净循环会话的额外尾部状态块（在办工单数/已完成数/当前待办动作）。
 	freshLoopBlockFn func(ctx context.Context, sessionID string) string
+	projectGroupBlockFn func(ctx context.Context, sessionID string) string
 
 	// ticketCommandFn 群会话的控制命令执行（B5）：返回 handled=true 时这条消息
 	// **不进模型**，reply 直接回给用户。bootstrap 接 superagent.Gate.ExecuteCommand。
@@ -1154,6 +1155,12 @@ func (s *ReactService) supervisorBlock(session *reactInternalSession) string {
 	if session.currentFreshLoop().Enabled && s.freshLoopBlockFn != nil {
 		loopPart = s.freshLoopBlockFn(context.Background(), session.ID)
 	}
+	if session.currentProjectGroup().Enabled && s.projectGroupBlockFn != nil {
+		pgPart := s.projectGroupBlockFn(context.Background(), session.ID)
+		if pgPart != "" {
+			loopPart = strings.TrimSpace(loopPart + "\n\n" + pgPart)
+		}
+	}
 	if s.supervisorBlockFn == nil {
 		return loopPart
 	}
@@ -1765,8 +1772,8 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	kind := strings.TrimSpace(req.Kind)
 	groupID := strings.TrimSpace(req.GroupID)
 	botID := strings.TrimSpace(req.BotID)
-	if req.FreshLoop {
-		// 纯净循环必须跑在路由顶层入口上。
+	if req.FreshLoop || req.ProjectGroup {
+		// 纯净循环与项目群自治都跑在路由顶层入口上。
 		kind = KindRouterHome
 	}
 	// 存量 kind 视为 router_home（S4 迁移期的读侧兼容）：老会话不该因为常量改名而崩。
@@ -1800,6 +1807,10 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	sess.nonInteractive = req.NonInteractive || req.FreshLoop
 	if req.FreshLoop {
 		sess.setFreshLoop(freshLoopState{Enabled: true})
+	}
+	if req.ProjectGroup {
+		sess.setProjectGroup(projectGroupState{Enabled: true})
+		sess.nonInteractive = false
 	}
 	// 显式初始档位（TODO #14 新会话页选档）：合法枚举覆盖 store 默认档，其余回落默认。
 	if tool.ValidGear(req.Gear) {

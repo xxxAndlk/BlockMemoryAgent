@@ -89,10 +89,11 @@ func (t *reviewTicketTool) Name() string      { return "review_ticket" }
 func (t *reviewTicketTool) Aliases() []string { return []string{"accept_ticket"} }
 
 func (t *reviewTicketTool) Description() string {
-	return "路由对「待验收（pending_acceptance）」工单做验收裁决（纯净循环闭环专用）。" +
+	return "对「待验收（pending_acceptance）」工单做验收裁决（项目负责人 Lead 或纯净循环路由使用）。" +
 		"参数：ticket_id=工单 id；pass=是否通过（true/false）；note=验收结论（通过简述验证依据，不通过写清失败点与下一步修改要求）。" +
-		"pass=true → 工单 done；pass=false → 工单回 ready 并退役旧 Bot（下次必须 assign 给一个全新 Bot）。" +
-		"非纯净循环会话拒绝调用（普通会话仍由用户 /accept 或 /return 验收）。"
+		"项目群模式：pass=true → done；pass=false → 工单回 ready 且保留原专家 Bot（复用原 Bot 返工，记住改法）。" +
+		"纯净循环模式：pass=false 退回并退役旧 Bot，下次 assign 给全新 Bot。" +
+		"非授权角色调用会被拒绝（普通会话仍由用户 /accept 或 /return 验收）。"
 }
 
 func (t *reviewTicketTool) InputSchema() *jsonschema.Schema {
@@ -113,8 +114,19 @@ func (t *reviewTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		return failResult(t.Name(), err)
 	}
 	loopSid := t.deps.loopSessionOf(ctx)
-	if loopSid == "" {
-		return rejectResult(t.Name(), "当前不是纯净循环会话：普通工单的验收由用户执行 /accept 或 /return。")
+	pgSession := false
+	if t.deps.IsProjectGroupSession != nil {
+		if sid := tool.SessionIDFromContext(ctx); sid != "" && t.deps.IsProjectGroupSession(ctx, sid) {
+			pgSession = true
+		}
+	}
+	if loopSid == "" && !pgSession {
+		// 可能来自 Lead 热驻槽（其 session_id 仍是项目群会话，上面已覆盖）；再查工单归属后做 Lead 鉴权。
+		id0 := argString(args, "ticket_id")
+		row0, err0 := t.deps.Core.Get(ctx, id0)
+		if err0 != nil || !IsProjectGroupTicket(row0) || !t.deps.isLeadCaller(ctx, row0) {
+			return rejectResult(t.Name(), "当前不是项目群/纯净循环会话：普通工单的验收由用户执行 /accept 或 /return。")
+		}
 	}
 	id := argString(args, "ticket_id")
 	if id == "" {
@@ -123,6 +135,12 @@ func (t *reviewTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	row, err := t.deps.Core.Get(ctx, id)
 	if err != nil {
 		return rejectResult(t.Name(), fmt.Sprintf("工单 %s 不存在: %v", id, err))
+	}
+	if IsProjectGroupTicket(row) {
+		if !t.deps.isLeadCaller(ctx, row) {
+			return rejectResult(t.Name(), "只有本项目群的项目负责人（Lead）或路由可以对这张工单做验收裁决")
+		}
+		return t.execProjectGroupReview(ctx, row, args)
 	}
 	if FreshLoopSessionOf(row) != loopSid || !IsFreshLoopTicket(row) {
 		return rejectResult(t.Name(), "这张工单不属于当前纯净循环会话，拒绝跨会话验收")
@@ -315,4 +333,50 @@ func (d *TicketToolDeps) hasRunningVerifierForTicket(ctx context.Context, ticket
 		}
 	}
 	return false
+}
+
+// execProjectGroupReview 项目群 Lead 的验收裁决：通过记 done；退回保留原专家 Bot（复用记忆返工）。
+func (t *reviewTicketTool) execProjectGroupReview(ctx context.Context, row *store.TicketRow, args map[string]any) *tool.Result {
+	if ticket.Status(row.Status) != ticket.StatusPendingAcceptance {
+		return rejectResult(t.Name(), fmt.Sprintf("工单当前状态是 %s，只有「待验收」能 review_ticket", ticket.Status(row.Status).Label()))
+	}
+	pass, _ := args["pass"].(bool)
+	note := strings.TrimSpace(argString(args, "note"))
+	if note == "" {
+		if pass {
+			note = "项目负责人验收通过"
+		} else {
+			note = "验收未通过，退回返工"
+		}
+	}
+	actorID := actorIDOf(ctx)
+	if pass {
+		updated, err := t.deps.Core.Transition(ctx, TransitionRequest{
+			TicketID: row.ID, To: ticket.StatusDone, Actor: ticket.ActorRouter,
+			ActorID: actorID, Note: "项目负责人验收通过：" + note,
+			Detail: map[string]any{"review_note": note, "pass": true},
+		})
+		if err != nil {
+			return failResult(t.Name(), err)
+		}
+		return okJSON(t.Name(), map[string]any{
+			"ticket_id": updated.ID, "status": string(updated.Status), "pass": true, "bot_id": row.BotID,
+			"next": "这张单已验收完成（专家 Bot 保留，不退役）。请在群里 @ 相关成员继续下一步；全部目标达成后调用 project_finish 宣布项目完成。",
+		})
+	}
+	updated, err := t.deps.Core.Transition(ctx, TransitionRequest{
+		TicketID: row.ID, To: ticket.StatusReady, Actor: ticket.ActorRouter,
+		ActorID: actorID, Note: "项目负责人验收退回：" + note,
+		Detail: map[string]any{"review_note": note, "pass": false},
+	})
+	if err != nil {
+		return failResult(t.Name(), err)
+	}
+	// 复用型专家：保留 bot_id，不把专家洗掉；goal 附上验收意见供下一轮参考。
+	_ = t.deps.Core.UpdateTicketFields(ctx, row.ID, map[string]any{"bot_id": row.BotID})
+	_ = t.deps.Core.UpdateTicketFields(ctx, row.ID, map[string]any{"goal": updated.Goal + "\n\n【上轮验收未通过·返工要求】" + note})
+	return okJSON(t.Name(), map[string]any{
+		"ticket_id": updated.ID, "status": string(updated.Status), "pass": false, "bot_id": row.BotID,
+		"next": "原专家 Bot 已保留且已退回 ready。请立即在群里说明返工意见并调用 assign_ticket(ticket_id, bot_id=" + row.BotID + ") 派回原专家返工（它记得自己之前怎么做的）。",
+	})
 }

@@ -32,7 +32,7 @@ function buildUploadForm(fields: Record<string, string>, images?: WireImage[], p
   return form
 }
 
-export function createSession(goal: string, images?: WireImage[], workDir?: string, gear?: SessionGear, thinking?: SessionThinking, plugins?: string[], files?: File[], directive?: SessionDirectiveSpec | null, model?: string, skills?: string[], kind?: string, groupId?: string, botId?: string): Promise<Session> {
+export function createSession(goal: string, images?: WireImage[], workDir?: string, gear?: SessionGear, thinking?: SessionThinking, plugins?: string[], files?: File[], directive?: SessionDirectiveSpec | null, model?: string, skills?: string[], kind?: string, groupId?: string, botId?: string, projectGroup?: boolean): Promise<Session> {
   // 带文件附件（粘贴/上传 SQL/Excel 等）：multipart 提交，其余语义不变。
   // 会话指令（goal/loop）：multipart 以 directive 文本字段携带（SessionDirectiveSpec 的 JSON 串）。
   if (files?.length) {
@@ -58,6 +58,7 @@ export function createSession(goal: string, images?: WireImage[], workDir?: stri
   if (kind) body.kind = kind
   if (groupId) body.group_id = groupId
   if (botId) body.bot_id = botId
+  if (projectGroup) body.project_group = true
   return fetchJson('/sessions', { method: 'POST', body: JSON.stringify(body) })
 }
 

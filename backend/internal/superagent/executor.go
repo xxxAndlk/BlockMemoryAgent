@@ -56,6 +56,12 @@ type Executor struct {
 	// 进程重启后丢失基线：此时宁可记 0，也不把整段会话历史算进这一单。
 	baselineMu sync.Mutex
 	baseline   map[string]int64
+	// ProjectGroupBriefFn 项目群任务的简报与群规注入（bootstrap 提供：项目目标、成员表、最近群聊、HANDOFF）。
+	ProjectGroupBriefFn func(ctx context.Context, tk *store.TicketRow) string
+	// ProjectGroupFinishHook 项目群工单终态回调（推给群聊 @ Lead 验收/查看失败，不退役 Bot）。
+	ProjectGroupFinishHook func(ctx context.Context, tk *store.TicketRow, status, summary, errText string)
+	// ProjectGroupMountScopeFn 给项目群专家 scope 预挂浏览器插件工具（scope 传槽键/实例 ID）。
+	ProjectGroupMountScopeFn func(scope string)
 }
 
 // ExecutorOption 可选配置。
@@ -251,6 +257,13 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 			"- 全程无人值守：不要调用 ask_user 等人工审批，自行按最常见工程约定决策并继续做完。\n" +
 			"- 视觉/游戏验收：本机 ui_preview 浏览器工具已预挂可用（直接调 ui_preview__browser_navigate 即可，工具桥会自动把 Windows file:///D:/... 路径换算成容器 /workspace 路径）；打开后可用 ui_preview__browser_take_screenshot 截图、ui_preview__browser_console_messages 读控制台报错。\n" +
 			"- 命令行环境：RunCommand 在 Windows 下由 Git Bash 执行（用 Unix 语法和正斜杠路径，不要写 PowerShell 的 2>$null / Get-ChildItem）。系统会拦截前台常驻服务器（python -m http.server 等），不要前台跑它；本游戏是纯静态文件，直接用浏览器打开 index.html 即可。"
+	} else if IsProjectGroupTicket(tk) {
+		// 项目群自治：通用专家跨工单复用（同专家+同项目目录 = 同一热驻实例，记忆连续）。
+		ctx = tool.WithProjectGroupWorker(ctx, true)
+		// 槽键按工作目录（不往祖先 .git 爬）：同一项目目录内的工单与群回话共用同一热驻实例。
+		key := ProjectGroupSlotKey(tk.BotID, tk.WorkDir)
+		ctx = tool.WithWorkerSlotKey(ctx, key)
+		seedGoalSuffix = e.projectGroupSeedSuffix(tk)
 	} else if r, ok := e.disp.(team.WorkerHotResidentReporter); ok && r.WorkerHotResidentEnabled() {
 		key := tk.BotID + "@" + projectKeyPart(tk.ProjectKey)
 		ctx = tool.WithWorkerSlotKey(ctx, key)
@@ -266,6 +279,14 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 			"- 时限紧：最多花 8-10 分钟核验，跑完核心自测和浏览器冒烟就立即交报告，不要无限深挖。\n"
 	}
 
+	if tk.GroupID != "" {
+		ctx = tool.WithGroupID(ctx, tk.GroupID)
+	}
+	if tk.SessionID != "" {
+		// 受控派发的父身份固定为该项目路由顶层（Meta 角色），保证 CanCall 通过；
+		// Lead Bot 只是业务上的派工发起者，工具上下文里的 AgentID 不可作为 Meta 派发者。
+		ctx = tool.WithAgentID(ctx, tk.SessionID)
+	}
 	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
 		SessionID: tk.SessionID,
 		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
@@ -299,6 +320,11 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 
 	// 预算基线：此刻会话累计用量作为本次尝试的起点，完成时求差。
 	e.markUsageBaseline(tk.SessionID, attemptID)
+
+	if IsProjectGroupTicket(tk) && e.ProjectGroupMountScopeFn != nil {
+		e.ProjectGroupMountScopeFn(agentID)
+		e.ProjectGroupMountScopeFn(ProjectGroupSlotKey(tk.BotID, tk.WorkDir))
+	}
 
 	// 回填 agent 绑定（失败不致命：attempt 已存在，只是缺 agent_id）。
 	if err := store.AttachAttemptAgent(ctx, e.core.db, attemptID, agentID); err != nil {
@@ -432,6 +458,9 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 			TicketID: ticketID, To: ticket.StatusPendingAcceptance, Actor: ticket.ActorBot,
 			ActorID: "worker", Note: note, Detail: detail, Outbox: notice,
 		})
+		if terr == nil && IsProjectGroupTicket(tk) && e.ProjectGroupFinishHook != nil {
+			e.ProjectGroupFinishHook(context.WithoutCancel(ctx), tk, "pending_acceptance", summary, "")
+		}
 		return terr
 	case "cancelled":
 		_, terr := e.core.Transition(ctx, TransitionRequest{
@@ -449,6 +478,9 @@ func (e *Executor) FinishAttemptByStatus(ctx context.Context, b team.TaskBinding
 			TicketID: ticketID, To: ticket.StatusFailed, Actor: ticket.ActorBot,
 			ActorID: "worker", Note: "执行失败: " + msg, Detail: detail, Outbox: notice,
 		})
+		if terr == nil && IsProjectGroupTicket(tk) && e.ProjectGroupFinishHook != nil {
+			e.ProjectGroupFinishHook(context.WithoutCancel(ctx), tk, "failed", summary, msg)
+		}
 		return terr
 	}
 }
@@ -558,6 +590,11 @@ func (e *Executor) takeSpent(sessionID, attemptID string) int64 {
 //
 // 文案刻意短：群聊里一条长消息会挤掉上下文。详细过程在工单详情与 attempt 行里。
 func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, attemptID string, artifacts []tool.Artifact) *store.OutboxRow {
+	// 项目群自治：交付回执直接发到项目群 @ Lead（由 ProjectGroupFinishHook 处理），
+	// 不再往路由会话发件箱塞回执——避免路由被几十条工单回执反复唤醒并塞满上下文。
+	if tk != nil && IsProjectGroupTicket(tk) {
+		return nil
+	}
 	if e == nil || tk == nil || strings.TrimSpace(tk.SessionID) == "" {
 		return nil
 	}
@@ -629,4 +666,24 @@ func (e *Executor) noticeFor(tk *store.TicketRow, status, summary, errText, atte
 		SessionID: tk.SessionID, GroupID: tk.GroupID, TicketID: tk.ID,
 		Kind: "group_notice", Payload: payload,
 	}
+}
+
+// projectGroupSeedSuffix 项目群复用型专家的任务注入：项目简报 + 群协作规则 + 验收标准。
+func (e *Executor) projectGroupSeedSuffix(tk *store.TicketRow) string {
+	var b strings.Builder
+	b.WriteString("\n\n【项目群协作·专家任务规则（硬约束）】\n")
+	b.WriteString("- 你是一个可被多个项目复用的领域专家，你的职责固定，但本次只为当前项目服务；项目特定的文件、结论、坑都写在工作目录和群里，不要臆测其它项目的旧经验。\n")
+	b.WriteString("- 沟通在项目群进行：有任何接口/需求/进度问题或交付说明，优先用 group_speak(text, mentions) 发到项目群（@ 项目负责人或相关同事，被 @ 的人必须回你）。也可以用 group_history 查看群里最近消息。\n")
+	b.WriteString("- 遇到无法确认的需求/取舍问题：先 group_speak 在群里问（@ 项目负责人或相关人）；若属于阻断本任务动手的问题，调 ticket_discuss(action=pause, ticket_id=本单号, reason=问题) 把本任务暂停在讨论态（只读讨论），不要边猜边写。群里确认后 Lead 或用 ticket_discuss(action=resume) 恢复。\n")
+	b.WriteString("- 交付前务必在工作目录维护/更新项目说明（如 HANDOFF.md 或 README），写清本次改了什么、怎么验证、已知问题；然后给出清晰的终答（系统会自动把报告发回群里请 Lead 验收）。\n")
+	b.WriteString("- 全程不要调用 ask_user 直接打扰用户：所有未确认问题走「先群里讨论 → 解决不了 escalate_to_router 给路由问用户」。\n")
+	if IsGroupAcceptorTicket(tk) {
+		b.WriteString("- 【你是独立验收员】只负责运行测试、核验产物与如实报告，严禁修改业务代码（可在 tests/ 或 .bma/reports/ 下写验收脚本/报告）。结论开头明确写「验收通过」或「验收不通过」并列出缺陷清单。\n")
+	}
+	if e.ProjectGroupBriefFn != nil {
+		if brief := e.ProjectGroupBriefFn(context.Background(), tk); brief != "" {
+			b.WriteString("\n" + brief)
+		}
+	}
+	return b.String()
 }
