@@ -20,6 +20,7 @@ import type { Session, SessionEvent, SessionSummary } from '@/types'
 import { ticketStatusMeta } from '@/utils/ticket'
 import { useRouterTurns } from '@/composables/useRouterTurns'
 import TicketDetail from '@/components/TicketDetail.vue'
+import FlowTimelineDialog from './FlowTimelineDialog.vue'
 import RouterTurn from './RouterTurn.vue'
 
 const router = useRouter()
@@ -97,6 +98,7 @@ const allTickets = ref<TicketRow[]>([])
 const bots = ref<BotSpec[]>([])
 const ticketStatusMap = ref<Record<string, string>>({})
 const ticketReportBotNames = ref<Record<string, string>>({})
+const workerBotNames = ref<Record<string, string>>({})
 const searchQuery = ref('')
 
 const RUNNING_ST = new Set(['running', 'assigned', 'discussing'])
@@ -128,22 +130,35 @@ const sessionTitleById = computed(() => {
 const ticketBotNames = computed(() => {
   const m: Record<string, string> = { ...ticketReportBotNames.value }
   for (const t of allTickets.value) {
-    if (botNameById.value[t.bot_id]) m[t.id] = botNameById.value[t.bot_id]
+    const nm = botNameById.value[t.bot_id] || workerBotNames.value[t.bot_id] || ticketReportBotNames.value[t.id]
+    if (nm) m[t.id] = nm
   }
   return m
 })
 
 function syncNamesFromEvents(evs?: SessionEvent[]) {
   const m = { ...ticketReportBotNames.value }
-  for (const e of evs || events.value) {
-    if ((e.kind || '') !== 'ticket_result') continue
-    let d: any = (e as unknown as { detail?: unknown }).detail
-    if (!d) {
-      try { d = typeof e.detail_json === 'string' ? JSON.parse(e.detail_json) : e.detail_json } catch { d = null }
+  const w = { ...workerBotNames.value }
+  const list = evs || events.value
+  for (const e of list) {
+    const k = e.kind || ''
+    if (k === 'tool_result' && e.tool === 'create_worker') {
+      const out = (e as unknown as { tool_output?: string }).tool_output
+      let d: any = null
+      try { d = out ? (typeof out === 'string' ? JSON.parse(out) : out) : null } catch { d = null }
+      if (d?.bot_id && d?.name) w[String(d.bot_id)] = String(d.name)
     }
-    if (d?.ticket_id && d?.bot_name) m[String(d.ticket_id)] = String(d.bot_name)
+    if (k === 'ticket_result') {
+      let d: any = (e as unknown as { detail?: unknown }).detail
+      if (!d) {
+        try { d = typeof e.detail_json === 'string' ? JSON.parse(e.detail_json) : e.detail_json } catch { d = null }
+      }
+      if (d?.ticket_id && d?.bot_name) m[String(d.ticket_id)] = String(d.bot_name)
+      if (d?.bot_id && d?.bot_name) w[String(d.bot_id)] = String(d.bot_name)
+    }
   }
   ticketReportBotNames.value = m
+  workerBotNames.value = w
 }
 
 const activeSessionMeta = computed(() =>
@@ -209,8 +224,8 @@ const allPendingCount = computed(() => allTickets.value.filter((t) => t.ticket_k
 
 const currentTickets = computed(() => {
   const arr = (ticketsBySession.value.get(activeSessionId.value) || []).filter((t) => t.ticket_kind !== 'resident')
-  const rank = (st: string) => (RUNNING_ST.has(st) ? 0 : WAIT_HUMAN_ST.has(st) ? 1 : st === 'failed' ? 2 : 3)
-  return [...arr].sort((a, b) => rank(a.status) - rank(b.status) || String(b.created_at || '').localeCompare(String(a.created_at || '')))
+  // 按创建时间正序：第 1 步在上面、最后一步在下面，符合阅读顺序。
+  return [...arr].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
 })
 const currentRunningTickets = computed(() => currentTickets.value.filter((t) => RUNNING_ST.has(t.status)))
 
@@ -220,7 +235,7 @@ const otherRunningTickets = computed(() =>
 
 function ticketBotName(t: TicketRow): string {
   if (!t.bot_id) return '待分配 Bot'
-  return botNameById.value[t.bot_id] || ticketReportBotNames.value[t.id] || t.bot_id.slice(0, 10)
+  return botNameById.value[t.bot_id] || workerBotNames.value[t.bot_id] || ticketReportBotNames.value[t.id] || t.bot_id.slice(0, 10)
 }
 
 function fmtDuration(fromIso?: string): string {
@@ -251,6 +266,7 @@ function statusDotClass(st: string): string {
 // ---------------------------------------------------------------------------
 // 详情抽屉 & 快捷操作
 // ---------------------------------------------------------------------------
+const flowOpen = ref(false)
 const drawerTicketId = ref('')
 const drawerOpen = computed({
   get: () => !!drawerTicketId.value,
@@ -722,6 +738,7 @@ onUnmounted(() => {
             {{ sessionStatus === 'running' ? '路由执行中' : sessionStatus === 'awaiting_child' ? '等 Worker 回执' : sessionStatus === 'awaiting_clarify' ? '待你回答' : sessionStatus === 'completed' ? '本轮已完成' : sessionStatus }}
           </span>
           <div class="ml-auto flex items-center gap-3 shrink-0 text-[11.5px]">
+            <button v-if="activeSessionId && currentTickets.length" type="button" class="text-primary hover:text-primary-hover transition-colors" @click="flowOpen = true">执行流程 ›</button>
             <button v-if="activeSessionId" type="button" class="text-ink-3 hover:text-primary transition-colors" @click="openFull(0)">完整过程 ›</button>
             <button type="button" class="hidden xl:inline-flex items-center gap-1 transition-colors" :class="rightOpen ? 'text-primary' : 'text-ink-3 hover:text-ink'" @click="toggleRight">
               {{ rightOpen ? '收起进度栏' : '展开进度栏' }}
@@ -824,6 +841,9 @@ onUnmounted(() => {
             <span>任务进度</span>
             <span v-if="currentTickets.length" class="text-[11px] font-normal text-ink-3">{{ currentTickets.length }} 单</span>
           </div>
+          <button v-if="activeSessionId && currentTickets.length" type="button" class="text-[11px] text-primary hover:text-primary-hover" @click="flowOpen = true">
+            执行流程 ›
+          </button>
         </div>
 
         <div class="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4">
@@ -837,14 +857,17 @@ onUnmounted(() => {
             </div>
             <div v-else class="space-y-2">
               <div
-                v-for="t in currentTickets"
+                v-for="(t, idx) in currentTickets"
                 :key="t.id"
                 class="rounded-card border border-line bg-sunken/50 p-2.5 hover:border-line-strong transition-colors"
               >
                 <div class="flex items-start gap-2">
                   <span class="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0" :class="statusDotClass(t.status)" />
                   <div class="min-w-0 flex-1">
-                    <div class="text-[12.5px] font-medium text-ink leading-[1.45]" :title="t.title">{{ shortTitle(t.title, 20) }}</div>
+                    <div class="flex items-start gap-1.5">
+                      <span class="text-[10.5px] font-mono px-1 rounded bg-primary-soft text-primary shrink-0 mt-0.5">{{ idx + 1 }}</span>
+                      <div class="text-[12.5px] font-medium text-ink leading-[1.45] flex-1" :title="t.title">{{ shortTitle(t.title, 18) }}</div>
+                    </div>
                     <div class="flex items-center gap-2 mt-1 text-[10.5px] text-ink-3">
                       <span class="truncate">{{ ticketBotName(t) }}</span>
                       <span class="ml-auto shrink-0" :class="t.status === 'pending_acceptance' ? 'c-warn' : ['failed', 'stopped'].includes(t.status) ? 'c-err' : 'text-ink-3'">
@@ -895,6 +918,16 @@ onUnmounted(() => {
         </div>
       </aside>
     </div>
+
+    <!-- 执行流程与通信记录弹窗 -->
+    <FlowTimelineDialog
+      v-model="flowOpen"
+      :session-id="activeSessionId"
+      :session-goal="activeGoal"
+      :events="events"
+      :tickets="ticketsBySession.get(activeSessionId) || []"
+      @open-ticket="(id) => { flowOpen = false; openTicketDrawer(id) }"
+    />
 
     <!-- 详情抽屉 -->
     <el-drawer v-model="drawerOpen" size="640px" :with-header="false">
