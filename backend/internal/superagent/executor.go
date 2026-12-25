@@ -239,9 +239,31 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 	// 那摊活"），不是"没有键"：监听某群消息的 Worker 同样需要记得自己监听哪个群。
 	// 所以空 project_key 也编码进键里，用 ∅ 占位（不能用空串 —— 那会让
 	// WithWorkerSlotKey 当成"没设"而丢掉长驻）。
-	if r, ok := e.disp.(team.WorkerHotResidentReporter); ok && r.WorkerHotResidentEnabled() {
+	seedGoalSuffix := ""
+	if IsFreshLoopTicket(tk) {
+		// 纯净循环 Worker：禁热驻槽复用 + 禁跨任务记忆注入（dispatcher 消费此标记）。
+		ctx = tool.WithFreshLoopWorker(ctx, true)
+		// 用显式交接文档替代跨轮记忆：下一轮全新 Bot 只读盘上代码 + HANDOFF.md 就能接手。
+		seedGoalSuffix = "\n\n【纯净循环·交接协议（硬约束）】\n" +
+			"你是一个全新的执行者，没有任何前序对话记忆；项目的共享成果全部在当前工作目录的文件里。\n" +
+			"- 开工：先看工作目录下的 HANDOFF.md（存在则读）与目录结构，快速定位现状，不要推倒重来，不要从零重做已完成的部分。\n" +
+			"- 交付前必须更新工作目录下的 HANDOFF.md：写清已实现模块与文件清单、运行/预览方式、已跑过的验证命令与结果、未完成的缺口与下一轮建议。这是下一轮全新 Bot 唯一的记忆载体（除工单验收意见外）。\n" +
+			"- 全程无人值守：不要调用 ask_user 等人工审批，自行按最常见工程约定决策并继续做完。\n" +
+			"- 视觉/游戏验收：本机 ui_preview 浏览器工具已预挂可用（直接调 ui_preview__browser_navigate 即可，工具桥会自动把 Windows file:///D:/... 路径换算成容器 /workspace 路径）；打开后可用 ui_preview__browser_take_screenshot 截图、ui_preview__browser_console_messages 读控制台报错。\n" +
+			"- 命令行环境：RunCommand 在 Windows 下由 Git Bash 执行（用 Unix 语法和正斜杠路径，不要写 PowerShell 的 2>$null / Get-ChildItem）。系统会拦截前台常驻服务器（python -m http.server 等），不要前台跑它；本游戏是纯静态文件，直接用浏览器打开 index.html 即可。"
+	} else if r, ok := e.disp.(team.WorkerHotResidentReporter); ok && r.WorkerHotResidentEnabled() {
 		key := tk.BotID + "@" + projectKeyPart(tk.ProjectKey)
 		ctx = tool.WithWorkerSlotKey(ctx, key)
+	}
+
+	if IsAcceptanceTicket(tk) {
+		ctx = tool.WithFreshLoopWorker(ctx, true)
+		seedGoalSuffix = "\n\n【纯净循环·独立验收员硬纪律（只读核验）】\n" +
+			"你是独立验收员，职责只有「运行验证 + 如实报告」，**严禁修改或重写任何业务代码文件**（不要用 WriteFile/EditFile 改 js/、index.html 等产物）。\n" +
+			"- 你可以写自己的临时测试脚本（如 tests/verify_*.js）和验收报告（如 .bma/reports/<本工单号>-acceptance.md），用 node 跑测试，用 ui_preview__browser_*（已预挂）打开游戏截图/读控制台报错。\n" +
+			"- 写报告/测试脚本是你被明确授权的产出动作；建议核验到一半先落一次报告草稿，最后更新终稿，再交终答。\n" +
+			"- 发现 bug 不要自己修（下一轮开发 Bot 会修），写进终答报告：每条 bug 包含【现象/复现步骤/期望行为/实际行为/严重程度】，以及哪些验收项通过、哪些不通过。\n" +
+			"- 时限紧：最多花 8-10 分钟核验，跑完核心自测和浏览器冒烟就立即交报告，不要无限深挖。\n"
 	}
 
 	agentID, derr := e.disp.DispatchWorkerTask(ctx, team.AutoTaskSpec{
@@ -249,7 +271,7 @@ func (e *Executor) Run(ctx context.Context, req RunRequest) (*RunResult, error) 
 		// TaskID/AttemptID 用 ticket 维度：受控入口要求两者非空做 fence。
 		TaskID: tk.ID, AttemptID: attemptID,
 		RoleID: roleID, Domain: botDisplayName(spec, tk.BotID),
-		Task: seed, Responsibility: responsibility,
+		Task: seed + seedGoalSuffix, Responsibility: responsibility,
 		Mode: "execute", Acceptance: acceptance,
 		// Bot 模式四字段（本批扩展的正是它们）
 		WorkDir: tk.WorkDir, ProjectKey: tk.ProjectKey,

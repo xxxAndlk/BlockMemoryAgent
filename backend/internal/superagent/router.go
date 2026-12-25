@@ -41,6 +41,7 @@ const RouterRoleID = "bot_router"
 //   - create_worker 建的是**名册行与空目录**，不写业务文件、不起进程；
 //   - create_group 建的是**协作房间**，不改任何人的工具面；
 //   - report_to_user 只是往会话里**说一句话**（+ 一个跳转目标），不产出任何东西。
+//
 // 真正干活的是被造出来的 Worker（它有独立的工具面与工单账本）。
 var RouterTools = []string{
 	"create_ticket",
@@ -59,6 +60,11 @@ var RouterTools = []string{
 	"get_ticket",
 	"list_bots",
 	"send_message",
+	// 纯净循环工具（仅在纯净循环会话生效；普通会话由工具自身硬门拒绝）：
+	// review_ticket（路由验收裁决）/ retire_worker（清理 Bot）/ finish_loop（结束循环）。
+	"review_ticket",
+	"retire_worker",
+	"finish_loop",
 }
 
 // RouterToolSet 便于 O(1) 判断。

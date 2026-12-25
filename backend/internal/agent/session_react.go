@@ -155,6 +155,8 @@ type reactInternalSession struct {
 	// 注入会话顶层系统提示（免 load_skill 按需取用）并要求优先使用；空=不指定。
 	// atomic.Value 保证跨 goroutine 读写（HTTP 切换即时生效，runSession 起跑重建提示块）。
 	pinnedSkills atomic.Value
+	// freshLoopState 纯净循环模式状态（freshLoopState 结构体，见 fresh_loop.go）。
+	freshLoopState atomic.Value
 	// title 是会话短标题（2026-11-26）：创建会话后由轻量模型异步生成（失败回落 goal
 	// 首行截断），落 session_history.title；前端列表/头部优先展示，空串回落 goal。
 	// atomic.Value 保证生成 goroutine 与 toReactAgentSession 快照读取无数据竞争。
@@ -1101,7 +1103,8 @@ func sessionMetaMemory(session *reactInternalSession) []map[string]any {
 	m := session.currentModel()
 	ids := session.currentPinnedPlugins()
 	skillNames := session.currentPinnedSkills()
-	if g == "" && t == "" && m == "" && len(ids) == 0 && len(skillNames) == 0 {
+	fl := session.currentFreshLoop()
+	if g == "" && t == "" && m == "" && len(ids) == 0 && len(skillNames) == 0 && !fl.Enabled && !fl.Finished {
 		return []map[string]any{}
 	}
 	mmap := map[string]any{}
@@ -1119,6 +1122,9 @@ func sessionMetaMemory(session *reactInternalSession) []map[string]any {
 	}
 	if len(skillNames) > 0 {
 		mmap["pinned_skills"] = skillNames
+	}
+	if fl.Enabled || fl.Finished {
+		mmap["fresh_loop"] = map[string]any{"enabled": fl.Enabled, "finished": fl.Finished}
 	}
 	return []map[string]any{mmap}
 }
@@ -1573,6 +1579,12 @@ func (st *reactSessionStore) buildRestoredSession(ctx context.Context, rec *stor
 	// 恢复会话级指定技能（技能选择器）：缺键回落 nil=不指定；
 	// 全文注入在 runSession 起跑重建提示块时完成（技能池解析）。
 	sess.setPinnedSkills(pinnedSkillsFromMetaMemory(rec.MetaMemory))
+	// 纯净循环模式恢复：重启后仍保持开启/已完成标记。
+	flState := freshLoopFromMetaMemory(rec.MetaMemory)
+	sess.setFreshLoop(flState)
+	if flState.Enabled {
+		sess.nonInteractive = true
+	}
 	// mailbox 未读重投（P0 持久化）：重启前已投递未消费的邮件回箱，meta/热驻槽
 	// 恢复后经 drainMailbox 自然消费；同 ID 幂等（Restore 内部去重）。
 	st.reloadUnreadMailbox(rec.SessionID)

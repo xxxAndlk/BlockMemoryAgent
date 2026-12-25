@@ -482,6 +482,26 @@ func WorkerSlotKeyFromContext(ctx context.Context) string {
 	return ""
 }
 
+type freshLoopWorkerKey struct{}
+
+// WithFreshLoopWorker 标记本次派发属于「纯净循环」Worker：不继承任何跨任务记忆
+// 前缀、不走热驻槽复用（详见 domain/subagent 对 fresh 标记的消费）。
+func WithFreshLoopWorker(ctx context.Context, on bool) context.Context {
+	if !on {
+		return ctx
+	}
+	return context.WithValue(ctx, freshLoopWorkerKey{}, true)
+}
+
+// FreshLoopWorkerFromContext 是否为纯净循环 Worker 派发。
+func FreshLoopWorkerFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(freshLoopWorkerKey{}).(bool)
+	return v
+}
+
 // ErrNoWorkDir 无工作目录任务尝试碰文件时返回的错误（可读、可判定）。
 //
 // 文案写清「该怎么办」而不只是「不许」：Worker 看到后能自己改用监听/查询类做法，

@@ -54,6 +54,14 @@ type TicketToolDeps struct {
 	// AnswerWorker 把用户答复真投给正在等答复的 Worker（answer_ticket 用）。
 	// 只改状态不投递 = Worker 永远收不到答案；nil 时工具明确报错而不是假装成功。
 	AnswerWorker func(ctx context.Context, tk *store.TicketRow, answer string) error
+	// IsFreshLoopSession 判定会话是否为「纯净循环」会话（一 Bot 一轮、禁止跨轮复用）。
+	IsFreshLoopSession FreshLoopSessionChecker
+	// FreshLoopRetire 退役一个纯净循环 Bot（归档名册、注销角色/模型、清运行时与记忆）。
+	FreshLoopRetire func(ctx context.Context, botID, reason string) error
+	// FreshLoopDefaultWorkDir 纯净循环会话的默认项目目录（工单没传 work_dir 时补齐）。
+	FreshLoopDefaultWorkDir func(ctx context.Context, sessionID string) string
+	// LoopFinished 标记纯净循环会话目标已完成（finish_loop 调用，停止循环看门狗）。
+	LoopFinished func(ctx context.Context, sessionID, summary string) error
 	// BotDispatchable 预检：这个 Bot 现在真的能派工吗（运行时角色存在）。
 	//
 	// 2026-12-07 修：assign_ticket 以前先把工单推到 assigned 再去派发，派发失败时
@@ -138,6 +146,7 @@ func (t *createTicketTool) InputSchema() *jsonschema.Schema {
 			"acceptance":  {Type: "string", Description: "可验证的验收判据（如「连发 10 次返回 429」）；说不清就留空"},
 			"bot_id":      {Type: "string", Description: "接单 Bot 的 id（可空，稍后派工）"},
 			"work_dir":    {Type: "string", Description: "工作目录（写边界 + 活动范围）"},
+			"purpose":     {Type: "string", Description: "工单用途（纯净循环用）：留空=开发/执行单；acceptance=独立验收单（交付后系统自动归档，不触发再验收）"},
 			"project_key": {Type: "string", Description: "git 仓库根（记忆/决策作用域）"},
 			"risk":        {Type: "string", Description: "风险等级 low|medium|high；删数据/改线上/动范围外文件填 high（空=low）"},
 			"priority":    {Type: "integer", Description: "排队优先级，越大越先派（空=0）"},
@@ -160,6 +169,12 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		return rejectResult(t.Name(), "goal 不能为空：写清现状与期望，接单的 Bot 需要据此开工")
 	}
 	botID := argString(args, "bot_id")
+	loopSid := t.deps.loopSessionOf(ctx)
+	if loopSid != "" && botID != "" {
+		if msg, ok := t.deps.freshBotAssignable(ctx, loopSid, botID); !ok {
+			return rejectResult(t.Name(), msg)
+		}
+	}
 	if botID != "" {
 		if err := t.deps.checkBot(ctx, botID); err != nil {
 			return rejectResult(t.Name(), err.Error())
@@ -182,9 +197,10 @@ func (t *createTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		Acceptance: argString(args, "acceptance"),
 		Status:     ticket.StatusBacklog,
 		BotID:      botID,
-		WorkDir:    argString(args, "work_dir"),
+		WorkDir:    orDefault(argString(args, "work_dir"), t.deps.freshDefaultWorkDir(ctx, loopSid)),
 		ProjectKey: argString(args, "project_key"),
 		Origin:     origin,
+		Mandate:    freshMandateForPurpose(loopSid, argString(args, "purpose")),
 		Risk:       risk,
 		Priority:   argInt(args, "priority", 0),
 	}
@@ -237,6 +253,29 @@ func (t *assignTicketTool) Execute(ctx context.Context, args map[string]any) *to
 		return rejectResult(t.Name(), "bot_id 不能为空：工单必须交给一个具体的 Bot")
 	}
 	// 先验 Bot 存在再动状态：反过来会留下"已 assigned 但指向空身份"的工单。
+	loopSid := t.deps.loopSessionOf(ctx)
+	if loopSid != "" {
+		// 跨会话派工拦截 + 纯净循环串行闸：同一时刻只跑 1 张纯净工单，杜绝多个
+		// 互无记忆的 Bot 并发改同一目录文件互相踩盘。
+		if beforeRow, err := t.deps.Core.Get(ctx, ticketID); err == nil && IsFreshLoopTicket(beforeRow) && FreshLoopSessionOf(beforeRow) != loopSid {
+			return rejectResult(t.Name(), "这张工单不属于当前纯净循环会话，禁止跨会话派工")
+		}
+		if rows, err := store.ListTickets(ctx, t.deps.Core.db, store.ListTicketsFilter{
+			Owner: t.deps.Owner, SessionID: loopSid, Limit: 200,
+		}); err == nil {
+			for _, r := range rows {
+				if r.ID == ticketID || !IsFreshLoopTicket(&r) {
+					continue
+				}
+				if st := ticket.Status(r.Status); st == ticket.StatusRunning || st == ticket.StatusAssigned {
+					return rejectResult(t.Name(), fmt.Sprintf("纯净循环串行接力：工单 %s 正在执行中。请等它交付回执并 review_ticket 验收后再派下一张（不要并发派多个互无记忆的 Bot 改同一目录）。", r.ID))
+				}
+			}
+		}
+		if msg, ok := t.deps.freshBotAssignable(ctx, loopSid, botID); !ok {
+			return rejectResult(t.Name(), msg)
+		}
+	}
 	if err := t.deps.checkBot(ctx, botID); err != nil {
 		return rejectResult(t.Name(), err.Error())
 	}
@@ -481,6 +520,12 @@ func (t *rerollTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	if id == "" {
 		return rejectResult(t.Name(), "ticket_id 不能为空")
 	}
+	before, _ := t.deps.Core.Get(ctx, id)
+	if IsFreshLoopTicket(before) && strings.TrimSpace(before.BotID) != "" && t.deps.FreshLoopRetire != nil {
+		if rerr := t.deps.FreshLoopRetire(ctx, before.BotID, "reroll before retry: "+argString(args, "note")); rerr != nil {
+			return failResult(t.Name(), fmt.Errorf("重摇前退役原 Bot 失败: %w", rerr))
+		}
+	}
 	row, err := t.deps.Core.Transition(ctx, TransitionRequest{
 		TicketID: id,
 		To:       ticket.StatusReady,
@@ -490,6 +535,9 @@ func (t *rerollTicketTool) Execute(ctx context.Context, args map[string]any) *to
 	})
 	if err != nil {
 		return failResult(t.Name(), err)
+	}
+	if IsFreshLoopTicket(row) {
+		_ = t.deps.Core.UpdateTicketFields(ctx, id, map[string]any{"bot_id": ""})
 	}
 	return okJSON(t.Name(), map[string]any{
 		"ticket_id":  row.ID,
@@ -839,9 +887,24 @@ func (t *listBotsTool) Execute(ctx context.Context, args map[string]any) *tool.R
 		onlyEnabled = v
 	}
 	items := make([]map[string]any, 0, len(bots))
+	loopSid := t.deps.loopSessionOf(ctx)
 	for _, b := range bots {
 		if onlyEnabled && !b.Enabled {
 			continue
+		}
+		if loopSid != "" {
+			// 纯净循环：只列本循环新建、未退役、运行时可派的新 Bot；内置 Bot 不暴露。
+			if b.Builtin {
+				continue
+			}
+			if _, ok := t.deps.freshDispatchableRole(ctx, b.ID); !ok {
+				continue
+			}
+			if msg, ok := t.deps.freshBotAssignable(ctx, loopSid, b.ID); ok {
+				_ = msg
+			} else {
+				continue
+			}
 		}
 		items = append(items, map[string]any{
 			"bot_id":      b.ID,
@@ -850,7 +913,12 @@ func (t *listBotsTool) Execute(ctx context.Context, args map[string]any) *tool.R
 			"builtin":     b.Builtin,
 		})
 	}
-	return okJSON(t.Name(), map[string]any{"count": len(items), "bots": items})
+	out := map[string]any{"count": len(items), "bots": items}
+	if loopSid != "" {
+		out["fresh_loop"] = true
+		out["note"] = "纯净循环模式：只能派本轮新建且未承接过工单的 Bot。没有合适的就用 create_worker 新建（禁止传 bot_id 复用）。"
+	}
+	return okJSON(t.Name(), out)
 }
 
 // orDefault 空串回退默认值。
@@ -881,6 +949,9 @@ func TicketTools(d *TicketToolDeps) []tool.Tool {
 		&forwardTicketTool{deps: d},
 		&closeTicketTool{deps: d},
 		&listBotsTool{deps: d},
+		&reviewTicketTool{deps: d},
+		&retireWorkerTool{deps: d},
+		&finishLoopTool{deps: d},
 	}
 }
 

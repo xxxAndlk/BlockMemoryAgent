@@ -745,13 +745,15 @@ func (b *Bridge) callTool(ctx context.Context, name string, args map[string]any)
 	if session == nil {
 		return &tool.Result{Tool: name, Error: "MCP 连接不可用（插件已断开，等待重连）", Category: tool.ResultCategoryExecutionFailed}
 	}
+	// 容器浏览器：自动把宿主 Windows file:///盘符/... 映射到 /workspace，避免 ERR_FILE_NOT_FOUND。
+	callArgs, urlNote := b.maybeRewriteDockerURL(ctx, name, args)
 	callCtx := ctx
 	if b.settings.ExecTimeout > 0 {
 		var cancel context.CancelFunc
 		callCtx, cancel = context.WithTimeout(ctx, b.settings.ExecTimeout)
 		defer cancel()
 	}
-	res, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: name, Arguments: args})
+	res, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: name, Arguments: callArgs})
 	if err != nil {
 		// 连接级错误：远端可能已断开，交给 supervise 重连；本次按执行失败回灌。
 		return &tool.Result{Tool: name, Error: fmt.Sprintf("MCP 调用失败: %v", err), Category: tool.ResultCategoryExecutionFailed}
@@ -772,6 +774,11 @@ func (b *Bridge) callTool(ctx context.Context, name string, args map[string]any)
 	}
 	// MCP 工具输出是不可信外部源（TODO #18-4 T31）：包进 untrusted 围栏再进上下文，
 	// 配合提示词【数据围栏纪律】防提示注入；围栏转义防内容自带闭合标记逃逸。
+	if urlNote != "" {
+		outNote := urlNote
+		// 在围栏内附加改写说明，模型一眼看到正确的容器内路径。
+		text = outNote + "\n" + text
+	}
 	out := &tool.Result{Tool: name, Success: true, Output: tool.WrapUntrusted("mcp:"+name, text)}
 	if b.settings.ImagePassthrough {
 		out.Images = extractImages(res.Content)

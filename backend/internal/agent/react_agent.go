@@ -1167,7 +1167,16 @@ func (a *ReActAgent) stagnationGuard(streak int, calls []ToolCall, results []Too
 	productive := mailboxDrained > 0
 	if !productive {
 		for i, tc := range calls {
-			if !productiveToolNames[tool.BareToolName(tc.Name)] {
+			bare := tool.BareToolName(tc.Name)
+			// 2026-12-25 实测误杀修正：独立验收员全程只读核验，跑测试命令（node --test /
+			// go test / pytest）本身就是产出新证据；此前 30 轮跑自测+截图被当"零产出"强杀。
+			// 现在验证类命令、浏览器页面推进/截图/读控制台在有成功结果时计为有效产出动作；
+			// 纯重复 ReadFile/ListDir 仍计入停滞（保留对纯读死循环的止损能力）。
+			if verificationOrEvidenceTool(bare, tc, i, results) {
+				productive = true
+				break
+			}
+			if !productiveToolNames[bare] {
 				continue
 			}
 			// 浏览器动作不是“调用即产出”：服务端明确报告无可见变化/未验证时，
@@ -2413,4 +2422,35 @@ func mergeRunArtifacts(dst, add []tool.Artifact) []tool.Artifact {
 		dst = dst[len(dst)-runArtifactsMax:]
 	}
 	return dst
+}
+
+// verificationOrEvidenceTool 判断本轮工具调用是否为验证/取证类实质推进（测试脚本执行、
+// 浏览器页面打开/交互/截图取证）。只认成功返回（或测试断言失败返回的客观测试结果），
+// 防止重复跑同一无效探针也无限续命。
+func verificationOrEvidenceTool(bare string, tc ToolCall, idx int, results []ToolResult) bool {
+	switch bare {
+	case "ui_preview__browser_navigate", "ui_preview__browser_take_screenshot",
+		"ui_preview__browser_evaluate", "ui_preview__browser_console_messages",
+		"ShowArtifact":
+		if idx < len(results) && results[idx].Success {
+			return true
+		}
+		return false
+	case "RunCommand":
+		if idx >= len(results) {
+			return false
+		}
+		cmdVal := tc.Input["command"]
+		if cmdVal == nil {
+			cmdVal = tc.Input["cmd"]
+		}
+		cmd := strings.ToLower(fmt.Sprint(cmdVal))
+		// 跑测试/构建/语法检查且非命令报错（测试失败是有效发现，err!=exit 不算）
+		looksVerify := strings.Contains(cmd, "test") || strings.Contains(cmd, "--check") ||
+			strings.Contains(cmd, "py_compile") || strings.Contains(cmd, "go build")
+		if looksVerify && (results[idx].Success || results[idx].Output != "") {
+			return true
+		}
+	}
+	return false
 }

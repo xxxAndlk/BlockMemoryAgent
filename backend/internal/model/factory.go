@@ -1057,6 +1057,25 @@ func (f *ModelFactory) RegisterDynamicModelConfig(roleDefID string, cfg types.Ag
 	}
 }
 
+// UnregisterDynamicModelConfig 注销运行时动态角色的模型配置并清掉模型缓存
+// （纯净循环 Worker 退役时调用，确保已退役角色不残留连接配置）。
+func (f *ModelFactory) UnregisterDynamicModelConfig(roleDefID string) {
+	if f == nil || roleDefID == "" {
+		return
+	}
+	f.dynMu.Lock()
+	delete(f.dynamicConfigs, roleDefID)
+	f.dynMu.Unlock()
+
+	f.mu.Lock()
+	for key, c := range f.models {
+		if key == roleDefID || c.roleID == roleDefID {
+			delete(f.models, key)
+		}
+	}
+	f.mu.Unlock()
+}
+
 // GetMetaModel 获取 MetaAgent 的模型。
 // 设计意图：MetaAgent 是图入口节点，使用独立（通常更轻量）的模型配置。
 // 并发安全：委托 GetModel。

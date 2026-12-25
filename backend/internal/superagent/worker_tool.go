@@ -49,6 +49,11 @@ type WorkerToolDeps struct {
 	DirUpsert func(ctx context.Context, row store.WorkerDirRow) (*store.WorkerDirRow, error)
 	// GroupCreate 建协作群并拉成员（S5 用；S1 只占用工具位，nil 时工具明确报未接线）。
 	GroupCreate func(ctx context.Context, in GroupDraft) (string, error)
+	// IsFreshLoopSession 判定会话是否为纯净循环会话：该模式下禁止 bot_id/同名复用，
+	// 且 Worker 工作目录统一为共享项目目录（保证下一轮全新 Bot 接着盘上代码干活）。
+	IsFreshLoopSession FreshLoopSessionChecker
+	// FreshLoopWorkDir 纯净循环共享项目目录（bootstrap 按会话工作目录取值）。
+	FreshLoopWorkDir func(ctx context.Context, sessionID string) string
 }
 
 // GroupDraft 建群草稿。
@@ -94,7 +99,8 @@ func (t *createWorkerTool) InputSchema() *jsonschema.Schema {
 			"tools":         {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "工具名列表（不含派发工具）"},
 			"needs_workdir": {Type: "boolean", Description: "是否在专用区建工作目录（默认 false）"},
 			"project_slug":  {Type: "string", Description: "目录名 slug（needs_workdir=true 时必填）"},
-			"model_id":      {Type: "string", Description: "模型 id（可空=跟随全局）"},
+			"model_id":      {Type: "string", Description: "模型 id（可空=跟随全局默认）"},
+			"thinking":      {Type: "string", Description: "思考强度 off|low|medium|high（纯净循环默认 medium）"},
 		},
 		Required: []string{},
 	}
@@ -110,6 +116,16 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 	toolList := argStringSlice(args, "tools")
 	needsWorkDir := argBool(args, "needs_workdir")
 	slug := argString(args, "project_slug")
+
+	freshSid := ""
+	if t.deps.IsFreshLoopSession != nil {
+		if sid := tool.SessionIDFromContext(ctx); sid != "" && t.deps.IsFreshLoopSession(ctx, sid) {
+			freshSid = sid
+		}
+	}
+	if freshSid != "" && botID != "" {
+		return rejectResult(t.Name(), "纯净循环禁止通过 bot_id 复用已有 Bot：每个 Bot 只能用一轮。请去掉 bot_id 重新 create_worker 造一个全新的。")
+	}
 
 	// ---- 1. 复用已有 Bot ----
 	var row store.BotRow
@@ -137,7 +153,7 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 	// 直接复用并把 bot_id 告诉模型，让它用现成的。
 	//
 	// 只在"没指定 bot_id"时生效：显式给了 id 说明调用方知道自己在要哪个。
-	if !exists && botID == "" && name != "" && t.deps.BotFindByName != nil {
+	if freshSid == "" && !exists && botID == "" && name != "" && t.deps.BotFindByName != nil {
 		same, ok, err := t.deps.BotFindByName(ctx, name)
 		if err == nil && ok {
 			return okJSON(t.Name(), map[string]any{
@@ -162,12 +178,13 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 		if botID == "" {
 			botID = newWorkerBotID()
 		}
-		// 工具面必填：空工具面的 Bot 起不来（bot.BotSpec.Validate 会拒），
-		// 但那条错误是内核口吻（"bot bot_xxx: tools must not be empty"），
-		// 模型看不懂该填什么。这里先给一条带指引的拒绝。
+		// 纯净循环：tools 未填或空时直接用默认工程工具面，避免模型漏填/编错工具名。
+		if len(toolList) == 0 && freshSid != "" {
+			toolList = bot.DefaultTools()
+		}
 		if len(toolList) == 0 {
 			return rejectResult(t.Name(), "tools 不能为空：给这个 Worker 指定它干活要用的工具（如 ReadFile/WriteFile/RunCommand；"+
-				"监听类任务用 ask_user/send_message 这类不碰文件的）")
+				"监听类任务用 ask_user/send_message 这类不碰文件的）。纯净循环下留空自动用默认工程工具面。")
 		}
 		// 派发工具硬拒：Router 不能通过造人绕过“Worker 不派兵”。
 		for _, name := range toolList {
@@ -187,7 +204,14 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 
 	// ---- 3. 目录 ----
 	workDir := ""
-	if needsWorkDir {
+	if freshSid != "" {
+		// 纯净循环：所有轮次的 Bot 接力开发同一个项目目录，代码与文档是盘上共享成果，
+		// 记忆则完全不共享。绝不建 <bot_id>/<slug> 私有目录（那会让下一轮看不到代码）。
+		needsWorkDir = false
+		if t.deps.FreshLoopWorkDir != nil {
+			workDir = strings.TrimSpace(t.deps.FreshLoopWorkDir(ctx, freshSid))
+		}
+	} else if needsWorkDir {
 		if t.deps.WorkersRoot == "" {
 			return failResult(t.Name(), fmt.Errorf("create_worker: workers_root 未配置（agent.workers_root），不能建目录"))
 		}
@@ -210,11 +234,22 @@ func (t *createWorkerTool) Execute(ctx context.Context, args map[string]any) *to
 		if t.deps.BotCreate == nil {
 			return failResult(t.Name(), fmt.Errorf("create_worker: Bot 写入未接线"))
 		}
+		modelID := argString(args, "model_id")
+		if modelID == "" {
+			modelID = bot.ModelAuto
+		}
+		thinking := argString(args, "thinking")
+		if thinking == "" && modelID == bot.ModelAuto {
+			// 纯净循环默认 medium 思考：domain 默认 high 会让每个简单修改都想很久。
+			thinking = "medium"
+		}
 		spec := bot.BotSpec{
 			ID: botID, Owner: t.deps.Owner, Name: name, Duties: duties,
-			Tools:   toolList,
-			Enabled: true,
-			ModelID: argString(args, "model_id"),
+			Description: shortDescription(duties),
+			Tools:       toolList,
+			Enabled:     true,
+			ModelID:     modelID,
+			Thinking:    thinking,
 		}
 		if err := spec.Validate(); err != nil {
 			return rejectResult(t.Name(), err.Error())
@@ -306,10 +341,20 @@ func argStringSlice(args map[string]any, key string) []string {
 	return nil
 }
 
+// shortDescription 从职责首行取一句话描述（供 list_bots / 名册展示）。
+func shortDescription(duties string) string {
+	s := strings.TrimSpace(duties)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	r := []rune(s)
+	if len(r) > 80 {
+		s = string(r[:80])
+	}
+	return s
+}
+
 // ensureTool 确保工具面里有 name（不重复追加）。
-//
-// 用于“平台上必须有”的工具：不靠模型自觉填写，装配时直接补上。
-// 当前只有 send_message（Worker → 路由的能力缺口上报通道）。
 func ensureTool(list []string, name string) []string {
 	for _, s := range list {
 		if s == name {
@@ -319,7 +364,7 @@ func ensureTool(list []string, name string) []string {
 	return append(list, name)
 }
 
-// argBool 取布尔参数（JSON 里可能是 bool 也可能是字符串）。
+// argBool 取布尔参数（容忍字符串 "true"）。
 func argBool(args map[string]any, key string) bool {
 	v, ok := args[key]
 	if !ok || v == nil {

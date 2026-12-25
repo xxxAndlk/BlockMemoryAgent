@@ -177,6 +177,9 @@ type CreateRequest struct {
 	// NonInteractive 无人值守会话（DAG 定时派发等）：ask_user 不挂起等用户，
 	// 直接返回"自行决策"答复让 Agent 继续跑。
 	NonInteractive bool
+	// FreshLoop 开启纯净循环模式（SuperAgent 多 Bot 循环）：强制路由顶层 +
+	// 无人值守（ask_user 不挂起）+ 每轮 Bot 用完即退役、禁止跨轮复用。
+	FreshLoop bool
 	// Directive 指令模式（goal 目标 / loop 循环，2026-10-18）：非 nil 时创建即生效。
 	// objective 为空由 CreateSession 回落为 Goal 文本。
 	Directive *DirectiveSpec

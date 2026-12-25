@@ -1813,8 +1813,8 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 			}
 			return g.WorkDir, true, nil
 		})
-		agentSvc.SetSupervisorBlockProvider(func(ctx context.Context, _, groupID string) string {
-			return supervisorContextBlock(ctx, pgStore.DB(), botOwner, groupID)
+		agentSvc.SetSupervisorBlockProvider(func(ctx context.Context, sessionID, groupID string) string {
+			return supervisorContextBlockMode(ctx, pgStore.DB(), botOwner, groupID, agentSvc.IsFreshLoopSession(ctx, sessionID))
 		})
 	}
 
@@ -1825,6 +1825,10 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// Deps/Wiring 引用，这里补完最后一段。
 	if superWiring != nil && pgStore != nil && pgStore.DB() != nil {
 		wireSuperagentRuntime(ctx, pgStore.DB(), botOwner, superWiring, agentSvc)
+		// 纯净循环（一 Bot 一轮、用完即退役清空记忆、路由自动验收循环）：对开启
+		// fresh_loop 的会话生效，普通会话零影响。
+		registerFreshLoopRuntime(ctx, pgStore.DB(), botOwner, botRoster, roleRegistry,
+			modelFactory, subAgentDispatcher, agentSvc, redisStore.AgentMsg, superWiring)
 		// 验收/退回/取消的 HTTP 入口：翻译成与群里一模一样的控制命令，交同一个
 		// Gate 执行器——HTTP 层不直接改状态（否则绕过状态机、审计与并发闸）。
 		if ticketHandler != nil {

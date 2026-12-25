@@ -39,6 +39,7 @@ func workDirAbs(c *gin.Context, dir string) (string, bool) {
 }
 
 func (m *SessionManager) HandleCreateSession(c *gin.Context) {
+	freshLoop := false
 	// 解析请求体（双模式，2026-10-14 文件附件）：images 可选（首条消息粘贴/上传的图片，
 	// 与 /message 同规则限流）；videos 可选（首条消息粘贴的视频文件路径，服务端抽帧后走
 	// 图片链路）；work_dir 可选（每会话工作目录，绝对/相对均转绝对）；
@@ -78,6 +79,7 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		kind = formValue(form, "kind")
 		groupID = formValue(form, "group_id")
 		botID = formValue(form, "bot_id")
+		freshLoop = formValue(form, "fresh_loop") == "true"
 		var err error
 		if wireImgs, err = parseMultipartImages(formValue(form, "images")); err != nil {
 			c.String(http.StatusBadRequest, "%s", err.Error())
@@ -118,9 +120,10 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 			Directive *agent.DirectiveSpec `json:"directive,omitempty"`
 			// 会话归属（2026-12-04，batch B1）：kind 目前只有 superagent_home；
 			// group_id 为群 ID（群必须已存在）；bot_id 为私聊会话的 Bot（批次 E）。
-			Kind    string `json:"kind,omitempty"`
-			GroupID string `json:"group_id,omitempty"`
-			BotID   string `json:"bot_id,omitempty"`
+			Kind      string `json:"kind,omitempty"`
+			GroupID   string `json:"group_id,omitempty"`
+			BotID     string `json:"bot_id,omitempty"`
+			FreshLoop bool   `json:"fresh_loop,omitempty"`
 		}](c.Request)
 		if err != nil {
 			c.String(http.StatusBadRequest, "请求体无效")
@@ -129,7 +132,7 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 		goal, wireImgs, wireVids = req.Goal, req.Images, req.Videos
 		workDir, gear, thinking, plugins = req.WorkDir, req.Gear, req.Thinking, req.Plugins
 		model, directive, skills = req.Model, req.Directive, req.Skills
-		kind, groupID, botID = req.Kind, req.GroupID, req.BotID
+		kind, groupID, botID, freshLoop = req.Kind, req.GroupID, req.BotID, req.FreshLoop
 	}
 	// 目标必填：纯文字创建必须带 goal；只带文件附件时 goal 可空（引用行拼入后即非空）。
 	if goal == "" && len(files) == 0 {
@@ -201,7 +204,7 @@ func (m *SessionManager) HandleCreateSession(c *gin.Context) {
 	// 调用 Agent 创建会话（images/videos 经 firstTurnImages 注入首轮 runCtx 后一次性消费；
 	// Attachments 仅透传首条 user_message 事件的 detail_json，引用文本已在 goal 里；
 	// Directive 指令模式创建即生效，落库失败退化为普通模式并记事件——不阻断建会话）。
-	session, err := m.agent.CreateSession(c.Request.Context(), agent.CreateRequest{Goal: goal, Images: images, Videos: videos, Attachments: atts, WorkDir: abs, Gear: gear, Thinking: thinking, Model: model, PinnedPlugins: plugins, PinnedSkills: skills, Directive: directive, Kind: kind, GroupID: groupID, BotID: botID})
+	session, err := m.agent.CreateSession(c.Request.Context(), agent.CreateRequest{Goal: goal, Images: images, Videos: videos, Attachments: atts, WorkDir: abs, Gear: gear, Thinking: thinking, Model: model, PinnedPlugins: plugins, PinnedSkills: skills, Directive: directive, Kind: kind, GroupID: groupID, BotID: botID, FreshLoop: freshLoop})
 	if err != nil {
 		c.String(http.StatusInternalServerError, "%s", err.Error())
 		return
@@ -1137,4 +1140,30 @@ func (m *SessionManager) HandleSessionWorktreeAction(c *gin.Context) {
 		"action":     action,
 		"status":     "ok",
 	})
+}
+
+// HandleSessionFreshLoop POST /api/sessions/:id/fresh-loop — body {"enabled": true}。
+// 开启后该会话进入纯净循环模式：顶层角色为路由、ask_user 无人值守自行决策、
+// Worker 一单一新 Bot、用完即退役清空记忆。会话若正在运行，下一轮 resume 生效。
+func (m *SessionManager) HandleSessionFreshLoop(c *gin.Context) {
+	req, err := DecodeBody[struct {
+		Enabled bool `json:"enabled"`
+	}](c.Request)
+	if err != nil {
+		c.String(http.StatusBadRequest, "请求体无效: %v", err)
+		return
+	}
+	type freshLoopSetter interface {
+		SetFreshLoopMode(ctx context.Context, sessionID string, enabled bool) error
+	}
+	fs, ok := m.agent.(freshLoopSetter)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前 Agent 不支持纯净循环模式"})
+		return
+	}
+	if err := fs.SetFreshLoopMode(c.Request.Context(), c.Param("id"), req.Enabled); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"session_id": c.Param("id"), "enabled": req.Enabled})
 }

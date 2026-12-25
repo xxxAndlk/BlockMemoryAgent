@@ -294,6 +294,8 @@ type ReactService struct {
 	// supervisorBlockFn 总管入口的尾部上下文块（【工单索引】+【群成员名册】，batch B2）。
 	// 每轮随决策账本同槽位注入（不压缩、不裁剪）；nil 或返回空串时零注入。
 	supervisorBlockFn func(ctx context.Context, sessionID, groupID string) string
+	// freshLoopBlockFn 纯净循环会话的额外尾部状态块（在办工单数/已完成数/当前待办动作）。
+	freshLoopBlockFn func(ctx context.Context, sessionID string) string
 
 	// ticketCommandFn 群会话的控制命令执行（B5）：返回 handled=true 时这条消息
 	// **不进模型**，reply 直接回给用户。bootstrap 接 superagent.Gate.ExecuteCommand。
@@ -325,6 +327,11 @@ func (s *ReactService) SetGroupInfoProvider(fn func(ctx context.Context, groupID
 // nil 或返回空串时零注入。
 func (s *ReactService) SetSupervisorBlockProvider(fn func(ctx context.Context, sessionID, groupID string) string) {
 	s.supervisorBlockFn = fn
+}
+
+// SetFreshLoopBlockProvider 注入纯净循环会话的尾部循环状态块（仅纯净循环会话注入）。
+func (s *ReactService) SetFreshLoopBlockProvider(fn func(ctx context.Context, sessionID string) string) {
+	s.freshLoopBlockFn = fn
 }
 
 // SetTicketCommandHandler 注入控制命令执行器（B5）。群会话里 `/accept` `/return`
@@ -1140,14 +1147,28 @@ func (s *ReactService) sessionDirectiveBlock(session *reactInternalSession) stri
 // supervisorBlock 总管入口的每轮尾部上下文（batch B2：【工单索引】+【群成员名册】）。
 // 只有挂了群或标记为超级入口的会话才注入；其他会话零注入（旧行为）。
 func (s *ReactService) supervisorBlock(session *reactInternalSession) string {
-	if s.supervisorBlockFn == nil || session == nil {
+	if session == nil {
 		return ""
+	}
+	var loopPart string
+	if session.currentFreshLoop().Enabled && s.freshLoopBlockFn != nil {
+		loopPart = s.freshLoopBlockFn(context.Background(), session.ID)
+	}
+	if s.supervisorBlockFn == nil {
+		return loopPart
 	}
 	// S4：kind 判定扩到 router_home（存量 superagent_home 也算，迁移期兼容）。
 	if session.groupID == "" && session.kind != KindSuperagentHome && session.kind != KindRouterHome {
-		return ""
+		return loopPart
 	}
-	return s.supervisorBlockFn(sessionContext(session), session.ID, session.groupID)
+	base := s.supervisorBlockFn(sessionContext(session), session.ID, session.groupID)
+	if loopPart != "" {
+		if base != "" {
+			return base + "\n\n" + loopPart
+		}
+		return loopPart
+	}
+	return base
 }
 
 // 历史：metaPersonaLite（续轮仅 soul 的轻量注入器，TODO 第八项 P0-2 省 ~4K runes/呼）
@@ -1744,6 +1765,10 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	kind := strings.TrimSpace(req.Kind)
 	groupID := strings.TrimSpace(req.GroupID)
 	botID := strings.TrimSpace(req.BotID)
+	if req.FreshLoop {
+		// 纯净循环必须跑在路由顶层入口上。
+		kind = KindRouterHome
+	}
 	// 存量 kind 视为 router_home（S4 迁移期的读侧兼容）：老会话不该因为常量改名而崩。
 	if kind == KindSuperagentHome {
 		kind = KindRouterHome
@@ -1772,7 +1797,10 @@ func (s *ReactService) CreateSession(ctx context.Context, req CreateRequest) (*S
 	sess.groupID = groupID
 	sess.botID = botID
 	// 无人值守会话（DAG 定时派发）：ask_user 不挂起等用户，直接返回"自行决策"。
-	sess.nonInteractive = req.NonInteractive
+	sess.nonInteractive = req.NonInteractive || req.FreshLoop
+	if req.FreshLoop {
+		sess.setFreshLoop(freshLoopState{Enabled: true})
+	}
 	// 显式初始档位（TODO #14 新会话页选档）：合法枚举覆盖 store 默认档，其余回落默认。
 	if tool.ValidGear(req.Gear) {
 		sess.setGear(req.Gear)
@@ -4483,7 +4511,7 @@ func (s *ReactService) resolveGearMetaRole(session *reactInternalSession) (*type
 	// 新架构下群降级为"协作房间"，路由是默认入口且**不需要先有群**，于是判据换成
 	// kind：只有 kind=router_home 的会话顶层是路由，普通会话（kind 空）完全不受影响。
 	// 这样"不想用路由"和"想用但还没建群"两种人都得到正确行为。
-	if sup := s.SupervisorRole(); sup != "" && session.kind == KindRouterHome {
+	if sup := s.SupervisorRole(); sup != "" && (session.kind == KindRouterHome || session.currentFreshLoop().Enabled) {
 		if r := s.roleRegistry.Get(sup); r != nil {
 			return r, sup
 		}

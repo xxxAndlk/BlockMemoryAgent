@@ -49,13 +49,17 @@ const (
 //
 // 查询失败只告警并跳过该段——上下文缺失不该让会话起不来。
 func supervisorContextBlock(ctx context.Context, db *sql.DB, owner, groupID string) string {
+	return supervisorContextBlockMode(ctx, db, owner, groupID, false)
+}
+
+func supervisorContextBlockMode(ctx context.Context, db *sql.DB, owner, groupID string, freshLoop bool) string {
 	groupID = strings.TrimSpace(groupID)
 	if db == nil {
 		return ""
 	}
 
 	roster := renderGroupRoster(ctx, db, owner, groupID)
-	index := renderTicketIndex(ctx, db, owner, groupID)
+	index := renderTicketIndexMode(ctx, db, owner, groupID, freshLoop)
 
 	parts := make([]string, 0, 2)
 	// 预算按“整段先占、放不下整段跳过”的确定性规则装配（不截断行）：
@@ -74,6 +78,7 @@ func supervisorContextBlock(ctx context.Context, db *sql.DB, owner, groupID stri
 	}
 	return strings.Join(parts, "\n\n")
 }
+
 // renderGroupRoster 渲染【群成员名册】。
 //
 // 只列**在群成员**（left_at 为 NULL）：派工只能派成员，把全量 Bot 列给模型看是
@@ -122,6 +127,10 @@ func renderGroupRoster(ctx context.Context, db *sql.DB, owner, groupID string) s
 // 按 group_id 查（不是 session_id）：群比会话长命，会话归档/重建后工单还在，
 // 模型每轮看到的必须是"这个群的全部在办工单"，否则重建会话就会忘了手上还有几张单。
 func renderTicketIndex(ctx context.Context, db *sql.DB, owner, groupID string) string {
+	return renderTicketIndexMode(ctx, db, owner, groupID, false)
+}
+
+func renderTicketIndexMode(ctx context.Context, db *sql.DB, owner, groupID string, freshLoop bool) string {
 	rows, err := store.ListTickets(ctx, db, store.ListTicketsFilter{
 		Owner: owner, GroupID: groupID, Limit: 50,
 	})
@@ -159,8 +168,19 @@ func renderTicketIndex(ctx context.Context, db *sql.DB, owner, groupID string) s
 		// 状态后附「下一步」：只给状态名不够——模型看到“待验收”仍会反射式 assign，
 		// 撞上 illegal transition 后再 reroll 重试（2026-12-07 实测空转 20 轮）。
 		// 把“这个状态该做/不该做什么”直接写在索引行里，比让模型自己推可靠。
+		hint := ticketNextStepHint(st)
+		if freshLoop {
+			switch st {
+			case ticket.StatusPendingAcceptance:
+				hint = "（纯净循环待验收：原 Bot 已退役，**你用 review_ticket 裁决**，不要等人工 /accept）"
+			case ticket.StatusReady, ticket.StatusBacklog:
+				hint = "（待派：先 create_worker 造全新 Bot，再 assign_ticket）"
+			case ticket.StatusFailed:
+				hint = "（失败：reroll_ticket 回 ready 后，派全新 Bot）"
+			}
+		}
 		lines = append(lines, fmt.Sprintf("- %s｜%s｜bot=%s｜id=%s%s",
-			st.Label(), truncateRunesText(r.Title, 40), bot, r.ID, ticketNextStepHint(st)))
+			st.Label(), truncateRunesText(r.Title, 40), bot, r.ID, hint))
 	}
 	// 无群（路由首页）：索引范围是全 owner（工单不挂群时 group_id 为空，
 	// ListTicketsFilter 里空 GroupID = 不加过滤）；表头也相应改口径。

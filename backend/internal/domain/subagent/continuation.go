@@ -148,7 +148,8 @@ func (d *Dispatcher) dispatchBound(ctx context.Context, spec team.AutoTaskSpec, 
 	// not found），这里是"按这个键**新建或命中**槽"。Worker 第一次派活时槽压根
 	// 不存在，用 reuse 语义会直接被拒。所以另走 opts.slotKey。
 	slotKey := ""
-	if worker {
+	// 纯净循环 Worker 永不复用热驻槽：一单一新实例，跑完即退役。
+	if worker && !tool.FreshLoopWorkerFromContext(ctx) {
 		slotKey = tool.WorkerSlotKeyFromContext(ctx)
 	}
 	id, res := d.dispatchOne(ctx, roleID, spec.Domain, spec.Task, spec.Responsibility,

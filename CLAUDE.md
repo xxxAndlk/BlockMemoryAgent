@@ -152,6 +152,15 @@ Key rules: `pkg/*` must not import `internal/*`; infrastructure must not import 
 - Per-package `_test.go` exist for `agent`, `board`, `mailbox`, `skill`, `soul`, `config`, `model`, `logger`, `domain/tool`, `domain/role`, `domain/memory`, `domain/subagent`, `server`, `bootstrap`, `store`, `retriever`, `plugins` - run when touching those packages. (History: `watchdog`/`memory`/`graph`/`runtime` packages were deleted in the ReAct refactor.)
 - **`test/` 模块已重建**（2026-09-24 复核，37 个 `_test.go`）：`test/coding`（编程场景）/ `test/api`（HTTP 端点）/ `fixtures`（共享基建），31 文件带 `//go:build integration` 标签，跑法 `cd test && GOTOOLCHAIN=local go test ./...`（纯单测）或 `-tags integration ./...`（需 PG+Redis，fixtures 经 `docker/docker-compose.test.yml` 起共享容器：隔离端口 PG 55432 / Redis 56380 — never the dev instance 5432/6380，VECTOR(1024)，每包独立库）。eval 套件仍以 build tag `eval` 对真实 LLM 跑（花费 credits；knobs `EVAL_FILTER`/`EVAL_RUNS`/`JUDGE_*`）。`.github/workflows/ci.yml` 的 nightly PG+Redis job 待挂回。
 
+## 纯净循环多 Bot（fresh-episode loop，2026-12-25）
+
+- **开关**：`POST /api/sessions` 传 `fresh_loop: true`（强制 `router_home` 顶层 + `nonInteractive`），或 `POST /api/sessions/:id/fresh-loop`；存 `session_history.meta_memory.fresh_loop`（零迁移），重启恢复。只对开启该模式的会话生效，普通会话零行为变化。
+- **硬约束（代码门，不靠提示词）**：`create_worker` 禁传 `bot_id`、禁同名复用、统一共享项目目录、tools 留空用 `bot.DefaultTools()`、默认 `__auto__` + `thinking=medium`；`list_bots` 只列本循环新建且未接过单的 Bot（内置 Bot 不暴露）；`assign_ticket` 串行（同时只跑 1 张纯净单）+ `freshBotAssignable` 拒绝任何曾接单的 Bot（含 failed/done）。
+- **用完即退役**：工单交付回调尾部 `TicketFinishHook` 立即把 Bot `bots` 行归档（底账不物理删）+ `roster.Remove` + `roleRegistry.Unregister` + `UnregisterDynamicModelConfig` + `CleanupFinishedWorker`（邮箱/Redis 消息热层/实例内存表/Pipeline 内存缓存）；PG 审计底账不删。
+- **记忆隔离**：派发带 `tool.WithFreshLoopWorker(true)`，`runSubAgentOnce` 关闭共享前缀/技能与块记忆召回/兄弟 uptake/项目偏好/技能块，禁热驻槽；盘上代码和 `HANDOFF.md` 是轮间唯一接力载体。保留单实例 `MemoryPipeline` 压缩（关掉它会让 80 轮涨到 7 万 token）。
+- **工具**：`review_ticket`（`pending_acceptance→done/ready`，退回写修改意见进 goal，开发单有验收单在跑时禁提前 `pass=true`）、`retire_worker`、`finish_loop`（有未闭环工单拒绝，完成后置 `finished` 停止循环推进）；三工具都在 `RouterTools` 与 `roles.yaml`（19 个），普通会话调用恒拒。`create_ticket(purpose="acceptance")` 建独立验收单，交付自动 `done` 不触发再验收套娃，验收员只读核验代码、可写报告与测试脚本。
+- **自愈**：15s 循环看门狗（`bootstrap/fresh_loop.go`）只在没有任何在跑工单且未 finish 时 `WakeFreshLoop`（支持从重启 `error`/`paused`/`completed` 唤醒）；孤儿单（attempt 启动 >90s 且 agentID 不在内存）自动判 `failed`、退役 Bot 后交路由重摇。
+
 ## SuperAgent 派工硬约束（2026-12-07，`ac26638`）
 
 死循环事故沉淀出三条写代码时必须守的规矩（当时四环相扣：预检在后、脏 Bot 落库、失败分类错、前端无退出条件）：

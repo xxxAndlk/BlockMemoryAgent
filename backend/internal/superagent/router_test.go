@@ -38,7 +38,7 @@ func TestRouterToolsHaveNoExecutors(t *testing.T) {
 	}
 }
 
-// TestRouterToolsExplicitlySafe 白名单正向清单：16 个，且都在。
+// TestRouterToolsExplicitlySafe 白名单正向清单：16+3 个，且都在。
 // S1 加 create_worker；S4 加 create_group + report_to_user（2026-12-06）。
 func TestRouterToolsExplicitlySafe(t *testing.T) {
 	want := []string{
@@ -47,6 +47,7 @@ func TestRouterToolsExplicitlySafe(t *testing.T) {
 		"ask_user", "answer_ticket", "forward_ticket", "close_ticket",
 		"create_worker", "create_group", "report_to_user",
 		"list_tickets", "get_ticket", "list_bots", "send_message",
+		"review_ticket", "retire_worker", "finish_loop",
 	}
 	if len(RouterTools) != len(want) {
 		t.Errorf("工具面数量应为 %d, got %d: %v", len(want), len(RouterTools), RouterTools)

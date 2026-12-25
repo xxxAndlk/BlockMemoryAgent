@@ -53,6 +53,10 @@ type superagentWiring struct {
 	// GroupDeps / ReportDeps 留给 wireSuperagentRuntime 补会话依赖。
 	GroupDeps  *superagent.GroupToolDeps
 	ReportDeps *superagent.ReportToolDeps
+	// WorkerDeps create_worker 的依赖（纯净循环模式补守卫闭包用）。
+	WorkerDeps *superagent.WorkerToolDeps
+	// TicketFinishHook 在 Executor.FinishAttemptByStatus 落完工单状态后触发（纯净循环自动退役用）。
+	TicketFinishHook func(ctx context.Context, ticketID string)
 }
 
 // createCollabGroup 建一个协作群并拉成员（create_group 的实体）。
@@ -124,10 +128,16 @@ func wireSuperAgent(
 	// 接在 dispatcher 而不是 net/http 请求上：Worker 是异步跑的（基线上 M 档
 	// 11–15 分钟），HTTP 早返回了，只有内核的终态出口知道"真的干完了"。
 	// ctx 用 WithoutCancel——完成常发生在会话取消/超时之后，落库不能被取消带走。
+	// wPtr 占位：构造 superagentWiring 后回填，让完成回调能拿到运行时注册的 Hook。
+	wPtr := new(*superagentWiring)
 	disp.WithTicketFinisher(func(ctx context.Context, b team.TaskBinding, status, summary, errText string, artifacts []tool.Artifact) {
 		if err := exec.FinishAttemptByStatus(context.WithoutCancel(ctx), b, status, summary, errText, artifacts...); err != nil {
 			log.Printf("[bootstrap] ticket finish failed: ticket=%s attempt=%s status=%s err=%v",
 				b.TaskID, b.AttemptID, status, err)
+		}
+		// 纯净循环钩子：工单落完状态后立即退役本轮 Bot（闭包延迟读 wiring 字段，避免初始化环）。
+		if wPtr != nil && *wPtr != nil && (*wPtr).TicketFinishHook != nil {
+			(*wPtr).TicketFinishHook(context.WithoutCancel(ctx), b.TaskID)
 		}
 	})
 
@@ -342,14 +352,17 @@ func wireSuperAgent(
 	}
 	log.Printf("[bootstrap] superagent: 注册 %d 个协作群 + %d 个回话工具", len(groups), len(reports))
 
-	return &superagentWiring{
+	w := &superagentWiring{
 		Core: core, Executor: exec, Gate: superagent.NewGate(),
 		Deps: deps, Tickets: tickets, Workers: workers,
 		Groups: groups, Reports: reports,
 		// 这两份依赖留给 wireSuperagentRuntime 补（它们要 agent 服务）。
 		GroupDeps:  groupDeps,
 		ReportDeps: reportDeps,
+		WorkerDeps: workerDeps,
 	}
+	*wPtr = w
+	return w
 }
 
 // shouldInjectSupervisor 决定是否把会话顶层交给总管（bot_router）。
@@ -441,8 +454,7 @@ func wireSuperagentRuntime(
 		}
 		// 回执正文已进会话，给路由一个“该说句话了”的提示。
 		// 标题句从回执首行取（「【工单完成·待验收】xxx」），让路由知道是哪种结果。
-		head := strings.SplitN(strings.TrimSpace(text), "\n", 2)[0]
-		svc.WakeSuspended(sessionID, "【系统】有工单回执到达，请查收并向用户交代结果："+head)
+		svc.WakeSuspended(sessionID, "【系统·工单回执到达】\n"+text+"\n\n请按你的角色纪律立即处理这张回执（纯净循环会话必须按【纯净循环】纪律验收并推进下一单，不要停）。")
 		return nil
 	})
 	outbox.Start(ctx)

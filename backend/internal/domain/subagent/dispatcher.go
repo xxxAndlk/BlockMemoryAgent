@@ -4211,6 +4211,10 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, roleID, domain, task, resp
 		workDirForChild = wt.Path
 	}
 	subAgentCtx = tool.WithWorkDir(subAgentCtx, workDirForChild)
+	// 纯净循环标记随重建的子 Agent ctx 显式透传（Background 不会继承父 ctx value）。
+	if tool.FreshLoopWorkerFromContext(ctx) {
+		subAgentCtx = tool.WithFreshLoopWorker(subAgentCtx, true)
+	}
 	if binding != nil {
 		subAgentCtx = withTaskBinding(subAgentCtx, *binding)
 	}
@@ -5285,6 +5289,10 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 		return nil, agent.ReactResult{}, fmt.Errorf("get model: %w", err)
 	}
 
+	freshWorker := tool.FreshLoopWorkerFromContext(ctx)
+	// 纯净循环 Worker：保留本实例压缩管线（防 token 超预算丢失上下文），
+	// 跨 Bot 污染由「全新实例 ID + 关闭共享前缀/召回/技能偏好注入」隔离；
+	// 实例退役时经 PurgeAgentRuntimeMemory 清掉它的内存事件缓存。
 	mem := d.memory
 	if mem == nil {
 		mem = agent.NopMemoryPipeline{}
@@ -5317,8 +5325,13 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	// 运行时身份块注入（2026-09-21 拓扑可见性矩阵，domain 与叶子都注）：domain 注
 	// 上级+同级+下级，叶子注上级+同组同级（不注祖父 meta/他域节点）。同 responsibility
 	// 的尾部注入口径（fork 提示词尾部，公共前缀缓存复用不破）。
-	roleDef.SystemPrompt = roleDef.SystemPrompt + "\n\n" +
-		d.runtimeIdentityBlock(tool.SessionIDFromContext(ctx), parentID, subAgentID)
+	if freshWorker {
+		roleDef.SystemPrompt = roleDef.SystemPrompt + "\n\n【运行时身份】\n" +
+			fmt.Sprintf("- 你的实例 id：%s\n- 你的上级（能力缺口上报/里程碑汇报）：%s\n- 无同级协作方（本轮任务独立完成）", subAgentID, parentID)
+	} else {
+		roleDef.SystemPrompt = roleDef.SystemPrompt + "\n\n" +
+			d.runtimeIdentityBlock(tool.SessionIDFromContext(ctx), parentID, subAgentID)
+	}
 	// 不注入用户级人格（soul.md"多 Agent 编排助手"）：人格前缀首行即编排者身份，
 	// 子 Agent（领域/叶子）读到的第一身份是"编排助手"，与角色提示词冲突，
 	// thinking 模型据此长期停留在"等待兄弟回传"的编排者叙事里空转
@@ -5331,7 +5344,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 	// 名册来自权威树：每轮 diff，任何变化注入全量当前名册（无变化零注入）。
 	// domain 的刷新范围 = 同级 domain + 下级叶子（合并）；叶子 = 同组同级。
 	var uptake *siblingUptakePipeline
-	if !d.registry.IsMetaRole(roleDef.ID) {
+	if !d.registry.IsMetaRole(roleDef.ID) && !freshWorker {
 		var bb BlackboardSearcher
 		if d.searcher != nil && d.registry.IsDomainRole(roleDef.ID) {
 			bb, _ = d.searcher.(BlackboardSearcher)
@@ -5354,6 +5367,27 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 			WithDecisionLayer(d.decisionLayer) // 决策层④摄取打分（TODO #23）
 		mem = uptake
 	}
+	// 纯净循环 Worker：预挂载无头浏览器自测工具（若 ui_preview 插件在运行）。
+	// scope = subAgentID（实例唯一 ID），每轮新 Bot 是新 scope，不会继承上一轮的挂载状态。
+	if freshWorker && d.tools != nil {
+		previewTools := []string{
+			"ui_preview__browser_navigate", "ui_preview__browser_take_screenshot",
+			"ui_preview__browser_evaluate", "ui_preview__browser_resize",
+			"ui_preview__browser_console_messages", "ui_preview__browser_click",
+			"ui_preview__browser_press_key", "ui_preview__browser_wait_for",
+			"ui_preview__browser_close", "ui_preview__browser_snapshot",
+		}
+		var present []string
+		for _, name := range previewTools {
+			if d.tools.Has(name) {
+				present = append(present, name)
+			}
+		}
+		if len(present) > 0 {
+			d.tools.MountPreApprovedForScope(subAgentID, roleDef.ID, present)
+			roleDef.Tools = append(append([]string(nil), roleDef.Tools...), present...)
+		}
+	}
 	sub := agent.NewReActAgent(subAgentID, roleDef, provider, agent.NewToolRegistryAdapterForRole(d.tools, subAgentID, d.effectiveToolAllowlist(subAgentID, &roleDef), roleDef.ID, d.pluginVisibility)).
 		WithSubAgent().
 		WithExecutionIdentity(d.executionIdentityFor(ctx, subAgentID)).
@@ -5364,12 +5398,17 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 		WithMemory(mem).
 		WithLoopConfig(d.loopConfigFor(roleDef.ID)).
 		WithWorkDir(d.subAgentWorkDirFor(ctx)).
-		WithDirectiveBlock(func() string { return d.projectPrefsPrefix(ctx) })
-	// 技能渐进披露第一层：【可用技能】元数据块注入系统提示（正文经 load_skill 按需取）。
-	// 持有集以 heldSkills 为权威（未登记回退角色固定集），skillPool nil 时零行为。
-	sub = sub.WithSkillBlock(d.skillBlockFor(subAgentID, &roleDef))
-	// 自进化准则槽：角色级抽象行为准则注入（未接线/无准则返回空串，零注入）。
-	sub = sub.WithEvolutionBlock(d.evolutionBlockFor(roleDef.ID))
+		WithDirectiveBlock(func() string {
+			if freshWorker {
+				return ""
+			}
+			return d.projectPrefsPrefix(ctx)
+		})
+	// 纯净循环 Worker：不注入项目经验/自进化准则/含 learned 技能的能力目录。
+	if !freshWorker {
+		sub = sub.WithSkillBlock(d.skillBlockFor(subAgentID, &roleDef))
+		sub = sub.WithEvolutionBlock(d.evolutionBlockFor(roleDef.ID))
+	}
 	// 注入未决子 Agent 检查器：子 Agent 也能递归派发（domain -> 叶子助手），
 	// 无此检查时子 Agent 会在派发后立刻给出中间汇报式终答（不等待 mailbox），
 	// 父链路上的 Agent 会把“中间状态”误当最终结果（实证：domain-1 拆两个子任务后
@@ -5453,14 +5492,14 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 			Scope: team.ScopeProject, Trust: team.TrustAuthoritative, Content: brief, Required: true,
 		})
 	}
-	if sp, spSources := d.buildSharedPrefixStructured(ctx, parentID, domain); sp != "" {
+	if sp, spSources := d.buildSharedPrefixStructured(ctx, parentID, domain); sp != "" && !freshWorker {
 		prefixes = append(prefixes, sp)
 		injectRunes["shared_prefix"] = len([]rune(sp))
 		ctxSources = append(ctxSources, spSources...)
 	}
 	// 项目经验由 WithDirectiveBlock 每轮动态注入，不再冻结进任务前缀。
 	// 经验技能召回（2026-09-02 设计 §6.5）：task 向量预筛 top-3，只注一行提示不注全文。
-	if hints := d.skillRecallHints(ctx, origTask); len(hints) > 0 {
+	if hints := d.skillRecallHints(ctx, origTask); len(hints) > 0 && !freshWorker {
 		if sr := renderSkillRecallPrefix(hints); sr != "" {
 			prefixes = append(prefixes, sr)
 			injectRunes["skill_recall"] = len([]rune(sr))
@@ -5474,7 +5513,7 @@ func (d *Dispatcher) runSubAgentOnce(ctx context.Context, parentID, subAgentID s
 			}
 		}
 	}
-	if bm, recs := d.injectScopedRecall(ctx, parentID, domain, origTask, ""); bm != "" {
+	if bm, recs := d.injectScopedRecall(ctx, parentID, domain, origTask, ""); bm != "" && !freshWorker {
 		prefixes = append(prefixes, bm)
 		injectRunes["block_recall"] = len([]rune(bm))
 		for _, rec := range recs {
