@@ -27,6 +27,7 @@ func TestTransitionTableMatchesPlan(t *testing.T) {
 		"pending_acceptance->ready":   true, // 退回返工
 		// 失败阻塞
 		"running->failed":         true,
+		"assigned->failed":        true, // 派工/执行进程重启丢失，对账回收
 		"waiting_human->failed":   true,
 		"awaiting_router->failed": true,
 		"running->blocked":        true,

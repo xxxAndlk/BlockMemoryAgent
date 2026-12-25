@@ -15,7 +15,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { listBots, type BotSpec } from '@/api/bots'
-import { listTickets, type TicketRow } from '@/api/tickets'
+import { getTicket, listTickets, type TicketRow } from '@/api/tickets'
 import { ticketStatusMeta } from '@/utils/ticket'
 import BotAvatar from '@/components/BotAvatar.vue'
 import TicketDetail from '@/components/TicketDetail.vue'
@@ -27,7 +27,7 @@ const botId = computed(() => String(route.query.bot || ''))
 const ticketId = computed(() => String(route.query.ticket || ''))
 
 const bots = ref<BotSpec[]>([])
-const bot = computed(() => bots.value.find((b) => b.id === botId.value) || null)
+const bot = computed(() => bots.value.find((b) => b.id === displayBotId.value) || null)
 const tickets = ref<TicketRow[]>([])
 const loading = ref(false)
 const error = ref('')
@@ -35,8 +35,14 @@ const error = ref('')
 /** 当前选中的项目（= project_key）。空串表示「无工作目录」的那一组。 */
 const projectKey = ref('')
 
+const directTicket = ref<TicketRow | null>(null)
+const displayBotId = computed(() => botId.value || directTicket.value?.bot_id || '')
+
 const activeTicket = computed(() =>
-  tickets.value.find((t) => t.id === ticketId.value) || tickets.value.find((t) => t.status === 'running') || null,
+  tickets.value.find((t) => t.id === ticketId.value)
+  || (directTicket.value && directTicket.value.id === ticketId.value ? directTicket.value : null)
+  || tickets.value.find((t) => t.status === 'running')
+  || null,
 )
 
 /** 这个 Worker 涉及的项目（去重；空 project_key 用 ∅ 展示）。 */
@@ -70,15 +76,25 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
+    // 报告卡跳转可能只带 ticket 没带 bot：先用 ticket 接口反查 bot_id。
+    let bid = botId.value
+    directTicket.value = null
+    if (ticketId.value) {
+      try {
+        const one = await getTicket(ticketId.value)
+        directTicket.value = one.ticket || null
+        if (!bid) bid = String(one.ticket?.bot_id || '')
+      } catch { /* 下面按列表兜底 */ }
+    }
     const [b, t] = await Promise.all([
-      listBots(),
-      botId.value ? listTickets({ bot: botId.value, limit: 100 }) : Promise.resolve({ tickets: [] }),
+      listBots().catch(() => ({ bots: [] as BotSpec[], count: 0 })),
+      bid ? listTickets({ bot: bid, limit: 100 }).catch(() => ({ tickets: [] })) : Promise.resolve({ tickets: [] as TicketRow[] }),
     ])
     bots.value = b.bots || []
     tickets.value = t.tickets || []
     // 首次进入且 URL 带了 ticket：自动切到那张单所在的项目。
     if (!projectKey.value && ticketId.value) {
-      const tk = tickets.value.find((x) => x.id === ticketId.value)
+      const tk = activeTicket.value
       if (tk) projectKey.value = tk.project_key || ''
     }
   } catch (e) {
@@ -107,24 +123,24 @@ function openTicket(t: TicketRow) {
     <div class="px-6 py-2 border-b border-line bg-card/50 text-2xs text-ink-3">
       <span class="hover:text-ink-2 cursor-pointer" @click="router.push('/bots')">花名册</span>
       <span class="mx-1">/</span>
-      <span class="text-ink-2">{{ bot?.name || botId || 'Worker' }}</span>
+      <span class="text-ink-2">{{ bot?.name || displayBotId || 'Worker' }}</span>
     </div>
 
     <div v-if="error" class="p-6">
       <el-alert type="error" :title="error" :closable="false" />
     </div>
 
-    <div v-else-if="!botId" class="p-6 text-ink-2 text-sm">
+    <div v-else-if="!botId && !ticketId" class="p-6 text-ink-2 text-sm">
       从「花名册」选一个 Worker，或从对话栏的报告卡点「前往详细报告」。
     </div>
 
     <div v-else class="p-6 space-y-5 max-w-[1100px]">
       <!-- ===== 头 ===== -->
       <div class="flex items-start gap-4">
-        <BotAvatar :name="bot?.name || botId" :avatar="bot?.avatar" :size="48" />
+        <BotAvatar :name="bot?.name || displayBotId" :avatar="bot?.avatar" :size="48" />
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
-            <h1 class="text-xl font-semibold text-ink truncate">{{ bot?.name || botId }}</h1>
+            <h1 class="text-xl font-semibold text-ink truncate">{{ bot?.name || displayBotId }}</h1>
             <span
               v-if="activeTicket && ['running', 'assigned'].includes(activeTicket.status)"
               class="text-2xs px-1.5 py-0.5 rounded bg-primary-soft text-primary shrink-0"

@@ -8,7 +8,7 @@
 //
 // 所以这里刻意不 import AssistantTurn / ThinkChain：
 // 只渲染用户胶囊 + 路由结论卡（有 ticket 时带「前往详细报告」）。
-import { computed, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { ArtifactRef, SessionEvent } from '@/types'
@@ -31,6 +31,8 @@ const props = defineProps<{
    *  「正在安排…」（2026-12-07 用户实证：排了十几分钟一直是这句话，其实任务
    *  早在 loop guard 那里被强退成 error 了）。 */
   sessionStatus?: string
+  /** 工单 ID → 执行 Bot 名称映射（报告卡没写 bot_name 时兜底）。 */
+  ticketBotNames?: Record<string, string>
   /** 本轮最新工单状态（由父级按 ticket_id 从 agents/tickets 接口拉的），
    *  用于设计稿 B/C 屏那条「● 登录接口加限流　　执行中」状态行。
    *  事件流里的 ticket_status 已够用时可省略。 */
@@ -40,6 +42,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-session', index: number): void
   (e: 'clarify-sent'): void
+  (e: 'refresh-tickets'): void
 }>()
 
 const router = useRouter()
@@ -90,18 +93,22 @@ const replies = computed<TicketReport[]>(() => {
  * 判断），卡片的正文细节/元信息只在 Worker 回执（ticket_result）的 detail 里。
  * 合成一个对象会让 router_reply 渲染出一张空卡（2026-12-07 实测就是这个症状）。
  */
-const reportCard = computed<TicketReport | null>(() => {
+const reportCards = computed<TicketReport[]>(() => {
+  const out: TicketReport[] = []
+  const seen = new Set<string>()
   for (let i = props.turn.length - 1; i >= 0; i--) {
     const ev = props.turn[i]
     if ((ev.kind || '') !== 'ticket_result') continue
     const rep = reportFromEvent(ev)
-    if (rep?.ticketId) return rep
+    if (!rep?.ticketId || seen.has(rep.ticketId)) continue
+    seen.add(rep.ticketId)
+    out.push(rep)
   }
-  return null
+  return out.reverse()
 })
 
 /** 只要有任何一句话/一张卡，就算这一轮已经有了回执。 */
-const report = computed<TicketReport | null>(() => replies.value[0] || reportCard.value || null)
+const report = computed<TicketReport | null>(() => replies.value[0] || reportCards.value[0] || null)
 
 /** 仍在处理的迹象：有 assistant_text / tool_call 但还没有回执。 */
 const inFlight = computed(() => !report.value && props.turn.some((e) => e.kind === 'tool_call' || e.kind === 'assistant_text'))
@@ -259,19 +266,6 @@ function toneOfStatus(st: string): TaskLine['tone'] {
   return 'running'
 }
 
-/** 报告卡正文按行拆开（后端已剥掉结论行与元信息行，这里不猜结构）。 */
-const reportLines = computed(() => {
-  const body = reportCard.value?.report
-  if (!body) return []
-  return body
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-})
-
-/** 报告卡里的产物（图/视频/文件）：后端 detail.artifacts 直接给链接，不在这里猜。 */
-const cardArtifacts = computed<ArtifactRef[]>(() => reportCard.value?.artifacts || [])
-
 function artifactTitle(a: ArtifactRef) {
   return a.title || a.path.split('/').pop() || a.kind || '产物'
 }
@@ -281,9 +275,26 @@ function artifactHref(a: ArtifactRef) {
   return props.sessionId ? workspaceUrl(props.sessionId, a.path) : a.path
 }
 
-/** 卡片底部元信息小字：`读了 4 个文件 · 改了 2 个 · 跑了测试 · 4 分钟`。 */
-const metaLine = computed(() => {
-  const m = reportCard.value?.meta
+
+
+/** 这张报告单能不能验收（设计稿 C 屏那对「验收通过 / 退回返工」按钮）。
+ *
+ * 只在 `pending_acceptance` 时可操作——这是 /accept 与 /return 的唯一切入点；
+ * 其它状态（done / failed）不该再弹按钮误导用户。
+ */
+const localStatusOverride = reactive<Record<string, string>>({})
+
+function statusOf(rep: TicketReport): string {
+  return localStatusOverride[rep.ticketId] || props.ticketStatusMap?.[rep.ticketId] || rep.status || ''
+}
+function botNameOf(rep: TicketReport): string {
+  return rep.botName || props.ticketBotNames?.[rep.ticketId] || '执行 Worker'
+}
+function linesOf(rep: TicketReport): string[] {
+  return (rep.report || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+}
+function metaLineOf(rep: TicketReport): string {
+  const m = rep.meta
   if (!m) return ''
   const parts: string[] = []
   if (m.read) parts.push(`读了 ${m.read} 个文件`)
@@ -291,26 +302,27 @@ const metaLine = computed(() => {
   if (m.tested) parts.push('跑了测试')
   if (m.minutes) parts.push(`${m.minutes} 分钟`)
   return parts.join(' · ')
-})
-
-/** 这张报告单能不能验收（设计稿 C 屏那对「验收通过 / 退回返工」按钮）。
- *
- * 只在 `pending_acceptance` 时可操作——这是 /accept 与 /return 的唯一切入点；
- * 其它状态（done / failed）不该再弹按钮误导用户。
- */
-const acceptable = computed(() => {
-  const rep = reportCard.value || report.value
-  if (!rep?.ticketId) return false
-  const st = props.ticketStatusMap?.[rep.ticketId] || rep.status || ''
-  return st === 'pending_acceptance'
-})
+}
+/** 报告正文里明确说能力缺口/没做成时，不能把「验收通过」摆成唯一显眼按钮误导用户。 */
+function looksBlocked(rep: TicketReport): boolean {
+  const txt = `${rep.brief || ''}
+${rep.report || ''}`
+  return /能力缺口|工具面.*无|无法获取|全部未验证|不具备.*工具/.test(txt)
+}
+function isAcceptable(rep: TicketReport): boolean {
+  return !!rep.ticketId && statusOf(rep) === 'pending_acceptance'
+}
+function isRetryable(rep: TicketReport): boolean {
+  const st = statusOf(rep)
+  return st === 'failed' || st === 'stopped'
+}
 
 const deciding = ref('')
 
 /** 验收：/accept 是**唯一**能让工单进 done 的路径（后端硬约束）。 */
-async function decide(kind: 'accept' | 'return') {
-  const rep = reportCard.value || report.value
+async function decideFor(rep: TicketReport, kind: 'accept' | 'return', presetReason?: string) {
   if (!rep?.ticketId || deciding.value) return
+  if (presetReason) returnReason.value = presetReason
   if (kind === 'return' && !returnReason.value.trim()) {
     ElMessage.warning('先说一句要改什么，Worker 才知道往哪改')
     return
@@ -318,9 +330,12 @@ async function decide(kind: 'accept' | 'return') {
   deciding.value = kind
   try {
     await commandTicket(rep.ticketId, kind === 'accept' ? 'accept' : 'return', kind === 'return' ? returnReason.value.trim() : '')
+    localStatusOverride[rep.ticketId] = kind === 'accept' ? 'done' : 'ready'
     returnReason.value = ''
     showReturnBox.value = false
     emit('clarify-sent')
+    emit('refresh-tickets')
+    setTimeout(() => emit('refresh-tickets'), 900)
     ElMessage.success(kind === 'accept' ? '已验收' : '已退回返工')
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -331,6 +346,27 @@ async function decide(kind: 'accept' | 'return') {
 
 const returnReason = ref('')
 const showReturnBox = ref(false)
+const retrying = ref('')
+
+async function retryCard(rep: TicketReport) {
+  if (!rep.ticketId || retrying.value) return
+  retrying.value = rep.ticketId
+  try {
+    await commandTicket(rep.ticketId, 'retry', '用户在路由页点击重新派活')
+    localStatusOverride[rep.ticketId] = 'assigned'
+    ElMessage.success('已提交重新派活')
+    emit('refresh-tickets')
+    setTimeout(() => emit('refresh-tickets'), 1500)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    retrying.value = ''
+  }
+}
+
+function openFullByTicket() {
+  openFull()
+}
 
 
 
@@ -346,6 +382,7 @@ function openReport(rep: TicketReport) {
   const q: Record<string, string> = {}
   if (props.sessionId) q.session = props.sessionId
   if (rep.ticketId) q.ticket = rep.ticketId
+  if (rep.botId) q.bot = rep.botId
   void router.push({ path: '/workers/detail', query: q })
 }
 
@@ -442,44 +479,57 @@ function toneClassOf(t?: string) {
             </span>
           </div>
 
-          <!-- ③ 报告卡（设计稿 C 屏）：署名行 + 正文细节 + 元信息 + 前往详细报告
-               只在**真有内容**时渲染——router_reply 没有正文，硬渲染会出一张空壳卡
-               （2026-12-07 实测就是这么一张只有表头和链接的空卡）。 -->
-          <div v-if="reportCard && (reportLines.length || metaLine || cardArtifacts.length)" class="wb-glow mt-2.5 report-card">
+          <!-- ③ 报告卡（同一轮可能交付多张单，全部列出，每张按真实最新状态渲染） -->
+          <div
+            v-for="rc in reportCards"
+            :key="`card-${rc.ticketId}`"
+            class="wb-glow mt-2.5 report-card"
+          >
             <div class="wb-glow-inner px-3.5 py-3">
-              <!-- 署名行：Bot 名 + 右侧「详细报告」 -->
               <div class="flex items-center gap-2 mb-2">
                 <span class="wb-avatar-mini">
                   <el-icon class="text-[10px]"><Cpu /></el-icon>
                 </span>
                 <span class="text-[11.5px] font-semibold text-ink-2 truncate">
-                  {{ reportCard.botName || '执行 Worker' }}
+                  {{ botNameOf(rc) }}
+                </span>
+                <span
+                  v-if="statusOf(rc)"
+                  class="text-[11px] px-1.5 py-0.5 rounded shrink-0"
+                  :class="statusOf(rc) === 'done' ? 'bg-emerald-500/10 text-emerald-500'
+                    : statusOf(rc) === 'failed' || statusOf(rc) === 'cancelled' ? 'bg-rose-500/10 text-rose-400'
+                    : statusOf(rc) === 'pending_acceptance' ? 'bg-amber-500/10 text-amber-400'
+                    : 'bg-primary-soft text-primary'"
+                >
+                  {{ ticketStatusMeta(statusOf(rc)).label }}
                 </span>
                 <button
                   type="button"
                   class="ml-auto text-[11.5px] text-primary hover:text-primary-hover transition-colors shrink-0"
-                  @click="openReport(reportCard)"
+                  @click="openReport(rc)"
                 >
-                  详细报告
+                  详细报告 ›
                 </button>
               </div>
 
-              <!-- 正文细节：后端已剥掉结论行/元信息行，这里按原行渲染 -->
-              <div v-if="reportLines.length" class="space-y-1">
+              <div v-if="looksBlocked(rc)" class="mb-2 text-[11.5px] text-amber-400 bg-amber-500/10 rounded px-2 py-1.5 leading-[1.5]">
+                这次没有真正完成交付（执行者反馈能力缺口）。建议点「退回换将返工」让路由改派具备对应能力的 Bot，或直接告诉路由换人。
+              </div>
+
+              <div class="text-[13px] text-ink font-medium leading-[1.6] mb-1">{{ rc.brief }}</div>
+              <div v-if="linesOf(rc).length" class="space-y-1 mt-1.5">
                 <div
-                  v-for="(line, i) in reportLines"
+                  v-for="(line, i) in linesOf(rc).slice(0, 5)"
                   :key="i"
-                  class="text-[13px] leading-[1.6] text-ink-2 whitespace-pre-wrap break-words"
+                  class="text-[12.5px] leading-[1.6] text-ink-2 whitespace-pre-wrap break-words"
                 >{{ line }}</div>
               </div>
 
-              <!-- 元信息小字：读了 N 个文件 · 改了 N 个 · 跑了测试 · N 分钟 -->
-              <div v-if="metaLine" class="text-[11.5px] text-ink-3 mt-2">{{ metaLine }}</div>
+              <div v-if="metaLineOf(rc)" class="text-[11.5px] text-ink-3 mt-2">{{ metaLineOf(rc) }}</div>
 
-              <!-- 可视成果（ShowArtifact）：图/视频/文件直接给入口，不另开一层预览 -->
-              <div v-if="cardArtifacts.length" class="flex flex-wrap gap-1.5 mt-2">
+              <div v-if="rc.artifacts?.length" class="flex flex-wrap gap-1.5 mt-2">
                 <a
-                  v-for="(a, i) in cardArtifacts.slice(0, 4)"
+                  v-for="(a, i) in rc.artifacts.slice(0, 4)"
                   :key="i"
                   :href="artifactHref(a)"
                   target="_blank"
@@ -491,54 +541,49 @@ function toneClassOf(t?: string) {
                 </a>
               </div>
 
-              <!-- 底部右对齐跳转（设计稿在卡内右下角） -->
-              <div class="flex justify-end mt-2">
-                <button
-                  type="button"
-                  class="text-[13px] font-medium text-primary hover:text-primary-hover transition-colors"
-                  @click="openReport(reportCard)"
-                >
+              <div v-if="isAcceptable(rc) && !looksBlocked(rc)" class="mt-2.5">
+                <div v-if="showReturnBox" class="mb-2">
+                  <textarea
+                    v-model="returnReason"
+                    :rows="2"
+                    placeholder="要改什么？说具体点，Worker 才知道往哪改…"
+                    class="w-full px-2.5 py-2 rounded-btn border border-line bg-sunken text-[13px] leading-[1.6] text-ink resize-none outline-none placeholder:text-ink-3 focus:border-primary"
+                  />
+                </div>
+                <div class="flex items-center gap-2">
+                  <button type="button" class="wb-btn-grad" :disabled="!!deciding" @click="decideFor(rc, 'accept')">
+                    {{ deciding === 'accept' ? '验收中…' : '验收通过' }}
+                  </button>
+                  <button type="button" class="wb-btn-ghost" :disabled="!!deciding"
+                          @click="showReturnBox ? decideFor(rc, 'return') : (showReturnBox = true)">
+                    {{ deciding === 'return' ? '退回中…' : '退回返工' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-else class="flex items-center gap-3 mt-2.5 flex-wrap">
+                <button v-if="isAcceptable(rc) && looksBlocked(rc)" type="button" class="wb-btn-ghost !py-1 !px-3 text-xs"
+                        :disabled="!!deciding" @click="decideFor(rc, 'return', '上次执行反馈能力缺口未完成，请改派具备对应工具的 Worker 完成')">
+                  {{ deciding === 'return' ? '退回中…' : '退回换将返工' }}
+                </button>
+                <button v-if="isRetryable(rc)" type="button" class="wb-btn-grad !py-1 !px-3 text-xs"
+                        :disabled="!!retrying" @click="retryCard(rc)">
+                  {{ retrying === rc.ticketId ? '正在重派…' : '重新派活' }}
+                </button>
+                <button type="button" class="text-[12px] text-primary hover:text-primary-hover transition-colors"
+                        @click="openReport(rc)">
                   前往详细报告 ›
+                </button>
+                <button type="button" class="text-[11.5px] text-ink-3 hover:text-ink-2 transition-colors"
+                        @click="openFullByTicket">
+                  路由对话与监控 ›
                 </button>
               </div>
             </div>
           </div>
 
-          <!-- ④ 验收操作（设计稿 C 屏）：只在待验收时出现 -->
-          <div v-if="acceptable" class="mt-2.5">
-            <div v-if="showReturnBox" class="mb-2">
-              <textarea
-                v-model="returnReason"
-                :rows="2"
-                placeholder="要改什么？说具体点，Worker 才知道往哪改…"
-                class="w-full px-2.5 py-2 rounded-btn border border-line bg-sunken text-[13px] leading-[1.6] text-ink resize-none outline-none placeholder:text-ink-3 focus:border-primary"
-              />
-            </div>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="wb-btn-grad"
-                :disabled="!!deciding"
-                @click="decide('accept')"
-              >
-                {{ deciding === 'accept' ? '验收中…' : '验收通过' }}
-              </button>
-              <button
-                type="button"
-                class="wb-btn-ghost"
-                :disabled="!!deciding"
-                @click="showReturnBox ? decide('return') : (showReturnBox = true)"
-              >
-                {{ deciding === 'return' ? '退回中…' : '退回返工' }}
-              </button>
-            </div>
-          </div>
-
-          <!-- 没票的纯回话 / 卡没内容：留一个看完整对话的入口 -->
-          <div v-else-if="!reportCard || (!reportLines.length && !metaLine)" class="flex items-center gap-3 mt-1.5">
-            <button type="button"
-                    class="text-[12px] text-ink-3 hover:text-ink-2 transition-colors"
-                    @click="openFull">
+          <div v-if="!reportCards.length" class="flex items-center gap-3 mt-1.5">
+            <button type="button" class="text-[12px] text-ink-3 hover:text-ink-2 transition-colors" @click="openFullByTicket">
               完整对话与监控 ›
             </button>
           </div>

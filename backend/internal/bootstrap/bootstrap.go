@@ -46,6 +46,7 @@ import (
 	"github.com/blockmemory/agent/backend/internal/skill"
 	"github.com/blockmemory/agent/backend/internal/store"
 	"github.com/blockmemory/agent/backend/internal/superagent"
+	ticketpkg "github.com/blockmemory/agent/backend/internal/ticket"
 	"github.com/blockmemory/agent/backend/internal/team"
 	"github.com/blockmemory/agent/backend/internal/userprofile"
 	"github.com/blockmemory/agent/backend/internal/widgets"
@@ -1825,6 +1826,19 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 	// Deps/Wiring 引用，这里补完最后一段。
 	if superWiring != nil && pgStore != nil && pgStore.DB() != nil {
 		wireSuperagentRuntime(ctx, pgStore.DB(), botOwner, superWiring, agentSvc)
+
+		// 僵尸执行单回收（2026-12-25）：上次进程重启留下的 running/assigned 单，
+		// 其 Worker 已不在本进程内存（此前只记审计不改状态，导致路由永远卡在 awaiting_child）。
+		if subAgentDispatcher != nil {
+			go func() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(4 * time.Second):
+				}
+				reconcileZombieTickets(ctx, pgStore.DB(), botOwner, subAgentDispatcher, superWiring.Core, agentSvc)
+			}()
+		}
 		// 纯净循环（一 Bot 一轮、用完即退役清空记忆、路由自动验收循环）：对开启
 		// fresh_loop 的会话生效，普通会话零影响。
 		registerFreshLoopRuntime(ctx, pgStore.DB(), botOwner, botRoster, roleRegistry,
@@ -1837,6 +1851,42 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 				return agentSvc.PostTicketThread(ctx, ticketID, content)
 			}
 			ticketHandler.Command = func(ctx context.Context, ticketID, command, note string) (string, error) {
+				if command == "retry" {
+					tk, err := superWiring.Core.Get(ctx, ticketID)
+					if err != nil {
+						return "工单不存在", err
+					}
+					bid := strings.TrimSpace(tk.BotID)
+					// 已归档 Bot 不能直接重派（名册已注销）：退回 ready 并清 bot_id，唤醒路由派新 Bot。
+					botAlive := false
+					if bid != "" {
+						if _, ok := botRoster.Get(bid); ok {
+							botAlive = true
+						}
+					}
+					fields := map[string]any{}
+					if !botAlive || superagent.IsFreshLoopTicket(tk) {
+						fields["bot_id"] = ""
+					}
+					if _, err := superWiring.Core.Transition(ctx, superagent.TransitionRequest{
+						TicketID: ticketID, To: ticketpkg.StatusReady, Actor: ticketpkg.ActorHuman, ActorID: "user",
+						Note: "用户点击重新派活（" + strings.TrimSpace(note) + "）",
+					}); err != nil {
+						return "重派失败（仅失败或已停止工单可重派）：" + err.Error(), err
+					}
+					if len(fields) > 0 {
+						_ = superWiring.Core.UpdateTicketFields(ctx, ticketID, fields)
+					}
+					_ = store.SetTicketLastError(ctx, pgStore.DB(), ticketID, "")
+					if _, cleared := fields["bot_id"]; cleared {
+						agentSvc.WakeSuspended(tk.SessionID, "【系统·用户要求重试】工单 "+ticketID+" 已退回待派，请立即分配/新建执行 Bot 并派工（纯净循环必须新建 Bot）。")
+						return "原执行者已退役或不可用，已通知路由重新安排 Worker", nil
+					}
+					if _, runErr := superWiring.Executor.Run(ctx, superagent.RunRequest{TicketID: ticketID, SeedGoal: note}); runErr != nil {
+						return "重派失败：" + runErr.Error(), runErr
+					}
+					return "已重新派给原 Worker 执行", nil
+				}
 				text := "/" + command
 				if ticketID != "" {
 					text += " " + ticketID

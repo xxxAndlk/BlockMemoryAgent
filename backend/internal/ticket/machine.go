@@ -32,6 +32,7 @@ var transitions = []transition{
 
 	// 执行
 	{StatusAssigned, StatusRunning, []ActorType{ActorBot, ActorCore, ActorSystem}, "Worker 启动"},
+	{StatusAssigned, StatusFailed, []ActorType{ActorCore, ActorSystem}, "派工中断/执行体丢失"},
 	{StatusRunning, StatusDiscussing, []ActorType{ActorHuman, ActorRouter, ActorBot}, "用户要求先讨论"},
 	{StatusDiscussing, StatusRunning, []ActorType{ActorHuman, ActorRouter, ActorBot}, "用户说继续"},
 	{StatusRunning, StatusWaitingHuman, []ActorType{ActorBot}, "Worker 提问（有预算）"},

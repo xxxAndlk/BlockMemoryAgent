@@ -150,9 +150,9 @@ func (h *TicketHandler) CommandTicket(c *gin.Context) {
 	}
 	cmd := strings.ToLower(strings.TrimSpace(req.Command))
 	switch cmd {
-	case "accept", "return", "cancel", "discuss", "resume", "stop":
+	case "accept", "return", "cancel", "discuss", "resume", "stop", "retry":
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel / discuss / resume / stop"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command 只支持 accept / return / cancel / discuss / resume / stop / retry"})
 		return
 	}
 	reply, err := h.Command(c.Request.Context(), c.Param("id"), cmd, strings.TrimSpace(req.Note))

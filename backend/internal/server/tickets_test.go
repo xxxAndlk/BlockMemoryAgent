@@ -311,3 +311,33 @@ func TestTicketCommandEndpointDiscussResume(t *testing.T) {
 		t.Errorf("命令未透传: %v", gotCmd)
 	}
 }
+
+// retry 白名单放行（失败/中断后重新派活），未知命令仍 400。
+func TestTicketCommandEndpointRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := &TicketHandler{DB: &sql.DB{}, Owner: "u1"}
+	h.RegisterRoutes(r.Group("/api"))
+	var got string
+	h.Command = func(_ context.Context, _, command, _ string) (string, error) {
+		got = command
+		return "已重新派活", nil
+	}
+
+	for _, tc := range []struct {
+		cmd  string
+		want int
+	}{{"retry", 200}, {"bogus", 400}} {
+		raw, _ := json.Marshal(map[string]any{"command": tc.cmd})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/tickets/tk_1/command", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Fatalf("%s code=%d want %d", tc.cmd, w.Code, tc.want)
+		}
+	}
+	if got != "retry" {
+		t.Fatalf("retry 未透传到底层 Command: got %q", got)
+	}
+}
