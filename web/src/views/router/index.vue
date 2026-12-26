@@ -21,8 +21,7 @@ import { ticketStatusMeta } from '@/utils/ticket'
 import { useRouterTurns } from '@/composables/useRouterTurns'
 import TicketDetail from '@/components/TicketDetail.vue'
 import FlowTimelineDialog from './FlowTimelineDialog.vue'
-import ProjectGroupPane from './ProjectGroupPane.vue'
-import { getProjectGroupBySession } from '@/api/projectGroups'
+import { getProjectGroupBySession, type ProjectGroupOverview } from '@/api/projectGroups'
 import RouterTurn from './RouterTurn.vue'
 
 const router = useRouter()
@@ -273,20 +272,31 @@ const flowOpen = ref(false)
 const pgModeEnabled = ref(true)
 const isProjectGroupSession = ref(false)
 const pgRoomStatus = ref('')
-const centerTab = ref<'router' | 'group'>('router')
-const groupPaneRef = ref<{ reload?: (silent?: boolean) => void } | null>(null)
+const pgGroupId = ref('')
+const pgGroupName = ref('')
+const pgLeadId = ref('')
+const pgMembers = ref<Array<{ bot_id: string; name: string }>>([])
+const pgOpenQuestions = ref(0)
 
 async function probeProjectGroup(sid: string) {
-  if (!sid) { isProjectGroupSession.value = false; return }
+  if (!sid) { isProjectGroupSession.value = false; pgGroupId.value = ''; return }
   try {
-    const r = await getProjectGroupBySession(sid)
+    const r: ProjectGroupOverview = await getProjectGroupBySession(sid)
     if (sid !== activeSessionId.value) return
     if (r.room) {
       isProjectGroupSession.value = true
       pgRoomStatus.value = r.room.status || ''
-      centerTab.value = 'group'
+      pgGroupId.value = r.room.group_id || ''
+      pgGroupName.value = r.group?.name || '项目协作群'
+      pgLeadId.value = r.room.lead_bot_id || ''
+      pgMembers.value = r.members || []
+      pgOpenQuestions.value = (r.questions || []).filter((q) => q.status === 'open').length
     }
   } catch { /* ignore */ }
+}
+
+function goCollaborationGroup() {
+  if (pgGroupId.value) router.push(`/groups/${encodeURIComponent(pgGroupId.value)}`)
 }
 
 const drawerTicketId = ref('')
@@ -524,31 +534,20 @@ function onSidebarTicketClick(t: TicketRow) {
 }
 
 
-let pgProbeTimer: ReturnType<typeof setInterval> | null = null
 let pgStatusTimer: ReturnType<typeof setInterval> | null = null
 watch(activeSessionId, (sid, prev) => {
-  if (pgProbeTimer) { clearInterval(pgProbeTimer); pgProbeTimer = null }
   if (!sid) return
+  isProjectGroupSession.value = false
+  pgGroupId.value = ''
   void probeProjectGroup(sid)
-  // 刚开启项目群模式的会话：群还没建好时每 4s 探测一次，建好自动切到「项目群聊」标签。
-  if (!isProjectGroupSession.value) {
-    pgProbeTimer = setInterval(() => {
-      if (activeSessionId.value !== sid || isProjectGroupSession.value) {
-        if (pgProbeTimer) { clearInterval(pgProbeTimer); pgProbeTimer = null }
-        return
-      }
-      void probeProjectGroup(sid)
-    }, 4000)
-    setTimeout(() => { if (pgProbeTimer) { clearInterval(pgProbeTimer); pgProbeTimer = null } }, 120000)
-  }
   if (pgStatusTimer) { clearInterval(pgStatusTimer); pgStatusTimer = null }
   if (sid) {
+    let probes = 0
     pgStatusTimer = setInterval(async () => {
       if (activeSessionId.value !== sid) return
-      try {
-        const r = await getProjectGroupBySession(sid)
-        if (r.room) pgRoomStatus.value = r.room.status || ''
-      } catch { /* ignore */ }
+      probes++
+      if (!pgGroupId.value && probes <= 40) await probeProjectGroup(sid)
+      else if (pgGroupId.value && probes % 4 === 0) await probeProjectGroup(sid)
     }, 15000)
   }
   void prev
@@ -566,7 +565,7 @@ async function submit() {
         undefined, undefined, 'router_home', undefined, undefined, pgModeEnabled.value,
       )
       isProjectGroupSession.value = pgModeEnabled.value
-      centerTab.value = pgModeEnabled.value ? 'group' : 'router'
+      pgGroupId.value = ''
       activeSessionId.value = sess.id
       activeGoal.value = goal
       events.value = sess.events || []
@@ -577,17 +576,7 @@ async function submit() {
       void refreshRouterSessions()
       if (goal === text.value.trim()) text.value = ''
       void nextTick(scrollToBottom)
-    } else if (isProjectGroupSession.value && centerTab.value === 'group') {
-      const pgInfo = await getProjectGroupBySession(activeSessionId.value)
-      if (pgInfo.room) {
-        const { postProjectGroupMessage } = await import('@/api/projectGroups')
-        await postProjectGroupMessage(pgInfo.room.group_id, goal)
-        groupPaneRef.value?.reload?.(true)
-      } else {
-        await sendMessage(activeSessionId.value, goal)
-      }
-      sessionStatus.value = 'running'
-      if (goal === text.value.trim()) text.value = ''
+
     } else {
       await sendMessage(activeSessionId.value, goal)
       sessionStatus.value = 'running'
@@ -795,20 +784,27 @@ onUnmounted(() => {
           <span class="wb-avatar-router !w-6 !h-6 shrink-0">
             <el-icon class="text-[11px]"><Compass /></el-icon>
           </span>
-          <span class="text-[13px] font-medium text-ink truncate" :title="activeGoal || activeDisplayTitle">{{ activeDisplayTitle }}</span>
-          <div v-if="isProjectGroupSession" class="flex items-center rounded-full border border-line p-0.5 ml-2 shrink-0 text-[11px]">
-            <button type="button" class="px-2 py-0.5 rounded-full transition-colors" :class="centerTab === 'group' ? 'bg-primary-soft text-primary font-medium' : 'text-ink-3'" @click="centerTab = 'group'">项目群聊</button>
-            <button type="button" class="px-2 py-0.5 rounded-full transition-colors" :class="centerTab === 'router' ? 'bg-primary-soft text-primary font-medium' : 'text-ink-3'" @click="centerTab = 'router'">路由对话</button>
-          </div>
+          <span class="text-[13px] font-medium text-ink truncate shrink-0 max-w-[200px]" :title="activeGoal || activeDisplayTitle">{{ activeDisplayTitle }}</span>
+          <button
+            v-if="isProjectGroupSession && pgGroupId"
+            type="button"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary-soft text-primary border border-primary/30 text-[11.5px] hover:bg-primary/20 transition-colors shrink-0 ml-2"
+            title="群聊消息与专家协作已移至「协作群」页面，点击前往"
+            @click="goCollaborationGroup"
+          >
+            <el-icon class="text-xs"><ChatLineRound /></el-icon>
+            <span class="max-w-[180px] truncate">协作群：{{ pgGroupName }}</span>
+            <span>前往 ›</span>
+          </button>
           <span
             v-if="activeSessionId"
             class="text-[11px] px-2 py-0.5 rounded-full border border-line text-ink-2 shrink-0 hidden sm:inline-flex items-center gap-1.5"
           >
             <span class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(sessionStatus)" />
-            {{ isProjectGroupSession && pgRoomStatus === 'completed' ? '项目已完成' : (sessionStatus === 'running' ? '路由处理中' : sessionStatus === 'awaiting_child' ? '群自治进行中' : sessionStatus === 'awaiting_clarify' ? '待你回答' : sessionStatus === 'completed' ? '群自治进行中' : sessionStatus) }}
+            {{ isProjectGroupSession ? (pgRoomStatus === 'completed' ? '项目已完成' : sessionStatus === 'awaiting_clarify' ? '待你回答' : '群自治中') : (sessionStatus === 'running' ? '路由执行中' : sessionStatus === 'awaiting_child' ? '等 Worker 回执' : sessionStatus === 'awaiting_clarify' ? '待你回答' : sessionStatus === 'completed' ? '本轮已完成' : sessionStatus) }}
           </span>
           <div class="ml-auto flex items-center gap-3 shrink-0 text-[11.5px]">
-            <button v-if="activeSessionId && currentTickets.length" type="button" class="text-primary hover:text-primary-hover transition-colors" @click="flowOpen = true">执行流程 ›</button>
+            <button v-if="activeSessionId && currentTickets.length && !rightOpen" type="button" class="text-primary hover:text-primary-hover transition-colors" @click="flowOpen = true">执行流程 ›</button>
             <button v-if="activeSessionId" type="button" class="text-ink-3 hover:text-primary transition-colors" @click="openFull(0)">完整过程 ›</button>
             <button type="button" class="hidden xl:inline-flex items-center gap-1 transition-colors" :class="rightOpen ? 'text-primary' : 'text-ink-3 hover:text-ink'" @click="toggleRight">
               {{ rightOpen ? '收起进度栏' : '展开进度栏' }}
@@ -816,13 +812,29 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 项目群聊实时流（项目群自治会话默认视图） -->
-        <div v-if="isProjectGroupSession && centerTab === 'group' && activeSessionId" class="flex-1 min-h-0 flex flex-col max-w-[960px] w-full mx-auto">
-          <ProjectGroupPane ref="groupPaneRef" :session-id="activeSessionId" :tickets="ticketsBySession.get(activeSessionId) || []" @open-ticket="openTicketDrawer" />
+        <!-- 项目群自治会话：标明所属协作群与跳转入口（群聊气泡只在「协作群」页展示） -->
+        <div v-if="isProjectGroupSession && activeSessionId" class="shrink-0 px-4 lg:px-8 pt-3 max-w-[860px] w-full mx-auto">
+          <div class="rounded-card border border-primary/25 bg-card/80 px-4 py-3 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-primary/15 text-primary flex items-center justify-center shrink-0">
+              <el-icon class="text-lg"><ChatLineRound /></el-icon>
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-[13px] font-semibold text-ink truncate">{{ pgGroupName || '项目协作群' }}</span>
+                <span v-if="pgRoomStatus === 'completed'" class="text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400">项目已完成</span>
+                <span v-else class="text-[11px] px-1.5 py-0.5 rounded bg-primary/15 text-primary">群自治进行中</span>
+                <span v-if="pgOpenQuestions > 0" class="text-[11px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400">{{ pgOpenQuestions }} 个问题待确认</span>
+              </div>
+              <div class="text-[11.5px] text-ink-3 mt-0.5">
+                本任务由 {{ pgMembers.length || 4 }} 位专家在项目协作群中直接沟通、派工与验收{{ pgLeadId ? '' : '' }}。群聊记录、专家进度与问题拍板请前往「协作群」查看与参与。
+              </div>
+            </div>
+            <button type="button" class="wb-btn-grad !py-1.5 text-xs shrink-0" @click="goCollaborationGroup">前往协作群 ›</button>
+          </div>
         </div>
 
         <!-- 对话滚动区（限宽 860px 居中） -->
-        <div v-else ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto px-4 lg:px-8 py-4">
+        <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto px-4 lg:px-8 py-4">
           <div class="max-w-[860px] mx-auto">
             <div v-if="!hasWork" class="py-16 flex flex-col items-center text-center">
               <div class="wb-avatar-router !w-14 !h-14 mb-4">
@@ -856,8 +868,8 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 底部：Working Dock + 输入框（项目群聊标签下由群面板自带输入框承接，隐藏外层避免双输入框） -->
-        <div v-if="!(isProjectGroupSession && centerTab === 'group')" class="shrink-0 px-4 lg:px-8 pb-3 pt-1">
+        <!-- 底部：Working Dock + 输入框 -->
+        <div class="shrink-0 px-4 lg:px-8 pb-3 pt-1">
           <div class="max-w-[860px] mx-auto space-y-2">
             <div v-if="isWorking" class="rounded-card border border-primary/35 bg-sunken/95 backdrop-blur shadow-lg overflow-hidden">
               <div class="px-3 py-2 flex items-center gap-2.5">
@@ -892,7 +904,7 @@ onUnmounted(() => {
               </label>
               <span v-if="pgModeEnabled" class="text-[10.5px] text-primary">推荐</span>
             </div>
-            <div v-else class="text-[11px] text-ink-3 px-1">直接在此发消息 = 路由会话；切到「项目群聊」标签可直接在项目群里 @ 专家说话。</div>
+            <div v-else class="text-[11px] text-ink-3 px-1">直接在此发消息 = 与路由对话；专家之间的群聊与进度请点上方「前往协作群」。</div>
             <div class="input-wrap">
               <div class="w-full rounded-card border border-primary bg-sunken overflow-hidden">
                 <textarea

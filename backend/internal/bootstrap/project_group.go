@@ -893,6 +893,7 @@ func (rt *projectGroupRuntime) FinishProject(ctx context.Context, groupID, summa
 		"brief": firstRunes(summary, 120), "tone": "normal", "group_id": groupID, "project_finished": true,
 	})
 	_ = rt.svc.AppendRouterReply(ctx, room.SessionID, "【项目完成·负责人交付】\n"+summary, string(detail))
+	rt.svc.MarkProjectGroupCompleted(ctx, room.SessionID)
 	return nil
 }
 

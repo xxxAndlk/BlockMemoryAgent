@@ -13,6 +13,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/blockmemory/agent/backend/pkg/enums"
 )
@@ -163,6 +164,28 @@ func (s *ReactService) AppendProjectChatEvent(ctx context.Context, sessionID, te
 }
 
 // WorkDirOfSession 读取会话生效工作目录。
+// MarkProjectGroupCompleted 项目群 project_finish 后把关联的路由壳会话标为已完成并持久化，
+// 避免左栏一直停在「中断/等待子任务」状态。
+func (s *ReactService) MarkProjectGroupCompleted(ctx context.Context, sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	if s.store.getSession(sessionID) == nil {
+		_ = s.store.restoreOneSession(ctx, sessionID)
+	}
+	s.store.mu.Lock()
+	sess := s.store.sessions[sessionID]
+	if sess == nil {
+		s.store.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	sess.Status = enums.SessionStatusCompleted
+	sess.EndedAt = &now
+	s.store.mu.Unlock()
+	s.store.persistHistory(sess)
+}
+
 func (s *ReactService) WorkDirOfSession(sessionID string) string {
 	if s == nil || sessionID == "" {
 		return ""

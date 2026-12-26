@@ -41,6 +41,8 @@ func (api *ProjectChatAPI) RegisterProjectChatRoutes(rg gin.IRouter) {
 		return
 	}
 	rg.GET("/project-groups/session/:sid", api.BySession)
+	rg.GET("/project-groups/rooms", api.Rooms)
+	rg.GET("/project-groups/:gid/overview", api.ByGroup)
 	rg.GET("/project-groups/:gid/messages", api.ListMessages)
 	rg.POST("/project-groups/:gid/messages", api.PostMessage)
 	rg.POST("/project-groups/questions/:qid/resolve", api.ResolveQuestion)
@@ -57,8 +59,23 @@ func (api *ProjectChatAPI) BySession(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"room": nil, "messages": []any{}, "members": []any{}, "questions": []any{}, "tickets": []any{}})
 		return
 	}
-	r := rooms[0]
-	msgs, _ := store.ListProjectChatMessages(c.Request.Context(), api.DB, r.GroupID, 0, 0, 200)
+	api.writeOverview(c, rooms[0])
+}
+
+// ByGroup GET /api/project-groups/:gid/overview — 协作群页按 group_id 拉取项目自治群完整档案。
+// 非项目自治群 room 返回 null（前端据此回退到普通群会话视图）。
+func (api *ProjectChatAPI) ByGroup(c *gin.Context) {
+	gid := strings.TrimSpace(c.Param("gid"))
+	r, err := store.GetProjectChatRoomByGroup(c.Request.Context(), api.DB, gid)
+	if err != nil || r == nil {
+		c.JSON(http.StatusOK, gin.H{"room": nil, "messages": []any{}, "members": []any{}, "questions": []any{}, "tickets": []any{}})
+		return
+	}
+	api.writeOverview(c, *r)
+}
+
+func (api *ProjectChatAPI) writeOverview(c *gin.Context, r store.ProjectChatRoomRow) {
+	msgs, _ := store.ListProjectChatMessages(c.Request.Context(), api.DB, r.GroupID, 0, 0, 300)
 	qs, _ := store.ListProjectOpenQuestions(c.Request.Context(), api.DB, r.GroupID, false, 30)
 	tks, _ := store.ListTickets(c.Request.Context(), api.DB, store.ListTicketsFilter{GroupID: r.GroupID, Limit: 100})
 	var members any = []superagent.BotMemberInfo{}
@@ -75,6 +92,39 @@ func (api *ProjectChatAPI) BySession(c *gin.Context) {
 		"room": r, "group": g, "messages": msgs, "members": members,
 		"questions": qs, "tickets": tks,
 	})
+}
+
+// Rooms GET /api/project-groups/rooms — 项目自治群摘要列表（供协作群左栏标识与最新消息预览）。
+func (api *ProjectChatAPI) Rooms(c *gin.Context) {
+	rows, err := store.ListBotGroups(c.Request.Context(), api.DB, api.Owner, true)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	out := make([]gin.H, 0, len(rows))
+	for _, g := range rows {
+		r, err := store.GetProjectChatRoomByGroup(c.Request.Context(), api.DB, g.ID)
+		if err != nil || r == nil {
+			continue
+		}
+		msgs, _ := store.ListProjectChatMessages(c.Request.Context(), api.DB, g.ID, 0, 0, 2)
+		openQ, _ := store.ListProjectOpenQuestions(c.Request.Context(), api.DB, g.ID, true, 10)
+		last := ""
+		lastAt := ""
+		if len(msgs) > 0 {
+			last = msgs[len(msgs)-1].SenderName + "：" + msgs[len(msgs)-1].Content
+			if len([]rune(last)) > 90 {
+				last = string([]rune(last)[:90])
+			}
+			lastAt = msgs[len(msgs)-1].CreatedAt.Format("2006-01-02T15:04:05Z07:00")
+		}
+		out = append(out, gin.H{
+			"group_id": g.ID, "name": g.Name, "work_dir": r.WorkDir, "room_status": r.Status,
+			"session_id": r.SessionID, "lead_bot_id": r.LeadBotID, "summary": r.Summary,
+			"last_message": last, "last_at": lastAt, "open_questions": len(openQ),
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"rooms": out})
 }
 
 func (api *ProjectChatAPI) ListMessages(c *gin.Context) {

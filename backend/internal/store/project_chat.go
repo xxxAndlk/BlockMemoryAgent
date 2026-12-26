@@ -157,7 +157,7 @@ func ListProjectChatMessages(ctx context.Context, db *sql.DB, groupID string, af
 	if db == nil {
 		return nil, fmt.Errorf("list project chat: db is nil")
 	}
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	var rows *sql.Rows

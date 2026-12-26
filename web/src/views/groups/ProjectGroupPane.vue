@@ -7,6 +7,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { TicketRow } from '@/api/tickets'
 import {
+  getProjectGroupByGroup,
   getProjectGroupBySession,
   postProjectGroupMessage,
   resolveProjectQuestion,
@@ -14,13 +15,15 @@ import {
 } from '@/api/projectGroups'
 import { ticketStatusMeta } from '@/utils/ticket'
 
-const props = defineProps<{
-  sessionId: string
-  tickets: TicketRow[]
-}>()
+const props = withDefaults(defineProps<{
+  groupId?: string
+  sessionId?: string
+  tickets?: TicketRow[]
+}>(), { groupId: '', sessionId: '', tickets: () => [] })
 
 const emit = defineEmits<{
   (e: 'open-ticket', id: string): void
+  (e: 'loaded', d: ProjectGroupOverview): void
 }>()
 
 const data = ref<ProjectGroupOverview | null>(null)
@@ -36,12 +39,15 @@ const scroller = ref<HTMLElement | null>(null)
 let timer: ReturnType<typeof setInterval> | null = null
 
 async function load(silent = false) {
-  if (!props.sessionId) return
+  if (!props.groupId && !props.sessionId) return
   if (!silent) loading.value = true
   try {
-    const d = await getProjectGroupBySession(props.sessionId)
+    const d = props.groupId
+      ? await getProjectGroupByGroup(props.groupId)
+      : await getProjectGroupBySession(props.sessionId)
     const had = data.value?.messages?.length || 0
     data.value = d
+    emit('loaded', d)
     const now = d.messages?.length || 0
     if (!silent || now !== had) scrollBottom()
   } catch {
@@ -51,7 +57,7 @@ async function load(silent = false) {
   }
 }
 
-watch(() => props.sessionId, () => { data.value = null; void load() }, { immediate: true })
+watch(() => [props.groupId, props.sessionId], () => { data.value = null; void load() }, { immediate: true })
 
 onMounted(() => {
   timer = setInterval(() => { void load(true) }, 2500)
@@ -145,7 +151,7 @@ async function confirmQuestion(qid: string) {
   }
 }
 
-defineExpose({ reload: load })
+defineExpose({ reload: load, data })
 </script>
 
 <template>
@@ -162,7 +168,12 @@ defineExpose({ reload: load })
         <span class="font-semibold text-ink text-[13px]">{{ data.group?.name || '项目群' }}</span>
         <span class="text-ink-3">{{ data.members?.length || 0 }} 位成员</span>
         <span v-if="data.room.status === 'completed'" class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">项目已完成</span>
-        <div class="ml-auto flex items-center gap-1.5 flex-wrap max-w-[60%] justify-end">
+        <router-link
+          v-if="data.room.session_id"
+          :to="{ path: '/router', query: { session: data.room.session_id } }"
+          class="ml-auto text-primary hover:underline shrink-0"
+        >去路由页 ›</router-link>
+        <div :class="data.room.session_id ? '' : 'ml-auto'" class="flex items-center gap-1.5 flex-wrap max-w-[55%] justify-end">
           <span
             v-for="m in data.members"
             :key="m.bot_id"

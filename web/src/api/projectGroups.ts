@@ -69,3 +69,24 @@ export function resolveProjectQuestion(questionId: string, resolution: string): 
     body: JSON.stringify({ resolution }),
   })
 }
+
+export function getProjectGroupByGroup(groupId: string): Promise<ProjectGroupOverview> {
+  return fetchJson(`/project-groups/${encodeURIComponent(groupId)}/overview`)
+}
+
+export interface ProjectGroupRoomSummary {
+  group_id: string
+  name: string
+  work_dir: string
+  room_status: string
+  session_id: string
+  lead_bot_id: string
+  summary: string
+  last_message: string
+  last_at: string
+  open_questions: number
+}
+
+export function listProjectGroupRooms(): Promise<{ rooms: ProjectGroupRoomSummary[] }> {
+  return fetchJson('/project-groups/rooms')
+}

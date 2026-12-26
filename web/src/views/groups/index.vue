@@ -9,7 +9,7 @@
 //
 // 路由：/groups（未选中群）与 /groups/:id（选中）共用本页，选中态可分享、刷新可恢复。
 // 群会话（kind=superagent_home）是本群唯一的"聊天记录"：首次发言时自动建立，之后续发。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Session, SessionSummary } from '@/types'
 import { listSessions } from '@/api/session'
@@ -20,6 +20,8 @@ import { needsHuman } from '@/utils/ticket'
 import GroupAvatar from '@/components/GroupAvatar.vue'
 import TicketDrawer from '@/components/TicketDrawer.vue'
 import GroupChatPane from './GroupChatPane.vue'
+import ProjectGroupPane from './ProjectGroupPane.vue'
+import { listProjectGroupRooms, getProjectGroupByGroup, type ProjectGroupRoomSummary, type ProjectGroupOverview } from '@/api/projectGroups'
 import GroupInfoPanel from './GroupInfoPanel.vue'
 import CreateGroupDialog from './CreateGroupDialog.vue'
 
@@ -37,6 +39,38 @@ const panelOpen = ref(false)
 const createVisible = ref(false)
 const drawerVisible = ref(false)
 const activeTicketId = ref('')
+
+// 项目自治群：group_id → 群摘要（左栏最新消息预览）与当前选中群档案
+const projectRooms = ref<Record<string, ProjectGroupRoomSummary>>({})
+const pgOverview = ref<ProjectGroupOverview | null>(null)
+const isProjectGroup = computed(() => !!pgOverview.value?.room)
+const pgOpenQuestions = computed(() => (pgOverview.value?.questions || []).filter((q) => q.status === 'open').length)
+const pgTickets = computed(() => pgOverview.value?.tickets || tickets.value.filter((t) => t.group_id === groupId.value))
+
+async function loadProjectRooms() {
+  try {
+    const r = await listProjectGroupRooms()
+    const m: Record<string, ProjectGroupRoomSummary> = {}
+    for (const item of r.rooms || []) m[item.group_id] = item
+    projectRooms.value = m
+  } catch { /* ignore */ }
+}
+
+async function probeCurrentGroup(gid: string) {
+  pgOverview.value = null
+  if (!gid) return
+  try {
+    const d = await getProjectGroupByGroup(gid)
+    if (gid === groupId.value && d.room) pgOverview.value = d
+  } catch { /* 普通群或不存在，走普通群视图 */ }
+}
+
+function onProjectGroupLoaded(d: ProjectGroupOverview) {
+  pgOverview.value = d
+  if (d.group && typeof d.group.name === 'string') onGroupRenamed(d.group.name)
+  const ms = (d.members || []).map((m) => botMap.value.get(m.bot_id) || ({ id: m.bot_id, name: m.name } as BotSpec))
+  groupMembers.value = { ...groupMembers.value, [d.room!.group_id]: ms }
+}
 
 const groupId = computed(() => String(route.params.id || ''))
 
@@ -80,6 +114,11 @@ function fmtListTime(iso?: string): string {
 }
 
 function previewOf(g: BotGroup): string {
+  const pr = projectRooms.value[g.id]
+  if (pr) {
+    if (pr.open_questions > 0) return `[待确认 ${pr.open_questions}] ${pr.last_message || '群内有待确认问题'}`
+    return pr.last_message || (pr.room_status === 'completed' ? '项目已完成' : '项目群已建立')
+  }
   const s = sessionOfGroup.value.get(g.id)
   if (!s) return '还没有聊过'
   if (s.status === 'running' || s.status === 'awaiting_child') return '总管正在处理…'
@@ -111,6 +150,11 @@ async function loadTickets() {
 }
 
 async function loadMembersFor(gid: string) {
+  if (pgOverview.value?.room?.group_id === gid) {
+    const ms = (pgOverview.value.members || []).map((m) => botMap.value.get(m.bot_id) || ({ id: m.bot_id, name: m.name } as BotSpec))
+    groupMembers.value = { ...groupMembers.value, [gid]: ms }
+    return
+  }
   if (!gid || groupMembers.value[gid]) return
   try {
     const { listGroupMembers } = await import('@/api/groups')
@@ -152,11 +196,14 @@ function onTicketsChanged() {
 
 watch(group, async (g) => {
   panelOpen.value = false
+  await probeCurrentGroup(g?.id || '')
   if (g) {
     await loadMembersFor(g.id)
     loadTickets()
   }
 })
+
+let pgRoomsTimer: ReturnType<typeof setInterval> | null = null
 
 watch(() => route.path, () => { loadSessions() })
 
@@ -171,13 +218,26 @@ onMounted(async () => {
   for (const g of groups.value.slice(0, 30)) await loadMembersFor(g.id)
   // **不再自动建群**（S7）：没有 :id 就停在列表页，让用户选一个房间。
   // 路由页才是"说需求"的地方，群页是"看协作现场"的地方。
+  void loadProjectRooms()
+  pgRoomsTimer = setInterval(() => {
+    void loadProjectRooms()
+    if (groupId.value && isProjectGroup.value) void loadTickets()
+  }, 15000)
   scheduleTicketRefresh()
 })
+
+function goRouterSession(sid: string) {
+  router.push({ path: '/router', query: { session: sid } })
+}
 
 function openTicket(id: string) {
   activeTicketId.value = id
   drawerVisible.value = true
 }
+
+onUnmounted(() => {
+  if (pgRoomsTimer) clearInterval(pgRoomsTimer)
+})
 </script>
 
 <template>
@@ -186,7 +246,7 @@ function openTicket(id: string) {
     <aside class="w-[292px] shrink-0 wb-list-col border-r border-line">
       <div class="wb-list-col-head">
         <div class="flex items-center gap-2 mb-2">
-          <h2 class="text-sm font-semibold flex-1">总管</h2>
+          <h2 class="text-sm font-semibold flex-1">协作群</h2>
           <button type="button" class="wb-icon-btn" title="发起群聊" @click="createVisible = true">
             <el-icon class="text-sm"><Plus /></el-icon>
           </button>
@@ -209,10 +269,11 @@ function openTicket(id: string) {
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
               <span class="text-sm font-medium truncate">{{ g.name }}</span>
+              <span v-if="projectRooms[g.id]" class="shrink-0 text-[10px] px-1 py-0 rounded" :class="projectRooms[g.id].room_status === 'completed' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-primary/15 text-primary'">{{ projectRooms[g.id].room_status === 'completed' ? '已交付' : '项目群' }}</span>
               <span v-if="g.archived" class="wb-badge shrink-0">已归档</span>
-              <span class="ml-auto text-[11px] text-ink-3 shrink-0 tabular-nums">{{ fmtListTime(sessionOfGroup.get(g.id)?.started_at) }}</span>
+              <span class="ml-auto text-[11px] text-ink-3 shrink-0 tabular-nums">{{ fmtListTime(projectRooms[g.id]?.last_at || sessionOfGroup.get(g.id)?.started_at) }}</span>
             </div>
-            <div class="text-xs text-ink-3 truncate mt-0.5">{{ previewOf(g) }}</div>
+            <div class="text-xs truncate mt-0.5" :class="(projectRooms[g.id]?.open_questions || 0) > 0 ? 'text-amber-400' : 'text-ink-3'">{{ previewOf(g) }}</div>
           </div>
         </button>
         <div v-if="!visibleGroups.length && !loading" class="wb-empty">
@@ -229,16 +290,27 @@ function openTicket(id: string) {
     <!-- ============ 右侧：聊天窗口 ============ -->
     <main v-if="group" class="flex-1 flex min-w-0 min-h-0">
       <div class="flex-1 flex flex-col min-w-0 min-h-0">
-        <header class="h-header shrink-0 px-5 flex items-center gap-3 bg-card border-b border-line">
+        <header v-if="!isProjectGroup" class="h-header shrink-0 px-5 flex items-center gap-3 bg-card border-b border-line">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
               <h3 class="text-sm font-semibold truncate">{{ group.name }}</h3>
               <span class="text-xs text-ink-3 tabular-nums">{{ groupMembers[groupId]?.length || 0 }} 人</span>
-              <span v-if="groupSessionSummary?.status === 'running'" class="wb-badge wb-badge-primary">总管在忙</span>
+              <template v-if="isProjectGroup">
+                <span v-if="pgOverview?.room?.status === 'completed'" class="wb-badge wb-badge-success">项目已完成</span>
+                <span v-else class="wb-badge wb-badge-primary">项目群自治中</span>
+                <span v-if="pgOpenQuestions" class="wb-badge wb-badge-warning">{{ pgOpenQuestions }} 个问题待确认</span>
+              </template>
+              <span v-else-if="groupSessionSummary?.status === 'running'" class="wb-badge wb-badge-primary">总管在忙</span>
             </div>
             <div class="text-[11px] text-ink-3 font-mono truncate mt-0.5" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
           </div>
-          <el-button v-if="groupSessionSummary" size="small" title="在会话页打开（完整思考链与监控）" @click="router.push({ path: '/session', query: { id: groupSessionSummary.id } })">会话页</el-button>
+          <el-button
+            v-if="isProjectGroup && pgOverview?.room?.session_id"
+            size="small"
+            title="查看发起本群的「路由」对话记录"
+            @click="goRouterSession(pgOverview.room.session_id)"
+          >去路由页</el-button>
+          <el-button v-else-if="!isProjectGroup && groupSessionSummary" size="small" title="在会话页打开（完整思考链与监控）" @click="router.push({ path: '/session', query: { id: groupSessionSummary.id } })">会话页</el-button>
           <button
             type="button"
             class="wb-icon-btn"
@@ -249,7 +321,16 @@ function openTicket(id: string) {
             <el-icon class="text-sm"><More /></el-icon>
           </button>
         </header>
+        <ProjectGroupPane
+          v-if="isProjectGroup"
+          :key="'pg-' + groupId"
+          :group-id="groupId"
+          :tickets="pgTickets"
+          @open-ticket="openTicket"
+          @loaded="onProjectGroupLoaded"
+        />
         <GroupChatPane
+          v-else
           :key="groupId"
           :group="group"
           :bots="bots"
@@ -267,7 +348,7 @@ function openTicket(id: string) {
           :group="group"
           :members="groupMembers[groupId] || []"
           :bots="bots"
-          :tickets="tickets.filter((t) => t.group_id === groupId)"
+          :tickets="pgTickets"
           @changed="loadGroups(); groupMembers = {}; loadMembersFor(groupId)"
           @open-ticket="openTicket"
         />
