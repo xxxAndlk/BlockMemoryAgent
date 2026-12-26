@@ -313,6 +313,10 @@ func wireSuperAgent(
 				// 的 dynamicConfigs，否则派工仍按 domain 模型跑（2026-12-19 修复）。
 				if modelFactory != nil {
 					modelFactory.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
+					modelFactory.RegisterBotModelProfile(def.ID, model.BotProfile{
+						BotID: spec.ID, Name: spec.Name, Duties: spec.Duties,
+						Auto: spec.ModelID == "" || spec.ModelID == bot.ModelAuto,
+					})
 				}
 			}
 			return nil

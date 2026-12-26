@@ -68,7 +68,8 @@ const menuGroups = [
     // 任务 = 派出去的单。工单页是"全部任务"视图（含筛选与验收）。
     title: '任务',
     items: [
-      { path: '/tickets', title: '全部任务', icon: 'Tickets' },
+      { path: '/router-tasks', title: '路由任务', icon: 'Compass' },
+      { path: '/tickets', title: '子任务', icon: 'Tickets' },
     ],
   },
   {

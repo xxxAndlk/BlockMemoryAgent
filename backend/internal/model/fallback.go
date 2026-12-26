@@ -36,14 +36,24 @@ type fallbackNode struct {
 
 // fallbackProvider 主模型 + 备胎链包装 provider（实现 blades.ModelProvider）。
 // 备胎 provider 惰性构造且每档只构造一次（构造失败永久标记本档不可用）。
+type fallbackHooks struct {
+	onFailure func(idx int, entryID string, err error)
+	onSuccess func(idx int, entryID string)
+}
+
 type fallbackProvider struct {
-	roleID  string
-	primary blades.ModelProvider
-	ids     []string // 备胎条目 ID（依序）
-	build   func(roleID, entryID string) (blades.ModelProvider, error)
-	mu      sync.Mutex
-	cands   []fallbackNode // 与 ids 对齐的缓存槽
-	observe FallbackObserver
+	roleID     string
+	primary    blades.ModelProvider
+	ids        []string // 备胎条目 ID（依序）
+	build      func(roleID, entryID string) (blades.ModelProvider, error)
+	mu         sync.Mutex
+	cands      []fallbackNode // 与 ids 对齐的缓存槽
+	observe    FallbackObserver
+	activeProv blades.ModelProvider
+
+	// entryIDs[0]=主条目 ID，entryIDs[i]=备胎条目 ID（仅跟踪用，i 与 Generate 循环下标对齐）。
+	entryIDs []string
+	hooks    *fallbackHooks
 }
 
 // newFallbackProvider 构造备胎链包装。build 由调用方注入（工厂传真实构造，测试传
@@ -65,8 +75,22 @@ func newFallbackProvider(
 	}
 }
 
-// Name 返回主模型名（包装器对外呈现为角色主模型）。
-func (p *fallbackProvider) Name() string { return p.primary.Name() }
+// ModelName 兼容 llmModelName 接口（供 react_agent 日志/事件记录真实模型名）。
+func (p *fallbackProvider) ModelName() string { return p.Name() }
+
+// Name 返回当前实际生效模型名（未发生降级时为主模型名）。
+func (p *fallbackProvider) Name() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastNameLocked()
+}
+
+func (p *fallbackProvider) lastNameLocked() string {
+	if p.activeProv != nil {
+		return p.activeProv.Name()
+	}
+	return p.primary.Name()
+}
 
 // candidate 取第 i 个备胎（惰性构造一次；构造失败永久标记本档不可用）。
 func (p *fallbackProvider) candidate(i int) fallbackNode {
@@ -131,9 +155,11 @@ func (p *fallbackProvider) Generate(ctx context.Context, req *blades.ModelReques
 			var resp *blades.ModelResponse
 			resp, lastErr = node.prov.Generate(ctx, req)
 			if lastErr == nil {
+				p.markSuccess(i, node.prov)
 				return resp, nil
 			}
 		}
+		p.markFailure(i, lastErr)
 		// ctx 取消/超时：换模型救不了已放弃的调用，原样返回。
 		if ctx.Err() != nil {
 			return nil, lastErr
@@ -158,10 +184,14 @@ func (p *fallbackProvider) NewStreaming(ctx context.Context, req *blades.ModelRe
 			} else {
 				failed, err := streamOnce(ctx, node.prov, req, yield)
 				if !failed {
+					if err == nil {
+						p.markSuccess(i, node.prov)
+					}
 					return
 				}
 				lastErr = err
 			}
+			p.markFailure(i, lastErr)
 			if ctx.Err() != nil {
 				yield(nil, lastErr)
 				return
@@ -171,6 +201,28 @@ func (p *fallbackProvider) NewStreaming(ctx context.Context, req *blades.ModelRe
 			}
 		}
 		yield(nil, lastErr)
+	}
+}
+
+func (p *fallbackProvider) entryIDAt(i int) string {
+	if i >= 0 && i < len(p.entryIDs) {
+		return p.entryIDs[i]
+	}
+	return ""
+}
+
+func (p *fallbackProvider) markFailure(i int, err error) {
+	if p.hooks != nil && p.hooks.onFailure != nil {
+		p.hooks.onFailure(i, p.entryIDAt(i), err)
+	}
+}
+
+func (p *fallbackProvider) markSuccess(i int, prov blades.ModelProvider) {
+	p.mu.Lock()
+	p.activeProv = prov
+	p.mu.Unlock()
+	if p.hooks != nil && p.hooks.onSuccess != nil {
+		p.hooks.onSuccess(i, p.entryIDAt(i))
 	}
 }
 

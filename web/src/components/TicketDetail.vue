@@ -179,6 +179,28 @@ const ATTEMPT_LABEL: Record<string, string> = { done: '完成', unverified: '完
         <ResidentPanel :ticket="ticket" @changed="load" />
       </div>
 
+      <!-- 归属联动：所属协作群 / 所属路由任务 -->
+      <div v-if="ticket.group_id || ticket.session_id" class="mt-3 flex flex-wrap items-center gap-2 rounded border border-line bg-card px-3 py-2 text-[12px]">
+        <span class="text-ink-3">归属：</span>
+        <router-link
+          v-if="ticket.group_id"
+          :to="`/groups/${ticket.group_id}`"
+          class="text-primary hover:underline"
+          title="前往该子任务所属协作群"
+        >协作群 {{ ticket.group_id.slice(0, 12) }} ›</router-link>
+        <router-link
+          v-if="ticket.session_id"
+          :to="{ path: '/router', query: { session: ticket.session_id } }"
+          class="text-primary hover:underline"
+          title="前往发起该子任务的路由任务"
+        >路由任务 ›</router-link>
+        <router-link
+          v-if="ticket.bot_id"
+          :to="{ path: '/workers/chat', query: { bot: ticket.bot_id, ticket: ticket.id } }"
+          class="text-ink-2 hover:text-primary ml-auto"
+        >执行者对话 ›</router-link>
+      </div>
+
       <!-- 操作条：待验收给"通过/退回"，在跑给"先讨论"，讨论中给"继续"，其余非终态给"取消" -->
       <div v-if="canAccept || canCancel || canDiscuss || canResume" class="mt-3 flex items-center gap-2 flex-wrap">
         <el-button v-if="canAccept" size="small" type="primary" :loading="acting" @click="act('accept')">验收通过</el-button>

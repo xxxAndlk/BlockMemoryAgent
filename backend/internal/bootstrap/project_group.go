@@ -326,6 +326,10 @@ func (rt *projectGroupRuntime) registerSpecRole(ctx context.Context, spec bot.Bo
 	}
 	if rt.mf != nil {
 		rt.mf.RegisterDynamicModelConfig(d.ID, d.ModelConfig)
+		rt.mf.RegisterBotModelProfile(d.ID, model.BotProfile{
+			BotID: spec.ID, Name: spec.Name, Duties: spec.Duties,
+			Auto: spec.ModelID == "" || spec.ModelID == bot.ModelAuto,
+		})
 	}
 	return nil
 }

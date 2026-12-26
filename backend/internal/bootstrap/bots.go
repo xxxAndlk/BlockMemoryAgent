@@ -243,6 +243,10 @@ func registerBotRoles(roster bot.Roster, roleReg *role.Registry, catalog bot.Too
 		// 看着成功、派工仍用旧模型（2026-12-19 实测的"改了不生效"根因）。
 		if mf != nil {
 			mf.RegisterDynamicModelConfig(def.ID, def.ModelConfig)
+			mf.RegisterBotModelProfile(def.ID, model.BotProfile{
+				BotID: spec.ID, Name: spec.Name, Duties: spec.Duties,
+				Auto: spec.ModelID == "" || spec.ModelID == bot.ModelAuto,
+			})
 		}
 	}
 	if len(errs) > 0 {

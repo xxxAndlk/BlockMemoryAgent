@@ -13,7 +13,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { archiveBot, listBots, reloadBots, type BotSpec } from '@/api/bots'
+import { archiveBot, listBots, reloadBots, getBotRuntimeModels, type BotSpec, type BotRuntimeModelInfo } from '@/api/bots'
 import { listTickets, type TicketRow } from '@/api/tickets'
 import BotAvatar from '@/components/BotAvatar.vue'
 import BotEditorDialog from '@/components/BotEditorDialog.vue'
@@ -21,6 +21,7 @@ import PageHead from '@/components/PageHead.vue'
 import { fmtWhen } from '@/utils/date'
 
 const router = useRouter()
+const runtimeModels = ref<Record<string, BotRuntimeModelInfo>>({})
 const bots = ref<BotSpec[]>([])
 const tickets = ref<TicketRow[]>([])
 const loading = ref(false)
@@ -295,6 +296,8 @@ async function onSaved() {
   await load()
 }
 
+setInterval(() => { void getBotRuntimeModels().then((r) => { runtimeModels.value = r.models || {} }).catch(() => {}) }, 5000)
+onMounted(() => { void getBotRuntimeModels().then((r) => { runtimeModels.value = r.models || {} }).catch(() => {}) })
 onMounted(load)
 </script>
 
@@ -352,6 +355,7 @@ onMounted(load)
                 <div class="flex items-center gap-2 min-w-0">
                   <span class="truncate text-[13px] font-medium leading-5 text-ink">{{ row.bot.name }}</span>
                   <span v-if="row.bot.builtin" class="wb-badge shrink-0">预置</span>
+                  <span v-if="runtimeModels[row.bot.id]?.model_label" class="text-[10.5px] text-ink-3 truncate max-w-[180px]" :title="runtimeModels[row.bot.id]?.fallback_used ? '已自动切换到备选模型' : '当前生效模型'">· {{ runtimeModels[row.bot.id].model_label }}{{ runtimeModels[row.bot.id].fallback_used ? '（备选）' : '' }}</span>
                 </div>
                 <div class="truncate text-[11px] leading-4 text-ink-3">
                   {{ row.bot.description || row.bot.duties?.slice(0, 42) || '（没有一句话介绍）' }}

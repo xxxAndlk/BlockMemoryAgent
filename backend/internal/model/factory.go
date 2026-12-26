@@ -170,6 +170,10 @@ type ModelFactory struct {
 	// （角色换绑定不影响已覆盖实例）；反向亦隔离（覆盖不改同角色其他实例）。
 	agentOvMu      sync.RWMutex
 	agentOverrides map[string]agentOverride
+
+	// smartOnce / sm：Bot 智能选模型与故障自动切换健康冷却状态（见 smart_routing.go）。
+	smartOnce sync.Once
+	sm        *modelSmartState
 }
 
 // NewModelFactory 创建模型工厂。
@@ -644,15 +648,128 @@ func (f *ModelFactory) ModelEntryExists(modelID string) bool {
 // （非 ctx 取消）时降级语义见 fallbackProvider。observe 可空（agent 层注入会话
 // 作用域观察者）；绑定未配置 fallback 时原样返回主 provider（零行为变化）。
 func (f *ModelFactory) GetBladesProviderWithFallback(ctx context.Context, roleID string, observe FallbackObserver) (blades.ModelProvider, error) {
-	primary, err := f.GetBladesProvider(ctx, roleID)
+	return f.getBladesProviderSmart(ctx, roleID, "", observe)
+}
+
+func isSwitchableRoleID(f *ModelFactory, roleID string) bool {
+	return f.isSwitchableRole(roleID)
+}
+
+// getBladesProviderSmart 构造带「健康冷却旋转 + 自动备选链 + 实际模型追踪」的 provider。
+func (f *ModelFactory) getBladesProviderSmart(ctx context.Context, roleID, thinking string, observe FallbackObserver) (blades.ModelProvider, error) {
+	primaryID := f.effectivePrimaryEntryIDForRole(roleID)
+	ids := f.fallbackChainFor(roleID)
+	// 主模型条目在冷却中：把第一个未冷却备胎顶到首位（冷却旋转），原主模型排到链尾。
+	if primaryID != "" && f.inCooldown(primaryID) && len(ids) > 0 {
+		rotated := []string{ids[0]}
+		rotated = append(rotated, ids[1:]...)
+		rotated = append(rotated, primaryID)
+		// 去重：ids 首位可能已等于 primaryID（不该发生）
+		uniq := make([]string, 0, len(rotated)+1)
+		seen := map[string]bool{ids[0]: true}
+		for _, x := range rotated[1:] {
+			if x != "" && !seen[x] {
+				seen[x] = true
+				uniq = append(uniq, x)
+			}
+		}
+		// 新首位 = ids[0]；旧主模型放尾（若 ids 里没包含它）
+		_ = rotated
+		newPrimary, err := f.providerForEntryWithThinking(roleID, ids[0], thinking)
+		if err != nil {
+			return nil, err
+		}
+		// 剩余备胎 = 原 ids[1:] + 旧主模型（排除已在链中的）
+		tail := append([]string(nil), ids[1:]...)
+		if !containsStr(ids, primaryID) && primaryID != ids[0] {
+			tail = append(tail, primaryID)
+		}
+		fp := newFallbackProvider(roleID, newPrimary, uniqStrList(tail), f.buildFallbackProvider, observe)
+		f.wireFallbackTracking(fp, roleID, ids[0], thinking)
+		return fp, nil
+	}
+	var primary blades.ModelProvider
+	var err error
+	if thinking != "" {
+		primary, err = f.providerForEntryWithThinking(roleID, "", thinking)
+	} else {
+		primary, err = f.GetBladesProvider(ctx, roleID)
+	}
 	if err != nil {
 		return nil, err
 	}
-	ids := f.fallbackChainFor(roleID)
 	if len(ids) == 0 {
+		f.smart().mu.Lock()
+		f.sm.rolePreferred[roleID] = primaryID
+		f.sm.roleActive[roleID] = primaryID
+		f.smart().mu.Unlock()
 		return primary, nil
 	}
-	return newFallbackProvider(roleID, primary, ids, f.buildFallbackProvider, observe), nil
+	fp := newFallbackProvider(roleID, primary, ids, f.buildFallbackProvider, observe)
+	f.wireFallbackTracking(fp, roleID, primaryID, thinking)
+	return fp, nil
+}
+
+func containsStr(arr []string, s string) bool {
+	for _, x := range arr {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqStrList(arr []string) []string {
+	out := make([]string, 0, len(arr))
+	seen := map[string]bool{}
+	for _, x := range arr {
+		if x != "" && !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// providerForEntryWithThinking 构造指定备胎条目（entryID 非空）或主模型（entryID 空）的 provider。
+func (f *ModelFactory) providerForEntryWithThinking(roleID, entryID, thinking string) (blades.ModelProvider, error) {
+	if entryID == "" {
+		if thinking != "" {
+			c, err := f.getModel(context.Background(), roleID, thinking)
+			if err != nil {
+				return nil, err
+			}
+			bc, ok := c.(*BladesClient)
+			if !ok {
+				return nil, fmt.Errorf("blades provider unavailable for %s", roleID)
+			}
+			return bc.Provider(), nil
+		}
+		return f.GetBladesProvider(context.Background(), roleID)
+	}
+	return f.buildFallbackProviderWithThinking(roleID, entryID, thinking)
+}
+
+func (f *ModelFactory) wireFallbackTracking(fp *fallbackProvider, roleID, primaryID, thinking string) {
+	fp.entryIDs = append([]string(nil), fp.ids...)
+	if primaryID != "" {
+		fp.entryIDs = append([]string{primaryID}, fp.ids...)
+	} else {
+		fp.entryIDs = append([]string{""}, fp.ids...)
+	}
+	fp.hooks = &fallbackHooks{
+		onFailure: func(idx int, entryID string, err error) {
+			f.noteEntryFailure(entryID, err)
+		},
+		onSuccess: func(idx int, entryID string) {
+			f.noteEntrySuccess(entryID)
+			st := f.smart()
+			st.mu.Lock()
+			st.rolePreferred[roleID] = primaryID
+			st.roleActive[roleID] = entryID
+			st.mu.Unlock()
+		},
+	}
 }
 
 // fallbackChainFor 读 models.json role_bindings[roleID].fallback（热更新感知），
@@ -670,8 +787,23 @@ func (f *ModelFactory) fallbackChainFor(roleID string) []string {
 	if ids := f.ownFallbackChain(roleID); len(ids) > 0 {
 		return ids
 	}
+	// Bot 角色：优先继承 domain 手工备胎链，再自动补足注册表其它健康条目（防坏 Key 卡死）。
+	if isBotRoleID(roleID) {
+		explicit := f.ownFallbackChain("domain")
+		primaryID := f.effectivePrimaryEntryIDForRole(roleID)
+		if primaryID == "" {
+			primaryID = f.effectivePrimaryEntryIDForRole("domain")
+		}
+		return f.autoFallbackIDs(roleID, primaryID, explicit)
+	}
+	// 非 Bot 普通动态角色维持继承 domain 备胎；固定角色不继承。
 	if roleID != "domain" && !f.isSwitchableRole(roleID) {
 		return f.ownFallbackChain("domain")
+	}
+	// domain/meta 自身若配了显式链走上面；未配显式链时自动用注册表其它条目兜底。
+	if roleID == "domain" || roleID == "meta" {
+		primaryID := f.effectivePrimaryEntryIDForRole(roleID)
+		return f.autoFallbackIDs(roleID, primaryID, nil)
 	}
 	return nil
 }
@@ -701,21 +833,7 @@ func (f *ModelFactory) GetBladesProviderWithThinking(ctx context.Context, roleID
 	if thinking == "" {
 		return f.GetBladesProviderWithFallback(ctx, roleID, observe)
 	}
-	client, err := f.getModel(ctx, roleID, thinking)
-	if err != nil {
-		return nil, err
-	}
-	bc, ok := client.(*BladesClient)
-	if !ok {
-		return nil, fmt.Errorf("blades provider unavailable for %s", roleID)
-	}
-	ids := f.fallbackChainFor(roleID)
-	if len(ids) == 0 {
-		return bc.Provider(), nil
-	}
-	return newFallbackProvider(roleID, bc.Provider(), ids, func(rid, eid string) (blades.ModelProvider, error) {
-		return f.buildFallbackProviderWithThinking(rid, eid, thinking)
-	}, observe), nil
+	return f.getBladesProviderSmart(ctx, roleID, thinking, observe)
 }
 
 // buildFallbackProvider 构造单个备胎条目的 provider（惰性调用，构造失败由备胎层
@@ -1121,6 +1239,14 @@ func (f *ModelFactory) resolveConfig(roleDefID string) (types.AgentModelConfig, 
 	// 1. 运行时绑定优先（动态切换角色模型，持久化于 models.json role_bindings）。
 	// 绑定目标缺失时忽略绑定回落角色自身配置（fail-open，对齐旧 overrides 缺预设
 	// 跳过语义；启动期由 bootstrap 记警告）。
+	// 0. auto Bot 智能选用：未显式绑定模型的岗位按职责挑最适合且健康的条目。
+	if entry, ok := f.smartPrimaryEntryForRole(roleDefID); ok {
+		base = applyModelEntry(base, entry)
+		if b, okB := f.bindingFor(roleDefID); okB && b.Thinking != "" {
+			base.Thinking = b.Thinking
+		}
+		return base, nil
+	}
 	if b, ok := f.bindingFor(roleDefID); ok {
 		if entry, found := f.entryByID(b.ModelID); found {
 			base = applyModelEntry(base, entry)

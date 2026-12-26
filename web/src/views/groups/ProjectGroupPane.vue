@@ -14,16 +14,22 @@ import {
   type ProjectGroupOverview,
 } from '@/api/projectGroups'
 import { ticketStatusMeta } from '@/utils/ticket'
+import { getBotRuntimeModels, type BotRuntimeModelInfo } from '@/api/bots'
+import TicketDetail from '@/components/TicketDetail.vue'
+import { formatTokens } from '@/utils/ticket'
 
 const props = withDefaults(defineProps<{
   groupId?: string
   sessionId?: string
   tickets?: TicketRow[]
-}>(), { groupId: '', sessionId: '', tickets: () => [] })
+  /** 外部传入当前页签（协作群页可切群聊/任务看板） */
+  view?: 'chat' | 'board'
+}>(), { groupId: '', sessionId: '', tickets: () => [], view: 'chat' })
 
 const emit = defineEmits<{
   (e: 'open-ticket', id: string): void
   (e: 'loaded', d: ProjectGroupOverview): void
+  (e: 'update:view', v: 'chat' | 'board'): void
 }>()
 
 const data = ref<ProjectGroupOverview | null>(null)
@@ -35,6 +41,21 @@ const showMentionMenu = ref(false)
 const resolvingId = ref('')
 const resolutionDrafts = ref<Record<string, string>>({})
 const scroller = ref<HTMLElement | null>(null)
+const runtimeModels = ref<Record<string, BotRuntimeModelInfo>>({})
+const boardTicketId = ref('')
+const boardDrawer = computed({
+  get: () => !!boardTicketId.value,
+  set: (v: boolean) => { if (!v) boardTicketId.value = '' },
+})
+
+async function loadRuntimeModels() {
+  try { runtimeModels.value = (await getBotRuntimeModels()).models || {} } catch { /* ignore */ }
+}
+function modelTag(botId: string): string {
+  const rm = runtimeModels.value[botId]
+  if (!rm || !rm.model_label) return ''
+  return rm.fallback_used ? `${rm.model_label}（备选）` : rm.model_label
+}
 
 let timer: ReturnType<typeof setInterval> | null = null
 
@@ -60,7 +81,8 @@ async function load(silent = false) {
 watch(() => [props.groupId, props.sessionId], () => { data.value = null; void load() }, { immediate: true })
 
 onMounted(() => {
-  timer = setInterval(() => { void load(true) }, 2500)
+  void loadRuntimeModels()
+  timer = setInterval(() => { void load(true); void loadRuntimeModels() }, 2500)
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
@@ -152,6 +174,37 @@ async function confirmQuestion(qid: string) {
 }
 
 defineExpose({ reload: load, data })
+
+const allGroupTickets = computed(() => data.value?.tickets?.length ? data.value.tickets : props.tickets)
+const stats = computed(() => {
+  const list = allGroupTickets.value || []
+  const running = list.filter((t) => ['running', 'assigned', 'open', 'ready'].includes(t.status)).length
+  const pending = list.filter((t) => t.status === 'pending_acceptance').length
+  const done = list.filter((t) => t.status === 'done').length
+  const failed = list.filter((t) => ['failed', 'cancelled', 'stopped'].includes(t.status)).length
+  const tokens = list.reduce((s, t) => s + (Number(t.spent_tokens) || 0), 0)
+  return {
+    members: data.value?.members?.length || 0,
+    msgs: data.value?.messages?.length || 0,
+    tickets: list.length,
+    running, pending, done, failed, tokens,
+    questions: openQuestions.value.length,
+  }
+})
+const boardCols = computed(() => {
+  const list = allGroupTickets.value || []
+  const pick = (fn: (t: TicketRow) => boolean) => list.filter(fn)
+  return [
+    { key: 'ready', label: '待派发', items: pick((t) => ['open', 'ready', 'backlog'].includes(t.status)) },
+    { key: 'running', label: '进行中', items: pick((t) => ['assigned', 'running', 'discussing'].includes(t.status)) },
+    { key: 'pending', label: '待验收', items: pick((t) => t.status === 'pending_acceptance') },
+    { key: 'done', label: '已完成', items: pick((t) => t.status === 'done') },
+    { key: 'closed', label: '失败/取消', items: pick((t) => ['failed', 'cancelled', 'stopped'].includes(t.status)) },
+  ]
+})
+function botNameOf(id: string): string {
+  return data.value?.members?.find((m) => m.bot_id === id)?.name || id
+}
 </script>
 
 <template>
@@ -168,10 +221,14 @@ defineExpose({ reload: load, data })
         <span class="font-semibold text-ink text-[13px]">{{ data.group?.name || '项目群' }}</span>
         <span class="text-ink-3">{{ data.members?.length || 0 }} 位成员</span>
         <span v-if="data.room.status === 'completed'" class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">项目已完成</span>
+        <div class="ml-auto flex items-center rounded-lg border border-line bg-card p-0.5 text-[11px] shrink-0">
+          <button type="button" class="px-2.5 py-0.5 rounded-md transition-colors" :class="view === 'chat' ? 'bg-primary-soft text-primary font-medium' : 'text-ink-3 hover:text-ink'" @click="emit('update:view', 'chat')">群聊</button>
+          <button type="button" class="px-2.5 py-0.5 rounded-md transition-colors" :class="view === 'board' ? 'bg-primary-soft text-primary font-medium' : 'text-ink-3 hover:text-ink'" @click="emit('update:view', 'board')">任务看板</button>
+        </div>
         <router-link
           v-if="data.room.session_id"
           :to="{ path: '/router', query: { session: data.room.session_id } }"
-          class="ml-auto text-primary hover:underline shrink-0"
+          class="ml-2 text-primary hover:underline shrink-0"
         >去路由页 ›</router-link>
         <div :class="data.room.session_id ? '' : 'ml-auto'" class="flex items-center gap-1.5 flex-wrap max-w-[55%] justify-end">
           <span
@@ -180,7 +237,7 @@ defineExpose({ reload: load, data })
             class="px-1.5 py-0.5 rounded-full text-[10.5px] border"
             :class="m.bot_id === leadId ? 'border-amber-500/40 text-amber-400 bg-amber-500/10' : 'border-line text-ink-3 bg-card/50'"
             :title="m.bot_id === leadId ? '项目负责人 Lead' : '领域专家'"
-          >{{ m.bot_id === leadId ? '★ ' : '' }}{{ m.name }}</span>
+          >{{ m.bot_id === leadId ? '★ ' : '' }}{{ m.name }}<span v-if="modelTag(m.bot_id)" class="opacity-80 font-normal ml-0.5">· {{ modelTag(m.bot_id) }}</span></span>
         </div>
       </div>
 
@@ -206,8 +263,56 @@ defineExpose({ reload: load, data })
         </div>
       </div>
 
+      <!-- 统计与任务看板 -->
+      <div v-if="view === 'board'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <!-- 统计卡片行 -->
+        <div class="shrink-0 px-4 py-3 grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2 border-b border-line/60 bg-card/40">
+          <div class="rounded-card border border-line bg-card p-2.5"><div class="text-[11px] text-ink-3">成员</div><div class="text-lg font-semibold text-ink tabular-nums">{{ stats.members }}</div></div>
+          <div class="rounded-card border border-line bg-card p-2.5"><div class="text-[11px] text-ink-3">群消息</div><div class="text-lg font-semibold text-ink tabular-nums">{{ stats.msgs }}</div></div>
+          <div class="rounded-card border border-line bg-card p-2.5"><div class="text-[11px] text-ink-3">子任务总数</div><div class="text-lg font-semibold text-ink tabular-nums">{{ stats.tickets }}</div></div>
+          <div class="rounded-card border border-primary/30 bg-primary/5 p-2.5"><div class="text-[11px] text-ink-3">进行中</div><div class="text-lg font-semibold text-primary tabular-nums">{{ stats.running }}</div></div>
+          <div class="rounded-card border border-amber-500/30 bg-amber-500/5 p-2.5"><div class="text-[11px] text-ink-3">待验收</div><div class="text-lg font-semibold text-amber-400 tabular-nums">{{ stats.pending }}</div></div>
+          <div class="rounded-card border border-emerald-500/30 bg-emerald-500/5 p-2.5"><div class="text-[11px] text-ink-3">已完成</div><div class="text-lg font-semibold text-emerald-400 tabular-nums">{{ stats.done }}</div></div>
+          <div class="rounded-card border border-line bg-card p-2.5"><div class="text-[11px] text-ink-3">失败/取消</div><div class="text-lg font-semibold text-rose-400 tabular-nums">{{ stats.failed }}</div></div>
+          <div class="rounded-card border border-line bg-card p-2.5"><div class="text-[11px] text-ink-3">累计 Tokens</div><div class="text-lg font-semibold text-ink tabular-nums">{{ formatTokens(stats.tokens) }}</div></div>
+        </div>
+        <!-- 各成员负责情况 -->
+        <div class="shrink-0 px-4 py-2.5 flex flex-wrap items-center gap-2 border-b border-line/50 text-[11.5px]">
+          <span class="text-ink-3">成员负载与当前模型：</span>
+          <div v-for="m in data.members" :key="'load-'+m.bot_id" class="px-2.5 py-1 rounded-full border border-line bg-card/70 flex items-center gap-1.5">
+            <span class="font-medium text-ink">{{ m.name }}</span>
+            <span v-if="modelTag(m.bot_id)" class="text-primary">· {{ modelTag(m.bot_id) }}</span>
+            <span class="text-ink-3">在办 {{ allGroupTickets.filter(t => t.bot_id === m.bot_id && ['running','assigned','discussing'].includes(t.status)).length }} / 完成 {{ allGroupTickets.filter(t => t.bot_id === m.bot_id && t.status === 'done').length }}</span>
+          </div>
+        </div>
+        <!-- 看板列 -->
+        <div class="flex-1 min-h-0 overflow-y-auto p-3 grid grid-cols-2 xl:grid-cols-5 gap-3 items-start">
+          <div v-for="col in boardCols" :key="col.key" class="min-w-0 rounded-card border border-line bg-sunken/50 flex flex-col max-h-full">
+            <div class="px-3 py-2 border-b border-line/60 flex items-center justify-between text-[12px] font-medium text-ink">
+              <span>{{ col.label }}</span>
+              <span class="text-[11px] text-ink-3 tabular-nums">{{ col.items.length }}</span>
+            </div>
+            <div class="p-2 space-y-2 overflow-y-auto">
+              <div
+                v-for="t in col.items"
+                :key="'bd-'+t.id"
+                class="rounded-lg border border-line bg-card p-2.5 cursor-pointer hover:border-primary transition-colors"
+                @click="boardTicketId = t.id"
+              >
+                <div class="text-[12px] font-medium text-ink leading-snug line-clamp-2">{{ t.title }}</div>
+                <div class="mt-2 flex items-center justify-between text-[10.5px] text-ink-3">
+                  <span class="truncate max-w-[130px]">{{ botNameOf(t.bot_id) || '未指派' }}</span>
+                  <span class="tabular-nums">{{ formatTokens(t.spent_tokens) }}</span>
+                </div>
+              </div>
+              <div v-if="!col.items.length" class="py-4 text-center text-[11px] text-ink-3">空</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- 群消息流 -->
-      <div ref="scroller" class="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3.5">
+      <div v-else ref="scroller" class="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3.5">
         <div
           v-for="m in data.messages"
           :key="m.id"
@@ -227,6 +332,7 @@ defineExpose({ reload: load, data })
           <div class="min-w-0 max-w-[80%]" :class="m.sender_role === 'user' ? 'items-end text-right' : ''">
             <div v-if="m.sender_role !== 'system'" class="flex items-center gap-2 text-[11px] text-ink-3 mb-1" :class="m.sender_role === 'user' ? 'justify-end' : ''">
               <span class="font-medium text-ink-2">{{ m.sender_name }}</span>
+              <span v-if="m.sender_bot_id && modelTag(m.sender_bot_id)" class="text-[10px] text-ink-3 bg-sunken px-1.5 py-0.5 rounded">{{ modelTag(m.sender_bot_id) }}</span>
               <span v-if="m.sender_bot_id === leadId" class="px-1 py-0 rounded bg-amber-500/15 text-amber-400 text-[10px]">负责人</span>
               <span v-if="m.mention_all" class="px-1 py-0 rounded bg-rose-500/15 text-rose-400 text-[10px]">@全体成员</span>
               <span class="tabular-nums">{{ fmtTime(m.created_at) }}</span>
@@ -263,7 +369,7 @@ defineExpose({ reload: load, data })
       </div>
 
       <!-- 在群里发言（像微信一样 @ 人或 @ 全体） -->
-      <div class="shrink-0 border-t border-line px-4 pt-2.5 pb-3 bg-sunken/40 relative">
+      <div v-if="view !== 'board'" class="shrink-0 border-t border-line px-4 pt-2.5 pb-3 bg-sunken/40 relative">
         <div v-if="showMentionMenu" class="absolute bottom-full mb-1 left-4 rounded-card border border-line bg-card shadow-xl p-1.5 flex flex-wrap gap-1.5 z-20 max-w-[480px]">
           <button type="button" class="px-2 py-1 rounded text-[11.5px] hover:bg-hover text-rose-400" @click="pickMention('全体成员')">@全体成员</button>
           <button
@@ -291,5 +397,11 @@ defineExpose({ reload: load, data })
         </div>
       </div>
     </template>
+
+    <el-drawer v-model="boardDrawer" size="620px" title="子任务详情">
+      <div class="p-4">
+        <TicketDetail v-if="boardTicketId" :ticket-id="boardTicketId" @changed="load(true)" />
+      </div>
+    </el-drawer>
   </div>
 </template>

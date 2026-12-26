@@ -89,3 +89,17 @@ export function updateBotModel(bot: BotSpec, modelId: string, thinking = ''): Pr
     body: JSON.stringify({ model_id: modelId, thinking }),
   })
 }
+
+export interface BotRuntimeModelInfo {
+  model_id: string
+  model_name: string
+  model_label: string
+  selected_label: string
+  fallback_used: boolean
+  in_cooldown: boolean
+  mode: string
+}
+
+export function getBotRuntimeModels(): Promise<{ models: Record<string, BotRuntimeModelInfo> }> {
+  return fetchJson('/bots/runtime-models')
+}

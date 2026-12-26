@@ -53,6 +53,8 @@ type BotHandler struct {
 	// 工具名已下线的 Bot 重新注册成可派工状态。角色不存在时返回错误，提示先去
 	// 花名册修复工具面。
 	SyncModel func(ctx context.Context, spec bot.BotSpec) error
+	// RuntimeModels 返回每个 Bot 当前生效模型信息（model_id/model_label/model_name/fallback_used/mode）。
+	RuntimeModels func(ctx context.Context) map[string]map[string]any
 }
 
 // NewBotHandler 构造处理器。
@@ -62,11 +64,21 @@ func NewBotHandler(st BotStore) *BotHandler { return &BotHandler{Store: st} }
 func (h *BotHandler) RegisterRoutes(rg gin.IRouter) {
 	rg.GET("/bots", h.List)
 	rg.GET("/bots/catalog", h.CatalogHandler)
+	rg.GET("/bots/runtime-models", h.RuntimeModelsHandler)
 	rg.POST("/bots", h.Create)
 	rg.PUT("/bots/:id", h.Update)
 	rg.PUT("/bots/:id/model", h.UpdateModel)
 	rg.DELETE("/bots/:id", h.Delete)
 	rg.POST("/bots/reload", h.Reload)
+}
+
+// RuntimeModelsHandler GET /api/bots/runtime-models — 花名册与协作群展示每个 Bot 名字后的当前模型。
+func (h *BotHandler) RuntimeModelsHandler(c *gin.Context) {
+	if h.RuntimeModels == nil {
+		c.JSON(http.StatusOK, gin.H{"models": map[string]any{}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"models": h.RuntimeModels(c.Request.Context())})
 }
 
 // guard Store 未接线 → 503。

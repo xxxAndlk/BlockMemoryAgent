@@ -16,6 +16,8 @@ import { ElMessage } from 'element-plus'
 import type { TicketRow } from '@/api/tickets'
 import { listTickets } from '@/api/tickets'
 import { listBots, type BotSpec } from '@/api/bots'
+import { listGroups, type BotGroup } from '@/api/groups'
+import { listProjectGroupRooms, type ProjectGroupRoomSummary } from '@/api/projectGroups'
 import { ticketStatusMeta } from '@/utils/ticket'
 import { fmtRelative } from '@/utils/date'
 import PageHead from '@/components/PageHead.vue'
@@ -26,6 +28,9 @@ const router = useRouter()
 
 const tickets = ref<TicketRow[]>([])
 const bots = ref<BotSpec[]>([])
+const groups = ref<BotGroup[]>([])
+const pgRooms = ref<ProjectGroupRoomSummary[]>([])
+const typeFilter = ref<'all' | 'group' | 'bot'>('all')
 const loading = ref(false)
 const keyword = ref('')
 const tab = ref<'all' | 'active' | 'pending' | 'done' | 'resident'>('all')
@@ -66,6 +71,10 @@ const counts = computed(() => {
 const shown = computed(() => {
   let arr = [...tickets.value].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
   arr = arr.filter((t) => matchTab(t, tab.value))
+  if (typeFilter.value !== 'all') {
+    const groupIds = new Set(pgRooms.value.map((r) => r.group_id))
+    arr = arr.filter((t) => (typeFilter.value === 'group' ? groupIds.has(t.group_id) : !groupIds.has(t.group_id)))
+  }
   const k = keyword.value.trim().toLowerCase()
   if (k) {
     arr = arr.filter((t) =>
@@ -86,7 +95,9 @@ const drawerOpen = computed({
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
-    tickets.value = (await listTickets({ limit: 200 })).tickets || []
+    tickets.value = (await listTickets({ limit: 300 })).tickets || []
+    listGroups(false).then((r) => { groups.value = r.groups || [] }).catch(() => {})
+    listProjectGroupRooms().then((r) => { pgRooms.value = r.rooms || [] }).catch(() => {})
   } catch {
     if (!silent) tickets.value = []
   } finally {
@@ -121,6 +132,10 @@ function statusDot(status: string): string {
   if (status === 'done') return 'wb-dot wb-dot-success'
   if (status === 'failed') return 'wb-dot wb-dot-danger'
   return 'wb-dot'
+}
+
+function groupName(gid: string): string {
+  return groups.value.find((g) => g.id === gid)?.name || ''
 }
 
 function formLabel(t: TicketRow): string {
@@ -164,8 +179,8 @@ function onDetailChanged() {
 <template>
   <div class="wb-bleed min-h-0 overflow-y-auto bg-page p-5 text-ink">
     <PageHead
-      title="全部任务"
-      desc="一次性任务 + 常驻任务 · 状态由 Worker 回执驱动"
+      title="子任务（工单）"
+      desc="由路由或项目负责人拆出来、交给具体专家执行的细单。上层「任务」请到路由任务页查看。"
     >
       <template #actions>
         <button type="button" class="wb-btn-ghost" :disabled="loading" @click="load()">
@@ -195,24 +210,32 @@ function onDetailChanged() {
           <span v-if="counts[o.key]" class="wb-seg-count">{{ counts[o.key] }}</span>
         </button>
       </div>
-      <div class="ml-auto text-xs text-ink-3 tabular-nums">共 {{ shown.length }} 个任务</div>
+      <div class="wb-seg">
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': typeFilter === 'all' }" @click="typeFilter = 'all'">全部来源</button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': typeFilter === 'group' }" @click="typeFilter = 'group'">协作群任务拆出</button>
+        <button type="button" class="wb-seg-item" :class="{ 'wb-seg-item-on': typeFilter === 'bot' }" @click="typeFilter = 'bot'">单独任务/直派拆出</button>
+      </div>
+      <div class="ml-auto flex items-center gap-3 text-xs text-ink-3">
+        <router-link to="/router-tasks" class="text-primary hover:underline">去看上层路由任务 ›</router-link>
+        <span class="tabular-nums">共 {{ shown.length }} 张细单</span>
+      </div>
     </div>
 
     <section class="wb-panel overflow-hidden" v-loading="loading">
       <div class="overflow-x-auto">
         <table class="wb-table min-w-[980px]">
           <colgroup>
-            <col style="width: 34%" />
-            <col style="width: 16%" />
+            <col style="width: 38%" />
             <col style="width: 14%" />
-            <col style="width: 9%" />
-            <col style="width: 17%" />
-            <col style="width: 10%" />
+            <col style="width: 11%" />
+            <col style="width: 8%" />
+            <col style="width: 15%" />
+            <col style="width: 14%" />
           </colgroup>
           <thead>
             <tr>
-              <th>任务</th>
-              <th>Worker</th>
+              <th>子任务（细单）</th>
+              <th>执行专家</th>
               <th>状态</th>
               <th>形态</th>
               <th>工作目录</th>
@@ -223,7 +246,22 @@ function onDetailChanged() {
             <tr v-for="t in shown" :key="t.id" class="cursor-pointer" @click="openDetail(t)">
               <td>
                 <div class="truncate font-medium text-ink" :title="rowTitle(t)">{{ rowTitle(t) }}</div>
-                <div v-if="t.group_id" class="mt-0.5 truncate text-[11px] text-ink-3">{{ t.group_id }}</div>
+                <div class="mt-0.5 flex items-center gap-2 text-[11px] text-ink-3">
+                  <router-link
+                    v-if="t.group_id"
+                    :to="`/groups/${t.group_id}`"
+                    class="text-primary hover:underline truncate max-w-[200px]"
+                    title="点击前往所属协作群"
+                    @click.stop
+                  >{{ groupName(t.group_id) || '协作群' }}</router-link>
+                  <span v-else class="px-1 rounded bg-sunken">单独 Bot 直派</span>
+                  <router-link
+                    v-if="t.session_id"
+                    :to="{ path: '/router', query: { session: t.session_id } }"
+                    class="hover:text-primary"
+                    @click.stop
+                  >路由来源 ›</router-link>
+                </div>
               </td>
               <td>
                 <span class="flex min-w-0 items-center gap-2">
@@ -248,7 +286,16 @@ function onDetailChanged() {
               <td class="wb-table-mono truncate" :title="dirLabel(t.work_dir)">
                 <span :class="{ 'wb-table-muted': !t.work_dir }">{{ dirLabel(t.work_dir) }}</span>
               </td>
-              <td class="text-right text-[11.5px] text-ink-3 whitespace-nowrap">{{ fmtRelative(t.updated_at || t.created_at) }}</td>
+              <td class="text-right text-[11.5px] text-ink-3 whitespace-nowrap">
+                <div class="mb-0.5">{{ fmtRelative(t.updated_at || t.created_at) }}</div>
+                <button
+                  v-if="t.bot_id"
+                  type="button"
+                  class="text-primary hover:underline"
+                  title="查看执行该子任务的 Bot 对话与报告"
+                  @click.stop="router.push({ path: '/workers/detail', query: { bot: t.bot_id, ticket: t.id } })"
+                >Bot 页 ›</button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -266,7 +313,7 @@ function onDetailChanged() {
 
     <div class="wb-note mt-3">
       <el-icon class="shrink-0"><InfoFilled /></el-icon>
-      <span>任务状态只在 Worker 页与这里展示；主界面不出状态气泡，只驱动一行任务小字。</span>
+      <span>术语约定：「任务」= 你交给路由的整件事（分协作群任务 / 单独 Bot 任务）；「子任务（工单）」= 拆给具体 Bot 执行的细单。</span>
       <span class="ml-auto shrink-0 text-[11px] text-ink-3">已完成 ≠ 验收，待验收需在详情里通过</span>
     </div>
 

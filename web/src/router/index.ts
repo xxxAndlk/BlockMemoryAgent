@@ -84,6 +84,12 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: 'Worker', icon: 'Avatar' }
       },
       {
+        path: 'router-tasks',
+        name: 'RouterTasks',
+        component: () => import('@/views/tickets/routerTasks.vue'),
+        meta: { title: '路由任务', icon: 'Tickets' }
+      },
+      {
         path: 'tickets',
         name: 'Tickets',
         component: () => import('@/views/tickets/index.vue'),

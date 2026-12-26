@@ -36,6 +36,7 @@ const loading = ref(false)
 const showArchived = ref(false)
 const keyword = ref('')
 const panelOpen = ref(false)
+const pgView = ref<'chat' | 'board'>('chat')
 const createVisible = ref(false)
 const drawerVisible = ref(false)
 const activeTicketId = ref('')
@@ -196,6 +197,7 @@ function onTicketsChanged() {
 
 watch(group, async (g) => {
   panelOpen.value = false
+  pgView.value = 'chat'
   await probeCurrentGroup(g?.id || '')
   if (g) {
     await loadMembersFor(g.id)
@@ -304,6 +306,7 @@ onUnmounted(() => {
             </div>
             <div class="text-[11px] text-ink-3 font-mono truncate mt-0.5" :title="group.work_dir">{{ group.work_dir || '未指定目录' }}</div>
           </div>
+
           <el-button
             v-if="isProjectGroup && pgOverview?.room?.session_id"
             size="small"
@@ -326,6 +329,7 @@ onUnmounted(() => {
           :key="'pg-' + groupId"
           :group-id="groupId"
           :tickets="pgTickets"
+          v-model:view="pgView"
           @open-ticket="openTicket"
           @loaded="onProjectGroupLoaded"
         />

@@ -1654,6 +1654,31 @@ func Build(ctx context.Context, paths ConfigPaths) (*App, error) {
 		log.Printf("[bootstrap] [WARN] Bot 名册装配失败（派工能力缺失，其余功能不受影响）: %v", botErr)
 	} else {
 		botHandler = server.NewBotHandler(botStore)
+		botHandler.RuntimeModels = func(ctx context.Context) map[string]map[string]any {
+			out := map[string]map[string]any{}
+			if modelFactory == nil || botStore == nil {
+				return out
+			}
+			rows, err := botStore.ListBots(ctx, botOwner)
+			if err != nil {
+				return out
+			}
+			specs := make(map[string]model.BotProfile, len(rows))
+			ids := make([]string, 0, len(rows))
+			for _, r := range rows {
+				sp := model.BotProfile{BotID: r.ID, Name: r.Name, Duties: r.Duties, Auto: r.ModelID == "" || r.ModelID == bot.ModelAuto}
+				specs[r.ID] = sp
+				ids = append(ids, r.ID)
+			}
+			for bid, rm := range modelFactory.BotRuntimeModels(ids, specs) {
+				out[bid] = map[string]any{
+					"model_id": rm.ModelID, "model_name": rm.ModelName, "model_label": rm.ModelLabel,
+					"selected_label": rm.SelectedLabel, "fallback_used": rm.FallbackUsed,
+					"in_cooldown": rm.InCooldown, "mode": rm.Mode,
+				}
+			}
+			return out
+		}
 		botHandler.Roster = botRoster
 		botHandler.Catalog = &botToolCatalog{reg: toolRegistry}
 		botHandler.Owner = botOwner
